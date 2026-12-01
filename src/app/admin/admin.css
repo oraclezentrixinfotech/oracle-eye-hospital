@@ -54,6 +54,7 @@
 
 .ad-root table, .ad-root th, .ad-root td,
 .ad-root h1, .ad-root h2, .ad-root h3,
+.ad-root h4, .ad-root h5, .ad-root h6,
 .ad-root p {
   all: revert;
   box-sizing: border-box;

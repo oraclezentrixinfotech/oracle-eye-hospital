@@ -181,9 +181,9 @@ export default function ServiceContentClient({
                     .split(/\n\s*\n/)
                     .filter((p) => p.trim());
 
-                  const isLevel3 = Number(sec.headingLevel) === 3;
-                  const HeadingTag = `h${Math.min(Math.max(Number(sec.headingLevel) || 2, 1), 6)}`;
-                  const headingClass = isLevel3 ? "seo-article-h3" : "seo-article-h2";
+                  const headingLevel = Math.min(Math.max(Number(sec.headingLevel) || 2, 1), 6);
+                  const HeadingTag = `h${headingLevel}`;
+                  const headingClass = `seo-article-h${headingLevel}`;
 
                   const hasBodyContent =
                     paragraphs.length > 0 ||

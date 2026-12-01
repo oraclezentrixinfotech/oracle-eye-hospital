@@ -1785,7 +1785,13 @@ export default function RichHtmlEditor({
           margin: 14px 0 8px;
           font-weight: 700;
           color: #0f172a;
+          line-height: 1.35;
         }
+        .rich-html-editor-content h2 { font-size: 20px; }
+        .rich-html-editor-content h3 { font-size: 17.5px; color: #0d3b45; }
+        .rich-html-editor-content h4 { font-size: 15.5px; color: #0f4c5c; }
+        .rich-html-editor-content h5 { font-size: 14.5px; color: #134e4a; }
+        .rich-html-editor-content h6 { font-size: 13px; color: #334155; text-transform: uppercase; letter-spacing: 0.4px; }
 
         /* Content Image Styling in Editor */
         .rich-html-editor-content img,
