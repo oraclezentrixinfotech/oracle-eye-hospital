@@ -24,6 +24,7 @@ import {
   ShieldCheck,
   Calendar,
   ExternalLink,
+  Edit2,
 } from "lucide-react";
 import { parseBasicText, validateSeoPageData, slugify } from "./parseEngine";
 import SeoPagePreviewModal from "./SeoPagePreviewModal";
@@ -61,8 +62,9 @@ export default function DocumentImportModal({
   // Live Template Preview Modal State
   const [previewOpen, setPreviewOpen] = useState(false);
 
-  // Submitting state
-  const [isSaving, setIsSaving] = useState(false);
+  // Submitting state: "" | "draft" | "edit" | "published"
+  const [savingAction, setSavingAction] = useState("");
+  const isSaving = Boolean(savingAction);
 
   if (!isOpen) return null;
 
@@ -193,6 +195,12 @@ export default function DocumentImportModal({
     if (field === "slug") {
       updated.slug = slugify(value);
       updated.canonicalUrl = `https://www.oracleeyehospital.com/${updated.slug}`;
+      const conflict = allPages.find((p) => p.slug === updated.slug);
+      setSlugConflict(
+        conflict
+          ? { exists: true, existingTitle: conflict.h1Title, existingSlug: conflict.slug, existingId: conflict.id }
+          : null
+      );
     }
     setParsedData(updated);
 
@@ -216,8 +224,8 @@ export default function DocumentImportModal({
     toast("Generated unique slug: " + newSlug, "info");
   }
 
-  // ── Save or Publish Workflow ──────────────────────────────────────
-  async function handleCommit(targetStatus) {
+  // ── Save, Edit Before Publish, or Publish Workflow ────────────────
+  async function handleCommit(targetStatus, { redirectToEdit = false } = {}) {
     if (!parsedData) return;
 
     // Check blocking errors before publish
@@ -226,7 +234,20 @@ export default function DocumentImportModal({
       return;
     }
 
-    setIsSaving(true);
+    if (
+      redirectToEdit &&
+      slugConflict &&
+      slugConflict.exists &&
+      slugConflict.existingId &&
+      !window.confirm(
+        `A page with slug "/${slugConflict.existingSlug}" already exists ("${slugConflict.existingTitle}"). Opening the editor will save this imported content as a draft over it. Continue?`
+      )
+    ) {
+      return;
+    }
+
+    const actionKey = redirectToEdit ? "edit" : targetStatus;
+    setSavingAction(actionKey);
     setErrorMessage("");
 
     try {
@@ -260,7 +281,20 @@ export default function DocumentImportModal({
       if (!res.ok) {
         const errorDetail = json.error || (text && text.length < 300 && !text.includes("<html") ? text : null) || `Failed to ${targetStatus === "published" ? "publish" : "save"} page. (Status ${res.status})`;
         setErrorMessage(errorDetail);
-        setIsSaving(false);
+        setSavingAction("");
+        return;
+      }
+
+      const savedId = json?.id || slugConflict?.existingId;
+
+      if (redirectToEdit && savedId) {
+        try {
+          localStorage.removeItem(`seo_page_edit_draft_${savedId}`);
+        } catch {}
+        toast("Draft saved — opening full Edit Page before publishing.", "success");
+        onClose();
+        router.push(`/admin/seo-pages/${savedId}/edit`);
+        router.refresh();
         return;
       }
 
@@ -275,7 +309,7 @@ export default function DocumentImportModal({
       onClose();
     } catch (err) {
       setErrorMessage("Network error while saving: " + (err?.message || "Failed"));
-      setIsSaving(false);
+      setSavingAction("");
     }
   }
 
@@ -1216,12 +1250,15 @@ export default function DocumentImportModal({
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
             }}
           >
             {processingState === "reviewed" ? (
               <>
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={() => setProcessingState("idle")}
                   style={{
                     padding: "8px 14px",
@@ -1231,16 +1268,17 @@ export default function DocumentImportModal({
                     borderRadius: 6,
                     fontSize: 13,
                     fontWeight: 600,
-                    cursor: "pointer",
+                    cursor: isSaving ? "not-allowed" : "pointer",
                   }}
                 >
                   &larr; Re-Upload File
                 </button>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                   {/* Live Template Preview */}
                   <button
                     type="button"
+                    disabled={isSaving}
                     onClick={() => setPreviewOpen(true)}
                     style={{
                       padding: "8px 14px",
@@ -1250,7 +1288,7 @@ export default function DocumentImportModal({
                       borderRadius: 6,
                       fontSize: 13,
                       fontWeight: 600,
-                      cursor: "pointer",
+                      cursor: isSaving ? "not-allowed" : "pointer",
                       display: "flex",
                       alignItems: "center",
                       gap: 6,
@@ -1279,8 +1317,33 @@ export default function DocumentImportModal({
                       gap: 6,
                     }}
                   >
-                    <Save size={15} />
+                    {savingAction === "draft" ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
                     <span>Save Draft</span>
+                  </button>
+
+                  {/* Edit Before Publish */}
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => handleCommit("draft", { redirectToEdit: true })}
+                    title="Save as draft and open the full Edit SEO Page editor before publishing"
+                    style={{
+                      padding: "8px 14px",
+                      background: "#d97706",
+                      color: "#ffffff",
+                      border: "none",
+                      borderRadius: 6,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      cursor: isSaving ? "not-allowed" : "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      boxShadow: "0 2px 4px rgba(217, 119, 6, 0.25)",
+                    }}
+                  >
+                    {savingAction === "edit" ? <Loader2 size={15} className="animate-spin" /> : <Edit2 size={15} />}
+                    <span>Edit Page</span>
                   </button>
 
                   {/* Publish Page */}
@@ -1306,7 +1369,7 @@ export default function DocumentImportModal({
                       boxShadow: "0 2px 4px rgba(13, 148, 136, 0.3)",
                     }}
                   >
-                    {isSaving ? <Loader2 size={16} className="animate-spin" /> : <Send size={15} />}
+                    {savingAction === "published" ? <Loader2 size={16} className="animate-spin" /> : <Send size={15} />}
                     <span>Publish Page</span>
                   </button>
                 </div>
