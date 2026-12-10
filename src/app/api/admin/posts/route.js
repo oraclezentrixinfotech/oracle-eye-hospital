@@ -4,6 +4,36 @@ import { isAdmin, unauthorized } from "@/lib/auth";
 import { clean, cleanMultiline, slugify } from "@/lib/validate";
 import { revalidatePath } from "next/cache";
 
+function postDatabaseError(error, operation) {
+  const code = typeof error?.code === "string" ? error.code : null;
+  console.error(`[admin/posts] Failed to ${operation}.`, {
+    name: error?.name || "Error",
+    code,
+  });
+
+  if (code === "P2002") {
+    return NextResponse.json(
+      { error: "This post URL is already in use. Please choose a different slug." },
+      { status: 409 }
+    );
+  }
+
+  if (code === "P2022") {
+    return NextResponse.json(
+      { error: "The post database schema is out of date. Apply the pending database migrations." },
+      { status: 500 }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      error: "The post could not be saved because of a database error. Please try again.",
+      ...(code ? { code } : {}),
+    },
+    { status: 500 }
+  );
+}
+
 export async function GET(req) {
   if (!isAdmin()) return unauthorized();
 
@@ -46,7 +76,13 @@ export async function POST(req) {
   }
 
   // Check unique slug
-  const existing = await prisma.post.findUnique({ where: { slug } });
+  let existing;
+  try {
+    existing = await prisma.post.findUnique({ where: { slug } });
+  } catch (error) {
+    return postDatabaseError(error, "check the post slug");
+  }
+
   if (existing) {
     return NextResponse.json(
       { error: `The slug "${slug}" is already in use. Please enter a different slug.` },
@@ -62,9 +98,14 @@ export async function POST(req) {
     return NextResponse.json({ error: "Body content is required." }, { status: 400 });
   }
 
-  const post = await prisma.post.create({
-    data: { title, slug, excerpt, body, type, image, published },
-  });
+  let post;
+  try {
+    post = await prisma.post.create({
+      data: { title, slug, excerpt, body, type, image, published },
+    });
+  } catch (error) {
+    return postDatabaseError(error, "save the post");
+  }
 
   // Revalidate public and admin paths
   if (type === "NEWS") {

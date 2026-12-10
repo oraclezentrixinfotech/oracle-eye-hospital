@@ -40,14 +40,15 @@ export default function BlogDetailClient({
       continue;
     }
 
-    if (block.type === "h2" || block.type === "h3") {
+    if (/^h[1-6]$/.test(block.type)) {
       if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
         groupedSections.push(currentGroup);
       }
+      const headingLevel = Number(block.type.slice(1));
       currentGroup = {
         id: block.id || `section-${groupedSections.length + 1}`,
         heading: block.text,
-        headingLevel: block.type === "h3" ? 3 : 2,
+        headingLevel: headingLevel,
         contentBlocks: [],
       };
       continue;

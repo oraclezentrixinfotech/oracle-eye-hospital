@@ -337,7 +337,7 @@ export default function PostManager({ type, rows = [] }) {
                 <textarea
                   rows={8}
                   required
-                  placeholder="Full post content. Blank lines represent paragraph breaks..."
+                  placeholder={"Full post content.\nUse ## Heading for a main heading and ### Subheading for a subheading.\nOr enter **Heading** on its own line. Use - item or 1. item for lists."}
                   value={form.body}
                   onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
                 />

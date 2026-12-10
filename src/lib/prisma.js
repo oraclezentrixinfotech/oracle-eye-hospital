@@ -39,10 +39,15 @@ console.log("[PRISMA INIT] dbUrl host:", dbUrl ? new URL(dbUrl).host : "NONE");
 
 // One shared client in dev (Next.js hot reload would otherwise open many DB connections)
 const globalForPrisma = globalThis;
-export const prisma =
-  globalForPrisma.prisma ||
-  new PrismaClient({
-    datasources: dbUrl ? { db: { url: dbUrl } } : undefined,
-  });
+const cachedClientMatchesUrl =
+  globalForPrisma.prisma && globalForPrisma.prismaDatabaseUrl === (dbUrl || null);
+export const prisma = cachedClientMatchesUrl
+  ? globalForPrisma.prisma
+  : new PrismaClient({
+      datasources: dbUrl ? { db: { url: dbUrl } } : undefined,
+    });
 
-if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
+if (process.env.NODE_ENV !== "production") {
+  globalForPrisma.prisma = prisma;
+  globalForPrisma.prismaDatabaseUrl = dbUrl || null;
+}
