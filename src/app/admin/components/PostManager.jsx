@@ -15,6 +15,7 @@ const EMPTY_FORM = {
   excerpt: "",
   body: "",
   image: "",
+  heroBadge: "",
   published: true,
 };
 
@@ -74,6 +75,7 @@ export default function PostManager({ type, rows = [] }) {
       excerpt: row.excerpt || "",
       body: row.body || "",
       image: row.image || "",
+      heroBadge: row.heroBadge || "",
       published: row.published ?? true,
     });
     setSlugCustomized(true); // Don't auto-overwrite existing slug when editing title
@@ -120,6 +122,7 @@ export default function PostManager({ type, rows = [] }) {
       excerpt: form.excerpt.trim(),
       body: form.body.trim(),
       image: form.image || null,
+      heroBadge: form.heroBadge.trim(),
       published: Boolean(form.published),
       type,
     };
@@ -328,6 +331,17 @@ export default function PostManager({ type, rows = [] }) {
                   placeholder="Short brief or summary for preview cards..."
                   value={form.excerpt}
                   onChange={(e) => setForm((prev) => ({ ...prev, excerpt: e.target.value }))}
+                />
+              </div>
+
+              <div className="adt-field" style={{ marginBottom: 16 }}>
+                <label>Hero Badge Pill Text (Optional)</label>
+                <input
+                  type="text"
+                  maxLength={255}
+                  placeholder="e.g. Eye Care Tips"
+                  value={form.heroBadge}
+                  onChange={(e) => setForm((prev) => ({ ...prev, heroBadge: e.target.value }))}
                 />
               </div>
 

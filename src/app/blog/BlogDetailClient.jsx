@@ -91,6 +91,9 @@ export default function BlogDetailClient({
               </div>
 
               <div className="oeh-blog-hero-copy">
+                {post.heroBadge && (
+                  <span className="seo-badge-pill oeh-blog-hero-badge">{post.heroBadge}</span>
+                )}
                 <h1 className="seo-hero-h1">{post.title}</h1>
 
                 {heroDescription && (

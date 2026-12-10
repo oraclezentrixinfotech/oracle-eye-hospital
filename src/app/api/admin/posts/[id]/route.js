@@ -23,6 +23,7 @@ export async function PUT(req, { params }) {
   const excerpt = cleanMultiline(b.excerpt, 1000);
   const body = cleanMultiline(b.body, 50000);
   const image = b.image !== undefined ? (b.image && typeof b.image === "string" ? clean(b.image, 500) : null) : existingPost.image;
+  const heroBadge = b.heroBadge !== undefined ? clean(b.heroBadge, 255) || null : existingPost.heroBadge;
   const published = b.published !== undefined ? Boolean(b.published) : existingPost.published;
 
   if (!title || title.length < 2) {
@@ -54,7 +55,7 @@ export async function PUT(req, { params }) {
 
   const updated = await prisma.post.update({
     where: { id },
-    data: { title, slug, excerpt, body, type, image, published },
+    data: { title, slug, excerpt, body, type, image, heroBadge, published },
   });
 
   // Revalidate paths

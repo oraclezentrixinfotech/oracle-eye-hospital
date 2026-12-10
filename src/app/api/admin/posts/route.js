@@ -61,6 +61,7 @@ export async function POST(req) {
   const excerpt = cleanMultiline(b.excerpt, 1000);
   const body = cleanMultiline(b.body, 50000);
   const image = b.image && typeof b.image === "string" ? clean(b.image, 500) : null;
+  const heroBadge = clean(b.heroBadge, 255) || null;
   const published = b.published === undefined ? true : Boolean(b.published);
 
   if (!type) {
@@ -101,7 +102,7 @@ export async function POST(req) {
   let post;
   try {
     post = await prisma.post.create({
-      data: { title, slug, excerpt, body, type, image, published },
+      data: { title, slug, excerpt, body, type, image, heroBadge, published },
     });
   } catch (error) {
     return postDatabaseError(error, "save the post");

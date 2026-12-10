@@ -57,6 +57,7 @@ export default async function BlogPost({ params }) {
         title: p.title,
         excerpt: p.excerpt,
         image: p.image,
+        heroBadge: p.heroBadge,
         type: p.type,
         body: p.body,
         createdAt: p.createdAt ? p.createdAt.toISOString() : null,

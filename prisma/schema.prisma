@@ -71,6 +71,7 @@ model Post {
   excerpt   String
   body      String
   image     String?
+  heroBadge String?
   published Boolean  @default(true)
   createdAt DateTime @default(now())
 
