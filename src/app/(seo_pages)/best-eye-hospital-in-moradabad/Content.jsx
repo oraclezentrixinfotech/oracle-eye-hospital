@@ -27,6 +27,7 @@ export const DEFAULT_EYE_HOSPITAL_FAQS = [
         answer:
             "A hospital is the better choice if you may need advanced tests, a surgical procedure, treatment for conditions such as glaucoma or retinal disease, or emergency care. A hospital offers these services together.",
     },
+
     {
         question: "Is cataract surgery safe and painful?",
         answer:
@@ -305,11 +306,7 @@ export default function Content({ faqs = DEFAULT_EYE_HOSPITAL_FAQS }) {
                                     <p className="seo-article-p">
                                         Sudden vision loss, chemical splashes, sharp injuries and severe pain demand immediate attention at a hospital equipped for eye emergencies.
                                     </p>
-                                    <p className="seo-article-p">
-                                        <em>
-                                            [Client to confirm and edit the exact list of services, procedures and technology available at Oracle Eye Hospital.]
-                                        </em>
-                                    </p>
+
                                 </div>
 
                                 {/* Block 4: Why Eye Care Matters */}
@@ -414,11 +411,7 @@ export default function Content({ faqs = DEFAULT_EYE_HOSPITAL_FAQS }) {
                                             <strong>Local accessibility:</strong> Quality eye care that is close to home saves time, travel and stress for families across the region.
                                         </li>
                                     </ul>
-                                    <p className="seo-article-p">
-                                        <em>
-                                            [Client to add: hospital address, number of years in service, doctor names and qualifications, patient numbers or surgeries performed, equipment, awards, accreditations and patient testimonials. Specific, verifiable details strengthen both trust and rankings.]
-                                        </em>
-                                    </p>
+
                                 </div>
 
                                 {/* Block 8: Questions To Ask */}
