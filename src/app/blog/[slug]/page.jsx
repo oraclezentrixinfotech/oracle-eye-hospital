@@ -1,7 +1,6 @@
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import { getPost } from "@/lib/posts";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
 import { parseBlogBody } from "@/lib/parseBlogBody";
 import BlogDetailClient from "../BlogDetailClient";
 
@@ -20,7 +19,6 @@ export default async function BlogPost({ params }) {
   let relatedPosts = [];
 
   try {
-    await ensureDbSchema();
     const [firstDoctor, fetchedRelated] = await Promise.all([
       prisma.doctor.findFirst({
         where: { active: true },

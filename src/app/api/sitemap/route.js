@@ -4,7 +4,6 @@ import path from "path";
 import { prisma } from "@/lib/prisma";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { SEO_PAGES as CODE_SEO_PAGES } from "@/app/(seo_pages)/_lib/pages";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
 import { getExcludedSitemapUrls, getCustomSitemapEntries } from "@/lib/sitemapDb";
 
 export const dynamic = "force-dynamic";
@@ -86,12 +85,25 @@ function parseCustomSitemapXml() {
 
 export async function GET() {
   try {
-    await ensureDbSchema();
-
     const urls = [];
     const seenLocs = new Set();
-    const excludedSet = await getExcludedSitemapUrls();
-    const dbCustom = await getCustomSitemapEntries();
+    const [excludedSet, dbCustom, dbSeoPages] = await Promise.all([
+      getExcludedSitemapUrls(),
+      getCustomSitemapEntries(),
+      prisma.seoPage.findMany({
+        where: { status: "published" },
+        select: {
+          slug: true,
+          canonicalUrl: true,
+          updatedAt: true,
+          createdAt: true,
+        },
+        orderBy: { updatedAt: "desc" },
+      }).catch((dbErr) => {
+        console.warn("DB SEO pages query note in sitemap:", dbErr?.message || dbErr);
+        return [];
+      }),
+    ]);
 
     // 1. Read entries from public/sitemap.xml (Custom & static URLs managed via Admin/code)
     const customEntries = parseCustomSitemapXml();
@@ -156,39 +168,20 @@ export async function GET() {
     }
 
     // 3. Dynamic SEO pages from Database (Admin created/managed)
-    try {
-      const dbSeoPages = await prisma.seoPage.findMany({
-        where: {
-          status: "published",
-        },
-        select: {
-          slug: true,
-          canonicalUrl: true,
-          updatedAt: true,
-          createdAt: true,
-        },
-        orderBy: {
-          updatedAt: "desc",
-        },
-      });
+    for (const page of dbSeoPages) {
+      if (!page.slug) continue;
+      const fullUrl = normalizeCanonicalUrl(page.canonicalUrl || page.slug);
 
-      for (const page of dbSeoPages) {
-        if (!page.slug) continue;
-        const fullUrl = normalizeCanonicalUrl(page.canonicalUrl || page.slug);
-
-        if (!excludedSet.has(fullUrl.toLowerCase()) && !seenLocs.has(fullUrl)) {
-          seenLocs.add(fullUrl);
-          const lastmod = formatDate(page.updatedAt || page.createdAt);
-          urls.push(`  <url>
+      if (!excludedSet.has(fullUrl.toLowerCase()) && !seenLocs.has(fullUrl)) {
+        seenLocs.add(fullUrl);
+        const lastmod = formatDate(page.updatedAt || page.createdAt);
+        urls.push(`  <url>
     <loc>${escapeXml(fullUrl)}</loc>
     <lastmod>${lastmod}</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>`);
-        }
       }
-    } catch (dbErr) {
-      console.warn("DB SEO pages query note in sitemap:", dbErr?.message || dbErr);
     }
 
     const xml = `<?xml version="1.0" encoding="UTF-8"?>

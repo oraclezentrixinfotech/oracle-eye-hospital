@@ -42,7 +42,7 @@ function formatDate(iso) {
   }
 }
 
-export default function PostManager({ type, rows = [] }) {
+export default function PostManager({ type, rows = [], serverPagination }) {
   const router = useRouter();
   const isNews = type === "NEWS";
   const singularLabel = isNews ? "News" : "Blog Post";
@@ -53,6 +53,7 @@ export default function PostManager({ type, rows = [] }) {
   const [form, setForm] = useState(EMPTY_FORM);
   const [slugCustomized, setSlugCustomized] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [editLoading, setEditLoading] = useState(false);
   const [formError, setFormError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -61,19 +62,20 @@ export default function PostManager({ type, rows = [] }) {
   function openAdd() {
     setEditTarget(null);
     setForm(EMPTY_FORM);
+    setEditLoading(false);
     setSlugCustomized(false);
     setFormError("");
     setModalOpen(true);
   }
 
   // ── Open Edit Modal ─────────────────────────────────────────────
-  function openEdit(row) {
+  async function openEdit(row) {
     setEditTarget(row);
     setForm({
       title: row.title || "",
       slug: row.slug || "",
-      excerpt: row.excerpt || "",
-      body: row.body || "",
+      excerpt: "",
+      body: "",
       image: row.image || "",
       heroBadge: row.heroBadge || "",
       published: row.published ?? true,
@@ -81,6 +83,27 @@ export default function PostManager({ type, rows = [] }) {
     setSlugCustomized(true); // Don't auto-overwrite existing slug when editing title
     setFormError("");
     setModalOpen(true);
+    setEditLoading(true);
+
+    try {
+      const res = await fetch(`/api/admin/posts/${row.id}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load post.");
+
+      setForm({
+        title: data.title || "",
+        slug: data.slug || "",
+        excerpt: data.excerpt || "",
+        body: data.body || "",
+        image: data.image || "",
+        heroBadge: data.heroBadge || "",
+        published: data.published ?? true,
+      });
+    } catch (error) {
+      setFormError(error.message || "Failed to load post.");
+    } finally {
+      setEditLoading(false);
+    }
   }
 
   // ── Handle Title Change (Auto-generate slug if not customized) ──
@@ -109,6 +132,7 @@ export default function PostManager({ type, rows = [] }) {
   // ── Save (Add / Edit) ───────────────────────────────────────────
   async function handleSave(e) {
     e.preventDefault();
+    if (editLoading || (editTarget && formError)) return;
     setSaving(true);
     setFormError("");
 
@@ -240,6 +264,7 @@ export default function PostManager({ type, rows = [] }) {
           columns={columns}
           rows={rows}
           searchKeys={["title", "slug", "excerpt"]}
+          serverPagination={serverPagination}
           onEdit={openEdit}
           onDelete={(row) => setDeleteTarget(row)}
         />
@@ -264,6 +289,11 @@ export default function PostManager({ type, rows = [] }) {
 
             <form onSubmit={handleSave}>
               {formError && <div className="adt-form-error">{formError}</div>}
+              {editLoading && <div className="adt-form-info">Loading post content…</div>}
+              <fieldset
+                disabled={editLoading}
+                style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+              >
 
               {/* Featured Image */}
               <div style={{ marginBottom: 16 }}>
@@ -372,7 +402,7 @@ export default function PostManager({ type, rows = [] }) {
 
               {/* Actions */}
               <div className="adt-form-actions">
-                <button type="submit" className="adt-btn-save" disabled={saving}>
+                <button type="submit" className="adt-btn-save" disabled={saving || editLoading}>
                   {saving ? (
                     <>
                       <Loader2 size={14} className="adt-spin" /> Saving…
@@ -390,6 +420,7 @@ export default function PostManager({ type, rows = [] }) {
                   Cancel
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </div>

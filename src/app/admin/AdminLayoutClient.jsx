@@ -73,7 +73,7 @@ export default function AdminLayoutClient({ children }) {
                 {navItems.map((item) => {
                   const isActive = item.exact ? pathname === item.href : pathname.startsWith(item.href);
                   return (
-                    <Link key={item.href} href={item.href} prefetch={true} className={`ad-nav-light-subitem ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
+                    <Link key={item.href} href={item.href} prefetch={false} className={`ad-nav-light-subitem ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
                       <ChevronRight size={14} className="ad-sub-icon" />
                       <span>{item.label}</span>
                     </Link>

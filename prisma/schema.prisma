@@ -48,6 +48,9 @@ model Appointment {
   createdAt     DateTime          @default(now())
 
   @@index([status, createdAt])
+  @@index([createdAt])
+  @@index([preferredDate])
+  @@index([name])
 }
 
 // Contact page messages
@@ -60,6 +63,11 @@ model Enquiry {
   message   String
   isRead    Boolean  @default(false)
   createdAt DateTime @default(now())
+
+  @@index([isRead, createdAt])
+  @@index([createdAt])
+  @@index([name])
+  @@index([subject])
 }
 
 // Blogs and News & Events share one table (type decides where it shows)
@@ -76,6 +84,8 @@ model Post {
   createdAt DateTime @default(now())
 
   @@index([type, published, createdAt])
+  @@index([type, createdAt])
+  @@index([type, title])
 }
 
 model Video {
@@ -86,7 +96,10 @@ model Video {
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([sortOrder])
 }
+
 model Photo {
   id        Int      @id @default(autoincrement())
   title     String
@@ -94,6 +107,8 @@ model Photo {
   status    Boolean  @default(true)
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
+
+  @@index([sortOrder])
 }
 
 model Setting {
@@ -116,30 +131,31 @@ model Doctor {
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
+  @@index([active, sortOrder, id], map: "doctors_active_sort_order_idx")
   @@map("doctors")
 }
 
 model SeoPage {
-  id              Int      @id @default(autoincrement())
-  slug            String   @unique
-  status          String   @default("draft")
-  metaTitle       String?  @map("meta_title")
-  metaDescription String?  @map("meta_description")
+  id              Int       @id @default(autoincrement())
+  slug            String    @unique
+  status          String    @default("draft")
+  metaTitle       String?   @map("meta_title")
+  metaDescription String?   @map("meta_description")
   keywords        String?
-  canonicalUrl    String?  @map("canonical_url")
-  ogImage         String?  @map("og_image")
-  heroBadge       String?  @map("hero_badge")
-  h1Title         String   @map("h1_title")
-  heroSubtitle    String?  @map("hero_subtitle")
-  heroImage       String?  @map("hero_image")
-  heroChips       Json?    @default("[]") @map("hero_chips")
-  ctaPrimaryText  String?  @default("Book Consultation") @map("cta_primary_text")
-  ctaPrimaryLink  String?  @default("https://www.oracleeyehospital.com/") @map("cta_primary_link")
-  ctaPhone        String?  @default("+919458422606") @map("cta_phone")
-  sections        Json?    @default("[]")
-  doctorIds       Int[]    @default([]) @map("doctor_ids")
+  canonicalUrl    String?   @map("canonical_url")
+  ogImage         String?   @map("og_image")
+  heroBadge       String?   @map("hero_badge")
+  h1Title         String    @map("h1_title")
+  heroSubtitle    String?   @map("hero_subtitle")
+  heroImage       String?   @map("hero_image")
+  heroChips       Json?     @default("[]") @map("hero_chips")
+  ctaPrimaryText  String?   @default("Book Consultation") @map("cta_primary_text")
+  ctaPrimaryLink  String?   @default("https://www.oracleeyehospital.com/") @map("cta_primary_link")
+  ctaPhone        String?   @default("+919458422606") @map("cta_phone")
+  sections        Json?     @default("[]")
+  doctorIds       Int[]     @default([]) @map("doctor_ids")
   faqs            Json?     @default("[]")
-  customSchema    String?   @db.Text @map("custom_schema")
+  customSchema    String?   @map("custom_schema") @db.Text
   schemaJson      Json?     @map("schema_json")
   schemaUpdatedAt DateTime? @map("schema_updated_at")
   relatedIds      Int[]     @default([]) @map("related_ids")
@@ -147,6 +163,9 @@ model SeoPage {
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
-  @@index([status, slug])
+  @@index([status, slug], map: "idx_seo_pages_status_slug")
+  @@index([status, updatedAt(sort: Desc)], map: "idx_seo_pages_status_updated_at")
+  @@index([createdAt])
+  @@index([h1Title])
   @@map("seo_pages")
-}
+}

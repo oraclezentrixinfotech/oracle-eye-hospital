@@ -4,6 +4,32 @@ import { isAdmin, unauthorized } from "@/lib/auth";
 import { clean, cleanMultiline, slugify } from "@/lib/validate";
 import { revalidatePath } from "next/cache";
 
+export async function GET(_req, { params }) {
+  if (!isAdmin()) return unauthorized();
+
+  const id = params?.id;
+  if (!id) return NextResponse.json({ error: "Post ID is required." }, { status: 400 });
+
+  const post = await prisma.post.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      type: true,
+      slug: true,
+      title: true,
+      excerpt: true,
+      body: true,
+      image: true,
+      heroBadge: true,
+      published: true,
+      createdAt: true,
+    },
+  });
+  if (!post) return NextResponse.json({ error: "Post not found." }, { status: 404 });
+
+  return NextResponse.json(post);
+}
+
 export async function PUT(req, { params }) {
   if (!isAdmin()) return unauthorized();
 

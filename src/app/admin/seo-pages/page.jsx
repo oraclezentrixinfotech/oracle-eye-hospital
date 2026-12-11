@@ -2,46 +2,55 @@ import { redirect } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import { isAdmin } from "@/lib/auth";
 import SeoPageListClient from "./SeoPageListClient";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
+import {
+  getAdminPage,
+  parseAdminListQuery,
+  withAdminSearch,
+} from "@/lib/adminListQuery";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Manage SEO Pages — Admin | Oracle Eye Hospital" };
 
-export default async function AdminSeoPagesPage() {
+const SORT_FIELDS = ["h1Title", "slug", "status", "createdAt"];
+
+export default async function AdminSeoPagesPage({ searchParams = {} }) {
   if (!isAdmin()) redirect("/admin/login");
 
-  let pages = [];
-  let doctors = [];
+  const query = parseAdminListQuery(searchParams, {
+    sortFields: SORT_FIELDS,
+    defaultSort: "createdAt",
+  });
+  const where = withAdminSearch(
+    undefined,
+    query.search,
+    ["h1Title", "slug", "metaTitle", "keywords", "heroBadge"],
+  );
+  const list = await getAdminPage(
+    prisma.seoPage,
+    query,
+    where,
+    {
+      id: true,
+      slug: true,
+      status: true,
+      h1Title: true,
+      heroBadge: true,
+      heroImage: true,
+      createdAt: true,
+    },
+    [{ [query.sortKey]: query.direction }, { id: "desc" }],
+  );
 
-  try {
-    await ensureDbSchema();
-    const [fetchedPages, fetchedDoctors] = await Promise.all([
-      prisma.seoPage.findMany({
-        orderBy: { createdAt: "desc" },
-      }),
-      prisma.doctor.findMany({
-        where: { active: true },
-        select: { id: true, name: true, role: true, qualification: true },
-        orderBy: { sortOrder: "asc" },
-      }),
-    ]);
-    pages = fetchedPages || [];
-    doctors = fetchedDoctors || [];
-  } catch (err) {
-    console.error("AdminSeoPagesPage DB error:", err?.message || err);
-  }
-
-  const rows = (pages || []).map((p) => ({
+  const rows = list.rows.map((p) => ({
     ...p,
     createdAt: p.createdAt ? p.createdAt.toISOString() : null,
     updatedAt: p.updatedAt ? p.updatedAt.toISOString() : null,
   }));
 
-  const allPages = (pages || []).filter((p) => p.status === "published").map((p) => ({
-    id: p.id,
-    slug: p.slug,
-    h1Title: p.h1Title,
-  }));
-
-  return <SeoPageListClient rows={rows} doctorsList={doctors} allPages={allPages} />;
+  return (
+    <SeoPageListClient
+      rows={rows}
+      serverPagination={list.pagination}
+    />
+  );
 }

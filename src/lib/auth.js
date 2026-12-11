@@ -7,8 +7,11 @@ import { prisma } from "@/lib/prisma";
 import fs from "fs";
 import path from "path";
 
+let envLoaded = false;
+
 function ensureEnvLoaded() {
-  if (process.env.AUTH_SECRET && process.env.ADMIN_EMAIL) return;
+  if (envLoaded) return;
+  envLoaded = true;
   try {
     const envPath = path.resolve(process.cwd(), ".env");
     if (fs.existsSync(envPath)) {

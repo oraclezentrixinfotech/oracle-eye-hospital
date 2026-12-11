@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { Eye, Trash2, Download, X, Calendar, User, Phone, Mail, Stethoscope, Clock, ChevronUp, ChevronDown } from "lucide-react";
 import ConfirmModal from "../components/ConfirmModal";
 import { toast } from "../components/Toast";
+import { useAdminListNavigation } from "../useAdminListNavigation";
 import "../admin.css";
 import "../components/datatable.css";
 
@@ -39,15 +40,16 @@ function formatDateOnly(isoStr) {
   }
 }
 
-export default function AppointmentsClient({ initialRows }) {
+export default function AppointmentsClient({ initialRows, pagination, statusCounts = {} }) {
   const router = useRouter();
   const [rows, setRows] = useState(initialRows || []);
-  const [statusFilter, setStatusFilter] = useState("ALL");
-  const [search, setSearch] = useState("");
-  const [entries, setEntries] = useState(10);
-  const [page, setPage] = useState(1);
-  const [sortKey, setSortKey] = useState("createdAt");
-  const [sortAsc, setSortAsc] = useState(false);
+  const { search, setSearch, updateQuery, isPending } = useAdminListNavigation(pagination);
+  const statusFilter = pagination.statusFilter || "ALL";
+  const entries = pagination.pageSize;
+  const page = pagination.page;
+  const sortKey = pagination.sortKey;
+  const sortAsc = pagination.sortAsc;
+  const [exporting, setExporting] = useState(false);
 
   // View modal state
   const [viewTarget, setViewTarget] = useState(null);
@@ -62,10 +64,6 @@ export default function AppointmentsClient({ initialRows }) {
   useEffect(() => {
     setRows(initialRows || []);
   }, [initialRows]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [search, statusFilter, entries]);
 
   // ── Status change handler ─────────────────────────────────────────
   async function handleStatusChange(id, newStatus) {
@@ -123,13 +121,19 @@ export default function AppointmentsClient({ initialRows }) {
   }
 
   // ── CSV Export ────────────────────────────────────────────────────
-  function exportCSV() {
-    if (rows.length === 0) {
-      toast("No appointments to export", "info");
-      return;
-    }
+  async function exportCSV() {
+    setExporting(true);
+    try {
+      const response = await fetch("/api/admin/appointments/export");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Failed to export appointments");
+      const exportRows = data.rows || [];
+      if (exportRows.length === 0) {
+        toast("No appointments to export", "info");
+        return;
+      }
 
-    const headers = [
+      const headers = [
       "ID",
       "Received Date",
       "Name",
@@ -142,16 +146,16 @@ export default function AppointmentsClient({ initialRows }) {
       "Message",
     ];
 
-    const csvRows = [headers.join(",")];
+      const csvRows = [headers.join(",")];
 
-    rows.forEach((row) => {
-      const escape = (val) => {
+      exportRows.forEach((row) => {
+        const escape = (val) => {
         if (val == null) return '""';
         const str = String(val).replace(/"/g, '""');
         return `"${str}"`;
       };
 
-      const rowValues = [
+        const rowValues = [
         escape(row.id),
         escape(row.createdAt ? formatDate(row.createdAt) : ""),
         escape(row.name),
@@ -164,69 +168,36 @@ export default function AppointmentsClient({ initialRows }) {
         escape(row.message || ""),
       ];
 
-      csvRows.push(rowValues.join(","));
-    });
+        csvRows.push(rowValues.join(","));
+      });
 
-    const csvContent = csvRows.join("\r\n");
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute("download", `appointments_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    toast("Appointments CSV downloaded", "success");
-  }
-
-  // ── Filter & Search ───────────────────────────────────────────────
-  const filtered = useMemo(() => {
-    return rows.filter((row) => {
-      // Status filter
-      if (statusFilter !== "ALL" && row.status !== statusFilter) {
-        return false;
-      }
-      // Search
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const matches =
-          (row.name && row.name.toLowerCase().includes(q)) ||
-          (row.phone && row.phone.toLowerCase().includes(q)) ||
-          (row.email && row.email.toLowerCase().includes(q)) ||
-          (row.doctor && row.doctor.toLowerCase().includes(q)) ||
-          (row.service && row.service.toLowerCase().includes(q));
-        if (!matches) return false;
-      }
-      return true;
-    });
-  }, [rows, statusFilter, search]);
-
-  // ── Sort ──────────────────────────────────────────────────────────
-  const sorted = useMemo(() => {
-    if (!sortKey) return filtered;
-    return [...filtered].sort((a, b) => {
-      const av = a[sortKey] ?? "";
-      const bv = b[sortKey] ?? "";
-      if (av < bv) return sortAsc ? -1 : 1;
-      if (av > bv) return sortAsc ? 1 : -1;
-      return 0;
-    });
-  }, [filtered, sortKey, sortAsc]);
-
-  function handleSort(key) {
-    if (sortKey === key) setSortAsc((prev) => !prev);
-    else {
-      setSortKey(key);
-      setSortAsc(true);
+      const csvContent = csvRows.join("\r\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", `appointments_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast("Appointments CSV downloaded", "success");
+    } catch (error) {
+      toast(error.message || "Failed to export appointments", "error");
+    } finally {
+      setExporting(false);
     }
   }
 
-  // ── Pagination ────────────────────────────────────────────────────
-  const total = sorted.length;
+  function handleSort(key) {
+    const ascending = sortKey === key ? !sortAsc : true;
+    updateQuery({ sort: key, dir: ascending ? "asc" : "desc", page: 1 });
+  }
+
+  const total = pagination.total;
   const totalPages = Math.max(1, Math.ceil(total / entries));
-  const safePage = Math.min(page, totalPages);
-  const sliced = sorted.slice((safePage - 1) * entries, safePage * entries);
+  const safePage = page;
+  const sliced = rows;
   const from = total === 0 ? 0 : (safePage - 1) * entries + 1;
   const to = Math.min(safePage * entries, total);
 
@@ -247,20 +218,20 @@ export default function AppointmentsClient({ initialRows }) {
           {/* Status Filter */}
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => updateQuery({ status: e.target.value === "ALL" ? null : e.target.value, page: 1 })}
             className="adt-appointments-filter"
           >
-            <option value="ALL">All Statuses ({rows.length})</option>
+            <option value="ALL">All Statuses ({Object.values(statusCounts).reduce((sum, count) => sum + count, 0)})</option>
             {STATUS_OPTIONS.map((st) => (
               <option key={st} value={st}>
-                {st} ({rows.filter((r) => r.status === st).length})
+                {st} ({statusCounts[st] || 0})
               </option>
             ))}
           </select>
 
           {/* Export CSV Button */}
-          <button className="adt-btn-export" onClick={exportCSV}>
-            <Download size={14} /> Export CSV
+          <button className="adt-btn-export" onClick={exportCSV} disabled={exporting}>
+            <Download size={14} /> {exporting ? "Exporting..." : "Export CSV"}
           </button>
         </div>
       </div>
@@ -272,7 +243,7 @@ export default function AppointmentsClient({ initialRows }) {
           <div className="adt-entries">
             <label>
               Show{" "}
-              <select value={entries} onChange={(e) => setEntries(Number(e.target.value))}>
+              <select value={entries} onChange={(e) => updateQuery({ size: e.target.value, page: 1 })}>
                 {[10, 25, 50, 100].map((n) => (
                   <option key={n} value={n}>
                     {n}
@@ -298,7 +269,7 @@ export default function AppointmentsClient({ initialRows }) {
 
         {/* Table */}
         <div className="adt-table-wrap">
-          <table className="adt-table adt-appointments-table">
+          <table className="adt-table adt-appointments-table" aria-busy={isPending}>
             <thead>
               <tr>
                 <th className="adt-th adt-th-sr adt-appointment-col-sr">Sr. No.</th>
@@ -411,7 +382,7 @@ export default function AppointmentsClient({ initialRows }) {
             <button
               className="adt-page-btn"
               disabled={safePage === 1}
-              onClick={() => setPage((p) => p - 1)}
+              onClick={() => updateQuery({ page: page - 1 })}
             >
               Previous
             </button>
@@ -419,7 +390,7 @@ export default function AppointmentsClient({ initialRows }) {
               <button
                 key={n}
                 className={`adt-page-btn ${n === safePage ? "adt-page-active" : ""}`}
-                onClick={() => setPage(n)}
+                onClick={() => updateQuery({ page: n })}
               >
                 {n}
               </button>
@@ -427,7 +398,7 @@ export default function AppointmentsClient({ initialRows }) {
             <button
               className="adt-page-btn"
               disabled={safePage === totalPages}
-              onClick={() => setPage((p) => p + 1)}
+              onClick={() => updateQuery({ page: page + 1 })}
             >
               Next
             </button>

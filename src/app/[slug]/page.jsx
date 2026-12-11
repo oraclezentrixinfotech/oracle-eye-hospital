@@ -4,7 +4,6 @@ import { prisma } from "@/lib/prisma";
 import ServiceContentClient from "@/app/services/[slug]/ServiceContentClient";
 
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
 import { isAdmin } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +14,6 @@ export async function generateMetadata({ params }) {
 
   let seoPage = null;
   try {
-    await ensureDbSchema();
     const cleanSlug = decodeURIComponent(slug || "").trim().replace(/^\/+|\/+$/g, "");
     seoPage = await prisma.seoPage.findFirst({
       where: {
@@ -100,7 +98,6 @@ export default async function RootSeoPage({ params }) {
   let relatedServices = [];
 
   try {
-    await ensureDbSchema();
     const adminUser = isAdmin();
     const cleanSlug = decodeURIComponent(slug || "").trim().replace(/^\/+|\/+$/g, "");
 

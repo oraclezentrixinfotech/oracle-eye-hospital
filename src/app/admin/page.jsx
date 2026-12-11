@@ -8,45 +8,25 @@ export const dynamic = "force-dynamic";
 export default async function AdminPage() {
   if (!isAdmin()) redirect("/admin/login");
 
-  let counts = {
-    appointments: 0,
-    enquiries: 0,
-    news: 0,
-    photos: 0,
-    videos: 0,
+  const [result] = await prisma.$queryRaw`
+    SELECT
+      (SELECT COUNT(*)::int FROM "Appointment") AS appointments,
+      (SELECT COUNT(*)::int FROM "Enquiry") AS enquiries,
+      (SELECT COUNT(*)::int FROM "Post" WHERE type = 'NEWS') AS news,
+      (SELECT COUNT(*)::int FROM "Photo") AS photos,
+      (SELECT COUNT(*)::int FROM "Video") AS videos,
+      (SELECT COUNT(*)::int FROM seo_pages) AS "seoPages",
+      (SELECT COUNT(*)::int FROM seo_pages WHERE status = 'published') AS "seoPagesPublished"
+  `;
+  const counts = {
+    appointments: result.appointments,
+    enquiries: result.enquiries,
+    news: result.news,
+    photos: result.photos,
+    videos: result.videos,
+    seoPages: result.seoPages,
+    seoPagesPublished: result.seoPagesPublished,
   };
-
-  try {
-    const [
-      appointmentsCount, 
-      enquiriesCount, 
-      newsCount, 
-      photosCount, 
-      videosCount,
-      seoPagesTotal,
-      seoPagesPublished,
-    ] = await Promise.all([
-      prisma.appointment.count().catch(() => 0),
-      prisma.enquiry.count().catch(() => 0),
-      prisma.post.count({ where: { type: "NEWS" } }).catch(() => 0),
-      prisma.photo.count().catch(() => 0),
-      prisma.video.count().catch(() => 0),
-      prisma.seoPage.count().catch(() => 0),
-      prisma.seoPage.count({ where: { status: "published" } }).catch(() => 0),
-    ]);
-
-    counts = {
-      appointments: appointmentsCount || 0,
-      enquiries: enquiriesCount || 0,
-      news: newsCount || 0,
-      photos: photosCount || 0,
-      videos: videosCount || 0,
-      seoPages: seoPagesTotal || 0,
-      seoPagesPublished: seoPagesPublished || 0,
-    };
-  } catch (err) {
-    console.error("Failed to load admin counts from database:", err?.message || err);
-  }
 
   return <AdminPanel counts={counts} />;
 }

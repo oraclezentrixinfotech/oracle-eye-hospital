@@ -30,7 +30,7 @@ const COLUMNS = [
   { key: "active", label: "Status", render: r => <StatusBadge active={r.active} /> },
 ];
 
-export default function VideoClient({ rows }) {
+export default function VideoClient({ rows, serverPagination }) {
   const router = useRouter();
   const [modalOpen, setModalOpen] = useState(false);
   const [editTarget, setEditTarget] = useState(null); // null = add mode
@@ -134,6 +134,7 @@ export default function VideoClient({ rows }) {
           columns={COLUMNS}
           rows={rows}
           searchKeys={["title", "url"]}
+          serverPagination={serverPagination}
           onEdit={openEdit}
           onDelete={row => setDeleteTarget(row)}
         />
