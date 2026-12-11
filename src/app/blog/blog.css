@@ -436,6 +436,35 @@
   font-size: 15.5px;
 }
 
+.oeh-blog-rich-html blockquote {
+  border-left: 4px solid #137c8b;
+  background: #f8fafc;
+  padding: 12px 16px;
+  margin: 14px 0;
+  color: #334155;
+  font-style: italic;
+  border-radius: 0 8px 8px 0;
+  clear: both;
+}
+
+.oeh-blog-rich-html pre {
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 14px 16px;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  overflow-x: auto;
+  margin: 14px 0;
+  clear: both;
+}
+
+.oeh-blog-rich-html a {
+  color: #137c8b;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
 @media (max-width: 767px) {
   .seo-hero-section.oeh-blog-hero {
     padding: 28px 0 32px;

@@ -1,3 +1,5 @@
+import { sanitizeHtml } from "@/lib/sanitizeHtml";
+
 function slugifyHeading(text) {
   return String(text || "")
     .toLowerCase()
@@ -43,16 +45,52 @@ function looksLikePlainHeading(line) {
   );
 }
 
+function isRichHtmlBody(text) {
+  return /<\/?(?:p|h[1-6]|ul|ol|li|strong|em|b|i|u|s|a|blockquote|pre|code|table|thead|tbody|tr|th|td|img|br|div|span)\b[^>]*>/i.test(
+    text
+  );
+}
+
+function parseRichHtmlBody(rawBody, uniqueId) {
+  const cleanHtml = sanitizeHtml(rawBody);
+  if (!cleanHtml) return [];
+
+  const blocks = [];
+  const headingRegex = /<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi;
+  let lastIndex = 0;
+  let match;
+
+  while ((match = headingRegex.exec(cleanHtml)) !== null) {
+    const before = cleanHtml.slice(lastIndex, match.index).trim();
+    if (before) {
+      blocks.push({ type: "html", html: before });
+    }
+
+    const level = Number(match[1]);
+    const text = stripInlineHtml(match[2]);
+    if (text) {
+      blocks.push({ type: `h${level}`, id: uniqueId(text), text });
+    }
+    lastIndex = headingRegex.lastIndex;
+  }
+
+  const tail = cleanHtml.slice(lastIndex).trim();
+  if (tail) {
+    blocks.push({ type: "html", html: tail });
+  }
+
+  return blocks;
+}
+
 export function parseBlogBody(rawBody) {
   const normalized = String(rawBody || "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
     .trim();
 
-  const blocks = [];
-  const usedIds = new Set();
-  let list = null;
+  if (!normalized) return [];
 
+  const usedIds = new Set();
   const uniqueId = (text) => {
     const base = slugifyHeading(text) || "section";
     let id = base;
@@ -63,6 +101,13 @@ export function parseBlogBody(rawBody) {
     usedIds.add(id);
     return id;
   };
+
+  if (isRichHtmlBody(normalized)) {
+    return parseRichHtmlBody(normalized, uniqueId);
+  }
+
+  const blocks = [];
+  let list = null;
 
   const flushList = () => {
     if (list && list.items.length > 0) blocks.push(list);

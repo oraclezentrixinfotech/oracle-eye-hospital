@@ -146,6 +146,16 @@ export default function BlogDetailClient({
                       )}
 
                       {sec.contentBlocks.map((blk, bIdx) => {
+                        if (blk.type === "html" && blk.html) {
+                          return (
+                            <div
+                              key={bIdx}
+                              className="seo-article-p oeh-blog-rich-html"
+                              dangerouslySetInnerHTML={{ __html: blk.html }}
+                            />
+                          );
+                        }
+
                         if (blk.type === "p") {
                           return (
                             <p key={bIdx} className="seo-article-p">

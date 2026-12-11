@@ -21,7 +21,8 @@ function formatDisplayDate(isoStr) {
 }
 
 function estimateReadMinutes(text) {
-  const words = String(text || "")
+  const plain = String(text || "").replace(/<[^>]+>/g, " ");
+  const words = plain
     .trim()
     .split(/\s+/)
     .filter(Boolean).length;

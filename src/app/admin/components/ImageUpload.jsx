@@ -1,18 +1,32 @@
 "use client";
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { Upload, X, CheckCircle, Loader2 } from "lucide-react";
 import { compressImageToMaxLimit } from "@/lib/imageCompressor";
 import "./datatable.css";
 
 // onUpload(url) called after successful Cloudinary upload
-export default function ImageUpload({ currentUrl, onUpload, label = "Image", mediaType = "image" }) {
-  const [preview, setPreview] = useState(currentUrl || "");
+export default function ImageUpload({
+  currentUrl,
+  value,
+  onUpload,
+  onChange,
+  label = "Image",
+  mediaType = "image",
+}) {
+  const resolvedUrl = currentUrl !== undefined ? currentUrl : value || "";
+  const emitUpload = onUpload || onChange;
+
+  const [preview, setPreview] = useState(resolvedUrl || "");
   const [progress, setProgress] = useState(0); // 0-100
   const [uploading, setUploading] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [error, setError] = useState("");
   const inputRef = useRef(null);
   const isVideo = mediaType === "video";
+
+  useEffect(() => {
+    setPreview(resolvedUrl || "");
+  }, [resolvedUrl]);
 
   async function handleFile(e) {
     const rawFile = e.target.files?.[0];
@@ -21,20 +35,29 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
     setError("");
     setProgress(0);
     setUploading(true);
+    const localBlobUrl = URL.createObjectURL(rawFile);
 
     try {
       let fileToUpload = rawFile;
 
       // Instant local preview
-      setPreview(URL.createObjectURL(rawFile));
+      setPreview(localBlobUrl);
 
       // Client-side compress images to under 1 MB
-      if (!isVideo && rawFile.type.startsWith("image/")) {
+      const isImageFile =
+        !isVideo &&
+        (rawFile.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|avif|bmp)$/i.test(rawFile.name || ""));
+      if (isImageFile) {
         setStatusText("Optimizing image under 1 MB...");
-        fileToUpload = await compressImageToMaxLimit(rawFile, 1024 * 1024);
+        try {
+          fileToUpload = await compressImageToMaxLimit(rawFile, 1024 * 1024);
+        } catch {
+          // If browser canvas compression fails for an exotic image, fall back to rawFile
+          fileToUpload = rawFile;
+        }
       }
 
-      setStatusText("Uploading to Cloudinary...");
+      setStatusText("Uploading image...");
       const fd = new FormData();
       fd.append("file", fileToUpload);
 
@@ -50,29 +73,39 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
         };
 
         xhr.onload = () => {
+          let data = {};
+          try {
+            data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+          } catch {
+            reject(new Error(`Upload failed (server returned status ${xhr.status}).`));
+            return;
+          }
+
           if (xhr.status >= 200 && xhr.status < 300) {
-            const data = JSON.parse(xhr.responseText);
             if (data.url) resolve(data.url);
             else reject(new Error(data.error || "Upload failed."));
           } else {
-            const data = JSON.parse(xhr.responseText || "{}");
             reject(new Error(data.error || `Server error ${xhr.status}`));
           }
         };
 
         xhr.onerror = () => reject(new Error("Network error during upload."));
+        xhr.onabort = () => reject(new Error("Upload was cancelled."));
         xhr.send(fd);
       });
 
       setProgress(100);
       setStatusText("");
-      onUpload(url);
+      setPreview(url);
+      emitUpload?.(url);
     } catch (err) {
       setError(err.message || "Failed to process and upload image.");
-      setPreview(currentUrl || "");
+      setPreview(resolvedUrl || "");
       setStatusText("");
     } finally {
+      URL.revokeObjectURL(localBlobUrl);
       setUploading(false);
+      if (inputRef.current) inputRef.current.value = "";
     }
   }
 
@@ -80,8 +113,14 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
     setPreview("");
     setProgress(0);
     setError("");
-    onUpload("");
+    emitUpload?.("");
     if (inputRef.current) inputRef.current.value = "";
+  }
+
+  function openPicker() {
+    if (!uploading) {
+      inputRef.current?.click();
+    }
   }
 
   return (
@@ -97,7 +136,9 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
             <img src={preview} alt="Preview" className="iup-preview-img" />
           )}
           {progress === 100 && !uploading && (
-            <span className="iup-done"><CheckCircle size={14} /> Uploaded</span>
+            <span className="iup-done">
+              <CheckCircle size={14} /> Uploaded
+            </span>
           )}
           {!uploading && (
             <button type="button" className="iup-clear" onClick={clearImage} title="Remove">
@@ -106,9 +147,22 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
           )}
         </div>
       ) : (
-        <div className="iup-dropzone" onClick={() => inputRef.current?.click()}>
-          <Upload size={22} color="#9ca3af" />
-          <span>Click to choose {isVideo ? "video" : "image"}</span>
+        <div
+          className="iup-dropzone"
+          role="button"
+          tabIndex={0}
+          onClick={openPicker}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openPicker();
+            }
+          }}
+        >
+          <Upload size={22} color="#64748b" />
+          <span style={{ color: "#334155", fontWeight: 500 }}>
+            Click to choose {isVideo ? "video" : "image"}
+          </span>
           <span className="iup-hint">
             {isVideo ? "MP4, WebM, MOV · max 100 MB" : "JPG, PNG, WebP · max 5 MB"}
           </span>
@@ -118,7 +172,17 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
       {/* Uploading Loader & Status */}
       {uploading && (
         <div style={{ marginTop: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#0d9488", marginBottom: 4, fontWeight: 600 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12,
+              color: "#0d9488",
+              marginBottom: 4,
+              fontWeight: 600,
+            }}
+          >
             <Loader2 size={14} className="adt-spin" />
             <span>{statusText || "Processing image..."}</span>
           </div>
@@ -132,17 +196,19 @@ export default function ImageUpload({ currentUrl, onUpload, label = "Image", med
       {/* Error */}
       {error && <div className="iup-error">{error}</div>}
 
-      {/* Change button when preview exists */}
-      {preview && !uploading && (
-        <button type="button" className="iup-change-btn" onClick={() => inputRef.current?.click()}>
-          Change {isVideo ? "video" : "image"}
-        </button>
+      {/* Explicit Upload / Change button */}
+      {!uploading && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button type="button" className="iup-change-btn" onClick={openPicker}>
+            {preview ? `Change ${isVideo ? "video" : "image"}` : `Upload ${isVideo ? "video" : "image"}`}
+          </button>
+        </div>
       )}
 
       <input
         ref={inputRef}
         type="file"
-        accept={isVideo ? "video/mp4,video/webm,video/quicktime" : "image/jpeg,image/png,image/webp"}
+        accept={isVideo ? "video/mp4,video/webm,video/quicktime" : "image/jpeg,image/png,image/webp,image/gif,image/avif"}
         style={{ display: "none" }}
         onChange={handleFile}
       />

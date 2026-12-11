@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Plus, X, Loader2, RefreshCw } from "lucide-react";
 import DataTable from "./DataTable";
@@ -54,22 +55,32 @@ export default function PostManager({ type, rows = [], serverPagination }) {
   const [slugCustomized, setSlugCustomized] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [formError, setFormError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
   // ── Open Add Modal ──────────────────────────────────────────────
   function openAdd() {
+    if (!isNews) {
+      router.push("/admin/blog/new");
+      return;
+    }
     setEditTarget(null);
     setForm(EMPTY_FORM);
     setEditLoading(false);
+    setLoadError("");
     setSlugCustomized(false);
     setFormError("");
     setModalOpen(true);
   }
 
-  // ── Open Edit Modal ─────────────────────────────────────────────
+  // ── Open Edit Modal / Page ──────────────────────────────────────
   async function openEdit(row) {
+    if (!isNews) {
+      router.push(`/admin/blog/${row.id}/edit`);
+      return;
+    }
     setEditTarget(row);
     setForm({
       title: row.title || "",
@@ -81,6 +92,7 @@ export default function PostManager({ type, rows = [], serverPagination }) {
       published: row.published ?? true,
     });
     setSlugCustomized(true); // Don't auto-overwrite existing slug when editing title
+    setLoadError("");
     setFormError("");
     setModalOpen(true);
     setEditLoading(true);
@@ -100,7 +112,9 @@ export default function PostManager({ type, rows = [], serverPagination }) {
         published: data.published ?? true,
       });
     } catch (error) {
-      setFormError(error.message || "Failed to load post.");
+      const msg = error.message || "Failed to load post.";
+      setLoadError(msg);
+      setFormError(msg);
     } finally {
       setEditLoading(false);
     }
@@ -132,7 +146,7 @@ export default function PostManager({ type, rows = [], serverPagination }) {
   // ── Save (Add / Edit) ───────────────────────────────────────────
   async function handleSave(e) {
     e.preventDefault();
-    if (editLoading || (editTarget && formError)) return;
+    if (editLoading || (editTarget && loadError)) return;
     setSaving(true);
     setFormError("");
 
@@ -253,9 +267,15 @@ export default function PostManager({ type, rows = [], serverPagination }) {
       {/* ── Header Card ── */}
       <div className="adt-header-card">
         <h2 className="adt-header-title">Manage {pluralLabel}</h2>
-        <button className="adt-btn-save" onClick={openAdd}>
-          <Plus size={15} /> Add {singularLabel}
-        </button>
+        {isNews ? (
+          <button className="adt-btn-save" onClick={openAdd}>
+            <Plus size={15} /> Add {singularLabel}
+          </button>
+        ) : (
+          <Link href="/admin/blog/new" prefetch={false} className="adt-btn-save">
+            <Plus size={15} /> Add {singularLabel}
+          </Link>
+        )}
       </div>
 
       {/* ── Table Card ── */}

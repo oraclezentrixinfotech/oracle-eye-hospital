@@ -37,6 +37,7 @@ import {
   Rows,
   Grid,
 } from "lucide-react";
+import ImageUpload from "../../components/ImageUpload";
 
 // Custom Image extension supporting .content-img class and data-align attribute
 const CustomImage = Image.extend({
@@ -69,8 +70,13 @@ export default function RichHtmlEditor({
   onToggleOrderedList,
   onEditorFocus,
   onEditorReady,
+  hideToolbar = false,
+  sourceMode: controlledSourceMode,
+  onSourceModeChange,
 }) {
-  const [sourceMode, setSourceMode] = useState(false);
+  const [internalSourceMode, setInternalSourceMode] = useState(false);
+  const sourceMode =
+    controlledSourceMode !== undefined ? controlledSourceMode : internalSourceMode;
   const [source, setSource] = useState(value || "");
   const [mounted, setMounted] = useState(false);
   const [headingDropdownOpen, setHeadingDropdownOpen] = useState(false);
@@ -231,8 +237,13 @@ export default function RichHtmlEditor({
   }, [value, editor, sourceMode]);
 
   function toggleSource() {
+    const nextMode = !sourceMode;
     if (!sourceMode) setSource(editor?.getHTML() || value || "");
-    setSourceMode((current) => !current);
+    if (onSourceModeChange) {
+      onSourceModeChange(nextMode);
+    } else {
+      setInternalSourceMode(nextMode);
+    }
   }
 
   function applySource(next) {
@@ -448,6 +459,7 @@ export default function RichHtmlEditor({
       )}
 
       {/* Modern Compact Toolbar with Dropdowns and Icons */}
+      {!hideToolbar && (
       <div
         className="rich-editor-toolbar"
         style={{
@@ -906,6 +918,7 @@ export default function RichHtmlEditor({
           </button>
         </div>
       </div>
+      )}
 
       {/* Editor Content Area */}
       {sourceMode ? (
@@ -1205,6 +1218,14 @@ export default function RichHtmlEditor({
             {/* Body Form */}
             <div style={{ padding: "18px 20px" }}>
               <div style={{ marginBottom: 14 }}>
+                <ImageUpload
+                  label="Upload Image from Computer"
+                  currentUrl={imageUrl}
+                  onUpload={(url) => setImageUrl(url)}
+                />
+              </div>
+
+              <div style={{ marginBottom: 14 }}>
                 <label
                   style={{
                     display: "block",
@@ -1214,7 +1235,7 @@ export default function RichHtmlEditor({
                     marginBottom: 6,
                   }}
                 >
-                  Image URL <span style={{ color: "#ef4444" }}>*</span>
+                  Or Enter Image URL <span style={{ color: "#ef4444" }}>*</span>
                 </label>
                 <input
                   type="text"

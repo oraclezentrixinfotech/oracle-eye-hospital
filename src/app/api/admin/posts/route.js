@@ -3,51 +3,42 @@ import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { clean, cleanMultiline, slugify } from "@/lib/validate";
 import { revalidatePath } from "next/cache";
-
-function postDatabaseError(error, operation) {
-  const code = typeof error?.code === "string" ? error.code : null;
-  console.error(`[admin/posts] Failed to ${operation}.`, {
-    name: error?.name || "Error",
-    code,
-  });
-
-  if (code === "P2002") {
-    return NextResponse.json(
-      { error: "This post URL is already in use. Please choose a different slug." },
-      { status: 409 }
-    );
-  }
-
-  if (code === "P2022") {
-    return NextResponse.json(
-      { error: "The post database schema is out of date. Apply the pending database migrations." },
-      { status: 500 }
-    );
-  }
-
-  return NextResponse.json(
-    {
-      error: "The post could not be saved because of a database error. Please try again.",
-      ...(code ? { code } : {}),
-    },
-    { status: 500 }
-  );
-}
+import {
+  BASE_POST_SELECT,
+  FULL_POST_SELECT,
+  normalizePostBody,
+  postDatabaseError,
+  runWithPostSchemaRetry,
+} from "@/lib/postSchema";
 
 export async function GET(req) {
   if (!isAdmin()) return unauthorized();
 
   const { searchParams } = new URL(req.url);
   const typeParam = searchParams.get("type");
-
   const where = typeParam === "NEWS" || typeParam === "BLOG" ? { type: typeParam } : {};
 
-  const posts = await prisma.post.findMany({
-    where,
-    orderBy: { createdAt: "desc" },
-  });
-
-  return NextResponse.json(posts);
+  try {
+    const posts = await runWithPostSchemaRetry(
+      () =>
+        prisma.post.findMany({
+          where,
+          orderBy: { createdAt: "desc" },
+          select: FULL_POST_SELECT,
+        }),
+      async () => {
+        const rows = await prisma.post.findMany({
+          where,
+          orderBy: { createdAt: "desc" },
+          select: BASE_POST_SELECT,
+        });
+        return rows.map((row) => ({ ...row, heroBadge: null }));
+      }
+    );
+    return NextResponse.json(posts);
+  } catch (error) {
+    return postDatabaseError(error, "load posts");
+  }
 }
 
 export async function POST(req) {
@@ -59,7 +50,7 @@ export async function POST(req) {
   const rawSlug = clean(b.slug, 120);
   const slug = slugify(rawSlug || title);
   const excerpt = cleanMultiline(b.excerpt, 1000);
-  const body = cleanMultiline(b.body, 50000);
+  const body = normalizePostBody(b.body);
   const image = b.image && typeof b.image === "string" ? clean(b.image, 500) : null;
   const heroBadge = clean(b.heroBadge, 255) || null;
   const published = b.published === undefined ? true : Boolean(b.published);
@@ -76,10 +67,13 @@ export async function POST(req) {
     return NextResponse.json({ error: "A valid slug is required." }, { status: 400 });
   }
 
-  // Check unique slug
+  // Check unique slug (minimal select avoids touching optional columns)
   let existing;
   try {
-    existing = await prisma.post.findUnique({ where: { slug } });
+    existing = await prisma.post.findUnique({
+      where: { slug },
+      select: { id: true },
+    });
   } catch (error) {
     return postDatabaseError(error, "check the post slug");
   }
@@ -101,9 +95,20 @@ export async function POST(req) {
 
   let post;
   try {
-    post = await prisma.post.create({
-      data: { title, slug, excerpt, body, type, image, heroBadge, published },
-    });
+    post = await runWithPostSchemaRetry(
+      () =>
+        prisma.post.create({
+          data: { title, slug, excerpt, body, type, image, heroBadge, published },
+          select: FULL_POST_SELECT,
+        }),
+      async () => {
+        const created = await prisma.post.create({
+          data: { title, slug, excerpt, body, type, image, published },
+          select: BASE_POST_SELECT,
+        });
+        return { ...created, heroBadge: null };
+      }
+    );
   } catch (error) {
     return postDatabaseError(error, "save the post");
   }
