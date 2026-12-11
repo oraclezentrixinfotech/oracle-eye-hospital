@@ -40,14 +40,15 @@ export default function BlogDetailClient({
       continue;
     }
 
-    if (block.type === "h2" || block.type === "h3") {
+    if (/^h[1-6]$/.test(block.type)) {
       if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
         groupedSections.push(currentGroup);
       }
+      const headingLevel = Number(block.type.slice(1));
       currentGroup = {
         id: block.id || `section-${groupedSections.length + 1}`,
         heading: block.text,
-        headingLevel: block.type === "h3" ? 3 : 2,
+        headingLevel: headingLevel,
         contentBlocks: [],
       };
       continue;
@@ -90,6 +91,9 @@ export default function BlogDetailClient({
               </div>
 
               <div className="oeh-blog-hero-copy">
+                {post.heroBadge && (
+                  <span className="seo-badge-pill oeh-blog-hero-badge">{post.heroBadge}</span>
+                )}
                 <h1 className="seo-hero-h1">{post.title}</h1>
 
                 {heroDescription && (
@@ -142,6 +146,16 @@ export default function BlogDetailClient({
                       )}
 
                       {sec.contentBlocks.map((blk, bIdx) => {
+                        if (blk.type === "html" && blk.html) {
+                          return (
+                            <div
+                              key={bIdx}
+                              className="seo-article-p oeh-blog-rich-html"
+                              dangerouslySetInnerHTML={{ __html: blk.html }}
+                            />
+                          );
+                        }
+
                         if (blk.type === "p") {
                           return (
                             <p key={bIdx} className="seo-article-p">

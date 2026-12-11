@@ -826,7 +826,7 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
         <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: 1 }}>
           <Link
             href="/admin/seo-pages"
-            prefetch={true}
+            prefetch={false}
             title="Back to SEO Pages List"
             style={{
               height: 32,

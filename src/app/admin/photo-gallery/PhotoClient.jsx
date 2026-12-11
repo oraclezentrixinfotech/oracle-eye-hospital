@@ -36,7 +36,7 @@ const COLUMNS = [
   { key: "status", label: "Status", render: (r) => <StatusBadge status={r.status} /> },
 ];
 
-export default function PhotoClient({ rows }) {
+export default function PhotoClient({ rows, serverPagination }) {
   const router = useRouter();
   const [modalOpen, setModalOpen] = useState(false);
   const [editTarget, setEditTarget] = useState(null); // null = add mode
@@ -154,6 +154,7 @@ export default function PhotoClient({ rows }) {
           columns={COLUMNS}
           rows={rows}
           searchKeys={["title"]}
+          serverPagination={serverPagination}
           onEdit={openEdit}
           onDelete={(row) => setDeleteTarget(row)}
         />

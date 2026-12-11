@@ -7,7 +7,6 @@ import { sanitizeSeoFaqs, sanitizeSeoSections } from "@/lib/sanitizeSeoPage";
 import { validateSchemaJson } from "@/lib/validateSchema";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { syncPageToSitemapFile } from "@/lib/sitemapSync";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
 import { addExcludedSitemapUrl, removeExcludedSitemapUrl, getCustomSitemapEntries, saveCustomSitemapEntries } from "@/lib/sitemapDb";
 
 export const dynamic = "force-dynamic";
@@ -21,7 +20,6 @@ export async function GET(req, { params }) {
   }
 
   try {
-    await ensureDbSchema();
     const page = await prisma.seoPage.findUnique({
       where: { id },
     });
@@ -46,8 +44,6 @@ export async function PUT(req, { params }) {
   }
 
   try {
-    await ensureDbSchema();
-
     const existing = await prisma.seoPage.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: "SEO page not found." }, { status: 404 });
@@ -204,8 +200,6 @@ export async function PATCH(req, { params }) {
   }
 
   try {
-    await ensureDbSchema();
-
     const existing = await prisma.seoPage.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: "SEO page not found." }, { status: 404 });
@@ -259,8 +253,6 @@ export async function DELETE(req, { params }) {
   }
 
   try {
-    await ensureDbSchema();
-
     const existing = await prisma.seoPage.findUnique({ where: { id } });
     if (!existing) {
       return NextResponse.json({ error: "SEO page not found." }, { status: 404 });

@@ -154,6 +154,53 @@ const photosData = [
   },
 ];
 
+const doctorsData = [
+  {
+    name: "Dr. Girjesh Kain",
+    role: "Founder & Managing Director",
+    qualification: "MS (Ophthalmology), FICO",
+    image: "/Assets/img/team/3.png",
+    bio: "Dr. Kain is an internationally trained cataract and refractive surgeon with fellowship honors. He has spearheaded modern micro-incision surgery techniques in Moradabad for more than 15 years.",
+    badgeText: "25,000+ Surgeries Done",
+    profileHref: "/girjesh-kain",
+    sortOrder: 1,
+    active: true,
+  },
+  {
+    name: "Dr. Rachana",
+    role: "Senior Ophthalmologist",
+    qualification: "MBBS, MS (Ophthalmology)",
+    image: "/Assets/img/team/8.png",
+    bio: "Dr. Rachana specializes in comprehensive eye diagnostics, complex cataract procedures, and customized intraocular lens selections to achieve optimal postoperative visual sharpness.",
+    badgeText: "Cataract & Comprehensive Care",
+    profileHref: "/doctor-team",
+    sortOrder: 2,
+    active: true,
+  },
+  {
+    name: "Dr. Ramesh Kumar Shukla",
+    role: "Senior Glaucoma Specialist",
+    qualification: "MBBS, MS (Ophthalmology)",
+    image: "/Assets/img/team/4.png",
+    bio: "Specialist in early glaucoma detection, medical management, laser trabeculoplasty, and advanced filtration microsurgeries.",
+    badgeText: "Glaucoma Specialist",
+    profileHref: "/doctor-team",
+    sortOrder: 3,
+    active: true,
+  },
+  {
+    name: "Dr. Sujata Tomar",
+    role: "Consultant Ophthalmologist",
+    qualification: "MBBS, MS (Ophthalmology)",
+    image: "/Assets/img/team/5.png",
+    bio: "Focuses on pediatric ophthalmology, strabismus evaluation, anterior segment conditions, and comprehensive family eye health.",
+    badgeText: "Pediatric & General Eye Care",
+    profileHref: "/doctor-team",
+    sortOrder: 4,
+    active: true,
+  },
+];
+
 const newsPostsData = [
   {
     type: "NEWS",
@@ -292,6 +339,12 @@ async function main() {
   // 0. Admin user (requires ADMIN_EMAIL and ADMIN_PASSWORD in env)
   const adminResult = await seedAdminFromEnv(prisma);
   console.log(`✓ Admin account ${adminResult.action} (id: ${adminResult.id}, email: ${adminResult.email})`);
+
+  // 0b. Seed the default doctor profiles only when no doctor data exists.
+  if ((await prisma.doctor.count()) === 0) {
+    await prisma.doctor.createMany({ data: doctorsData });
+    console.log(`✓ Seeded ${doctorsData.length} default doctors`);
+  }
 
   // 1. Settings
   for (const s of settingsData) {

@@ -14,8 +14,14 @@ const ALLOWED_TAGS = new Set([
 
 const ALLOWED_ATTRIBUTES = {
   a: new Set(["href", "title", "target", "rel"]),
-  th: new Set(["colspan", "rowspan", "scope", "align"]),
-  td: new Set(["colspan", "rowspan", "align"]),
+  p: new Set(["style"]),
+  h2: new Set(["style"]),
+  h3: new Set(["style"]),
+  h4: new Set(["style"]),
+  h5: new Set(["style"]),
+  h6: new Set(["style"]),
+  th: new Set(["colspan", "rowspan", "scope", "align", "style"]),
+  td: new Set(["colspan", "rowspan", "align", "style"]),
   span: new Set(["class"]),
   code: new Set(["class"]),
   img: new Set(["src", "alt", "width", "height", "loading", "class", "data-align"]),
@@ -54,6 +60,12 @@ export function sanitizeHtml(rawHtml) {
       if (attr === "src" && /^data:/i.test(value.trim())) return "";
       if (attr === "width" || attr === "height") {
         if (!/^\d{1,4}$/.test(value)) return "";
+      }
+      if (attr === "style") {
+        const alignMatch = value.match(/text-align\s*:\s*(left|center|right|justify)\s*;?/i);
+        if (!alignMatch) return "";
+        attrs.push(`style="text-align: ${alignMatch[1].toLowerCase()}"`);
+        return "";
       }
       attrs.push(`${attr}="${value.replace(/"/g, "&quot;")}"`);
       return "";

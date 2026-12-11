@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Plus, X, Loader2, RefreshCw } from "lucide-react";
 import DataTable from "./DataTable";
@@ -15,6 +16,7 @@ const EMPTY_FORM = {
   excerpt: "",
   body: "",
   image: "",
+  heroBadge: "",
   published: true,
 };
 
@@ -41,7 +43,7 @@ function formatDate(iso) {
   }
 }
 
-export default function PostManager({ type, rows = [] }) {
+export default function PostManager({ type, rows = [], serverPagination }) {
   const router = useRouter();
   const isNews = type === "NEWS";
   const singularLabel = isNews ? "News" : "Blog Post";
@@ -52,33 +54,70 @@ export default function PostManager({ type, rows = [] }) {
   const [form, setForm] = useState(EMPTY_FORM);
   const [slugCustomized, setSlugCustomized] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [editLoading, setEditLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [formError, setFormError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
   // ── Open Add Modal ──────────────────────────────────────────────
   function openAdd() {
+    if (!isNews) {
+      router.push("/admin/blog/new");
+      return;
+    }
     setEditTarget(null);
     setForm(EMPTY_FORM);
+    setEditLoading(false);
+    setLoadError("");
     setSlugCustomized(false);
     setFormError("");
     setModalOpen(true);
   }
 
-  // ── Open Edit Modal ─────────────────────────────────────────────
-  function openEdit(row) {
+  // ── Open Edit Modal / Page ──────────────────────────────────────
+  async function openEdit(row) {
+    if (!isNews) {
+      router.push(`/admin/blog/${row.id}/edit`);
+      return;
+    }
     setEditTarget(row);
     setForm({
       title: row.title || "",
       slug: row.slug || "",
-      excerpt: row.excerpt || "",
-      body: row.body || "",
+      excerpt: "",
+      body: "",
       image: row.image || "",
+      heroBadge: row.heroBadge || "",
       published: row.published ?? true,
     });
     setSlugCustomized(true); // Don't auto-overwrite existing slug when editing title
+    setLoadError("");
     setFormError("");
     setModalOpen(true);
+    setEditLoading(true);
+
+    try {
+      const res = await fetch(`/api/admin/posts/${row.id}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load post.");
+
+      setForm({
+        title: data.title || "",
+        slug: data.slug || "",
+        excerpt: data.excerpt || "",
+        body: data.body || "",
+        image: data.image || "",
+        heroBadge: data.heroBadge || "",
+        published: data.published ?? true,
+      });
+    } catch (error) {
+      const msg = error.message || "Failed to load post.";
+      setLoadError(msg);
+      setFormError(msg);
+    } finally {
+      setEditLoading(false);
+    }
   }
 
   // ── Handle Title Change (Auto-generate slug if not customized) ──
@@ -107,6 +146,7 @@ export default function PostManager({ type, rows = [] }) {
   // ── Save (Add / Edit) ───────────────────────────────────────────
   async function handleSave(e) {
     e.preventDefault();
+    if (editLoading || (editTarget && loadError)) return;
     setSaving(true);
     setFormError("");
 
@@ -120,6 +160,7 @@ export default function PostManager({ type, rows = [] }) {
       excerpt: form.excerpt.trim(),
       body: form.body.trim(),
       image: form.image || null,
+      heroBadge: form.heroBadge.trim(),
       published: Boolean(form.published),
       type,
     };
@@ -226,9 +267,15 @@ export default function PostManager({ type, rows = [] }) {
       {/* ── Header Card ── */}
       <div className="adt-header-card">
         <h2 className="adt-header-title">Manage {pluralLabel}</h2>
-        <button className="adt-btn-save" onClick={openAdd}>
-          <Plus size={15} /> Add {singularLabel}
-        </button>
+        {isNews ? (
+          <button className="adt-btn-save" onClick={openAdd}>
+            <Plus size={15} /> Add {singularLabel}
+          </button>
+        ) : (
+          <Link href="/admin/blog/new" prefetch={false} className="adt-btn-save">
+            <Plus size={15} /> Add {singularLabel}
+          </Link>
+        )}
       </div>
 
       {/* ── Table Card ── */}
@@ -237,6 +284,7 @@ export default function PostManager({ type, rows = [] }) {
           columns={columns}
           rows={rows}
           searchKeys={["title", "slug", "excerpt"]}
+          serverPagination={serverPagination}
           onEdit={openEdit}
           onDelete={(row) => setDeleteTarget(row)}
         />
@@ -261,6 +309,11 @@ export default function PostManager({ type, rows = [] }) {
 
             <form onSubmit={handleSave}>
               {formError && <div className="adt-form-error">{formError}</div>}
+              {editLoading && <div className="adt-form-info">Loading post content…</div>}
+              <fieldset
+                disabled={editLoading}
+                style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+              >
 
               {/* Featured Image */}
               <div style={{ marginBottom: 16 }}>
@@ -331,13 +384,24 @@ export default function PostManager({ type, rows = [] }) {
                 />
               </div>
 
+              <div className="adt-field" style={{ marginBottom: 16 }}>
+                <label>Hero Badge Pill Text (Optional)</label>
+                <input
+                  type="text"
+                  maxLength={255}
+                  placeholder="e.g. Eye Care Tips"
+                  value={form.heroBadge}
+                  onChange={(e) => setForm((prev) => ({ ...prev, heroBadge: e.target.value }))}
+                />
+              </div>
+
               {/* Body */}
               <div className="adt-field" style={{ marginBottom: 16 }}>
                 <label>Body Content *</label>
                 <textarea
                   rows={8}
                   required
-                  placeholder="Full post content. Blank lines represent paragraph breaks..."
+                  placeholder={"Full post content.\nUse ## Heading for a main heading and ### Subheading for a subheading.\nOr enter **Heading** on its own line. Use - item or 1. item for lists."}
                   value={form.body}
                   onChange={(e) => setForm((prev) => ({ ...prev, body: e.target.value }))}
                 />
@@ -358,7 +422,7 @@ export default function PostManager({ type, rows = [] }) {
 
               {/* Actions */}
               <div className="adt-form-actions">
-                <button type="submit" className="adt-btn-save" disabled={saving}>
+                <button type="submit" className="adt-btn-save" disabled={saving || editLoading}>
                   {saving ? (
                     <>
                       <Loader2 size={14} className="adt-spin" /> Saving…
@@ -376,6 +440,7 @@ export default function PostManager({ type, rows = [] }) {
                   Cancel
                 </button>
               </div>
+              </fieldset>
             </form>
           </div>
         </div>

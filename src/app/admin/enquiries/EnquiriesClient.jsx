@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { Eye, Trash2, X, ChevronUp, ChevronDown, Download, Mail, Phone, Calendar, User, MessageSquare } from "lucide-react";
 import ConfirmModal from "../components/ConfirmModal";
 import { toast } from "../components/Toast";
+import { useAdminListNavigation } from "../useAdminListNavigation";
 import "../admin.css";
 import "../components/datatable.css";
 
@@ -29,15 +30,16 @@ function truncate(text, max = 50) {
   return text.slice(0, max) + "…";
 }
 
-export default function EnquiriesClient({ initialRows }) {
+export default function EnquiriesClient({ initialRows, pagination, readCounts = {} }) {
   const router = useRouter();
   const [rows, setRows] = useState(initialRows || []);
-  const [filter, setFilter] = useState("ALL"); // ALL, UNREAD, READ
-  const [search, setSearch] = useState("");
-  const [entries, setEntries] = useState(10);
-  const [page, setPage] = useState(1);
-  const [sortKey, setSortKey] = useState("createdAt");
-  const [sortAsc, setSortAsc] = useState(false);
+  const { search, setSearch, updateQuery, isPending } = useAdminListNavigation(pagination);
+  const filter = pagination.statusFilter || "ALL";
+  const entries = pagination.pageSize;
+  const page = pagination.page;
+  const sortKey = pagination.sortKey;
+  const sortAsc = pagination.sortAsc;
+  const [exporting, setExporting] = useState(false);
 
   // Status updating state
   const [updatingStatus, setUpdatingStatus] = useState({});
@@ -52,10 +54,6 @@ export default function EnquiriesClient({ initialRows }) {
   useEffect(() => {
     setRows(initialRows || []);
   }, [initialRows]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [search, filter, entries]);
 
   // ── Open View Modal & Mark as Read ──────────────────────────────
   async function handleView(row) {
@@ -131,13 +129,19 @@ export default function EnquiriesClient({ initialRows }) {
   }
 
   // ── Export CSV ──────────────────────────────────────────────────
-  function exportCSV() {
-    if (!rows.length) {
-      toast("No messages to export", "error");
-      return;
-    }
+  async function exportCSV() {
+    setExporting(true);
+    try {
+      const response = await fetch("/api/admin/enquiries/export");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Failed to export messages");
+      const exportRows = data.rows || [];
+      if (!exportRows.length) {
+        toast("No messages to export", "info");
+        return;
+      }
 
-    const headers = [
+      const headers = [
       "ID",
       "Received",
       "Name",
@@ -148,16 +152,16 @@ export default function EnquiriesClient({ initialRows }) {
       "Status",
     ];
 
-    const csvRows = [headers.join(",")];
+      const csvRows = [headers.join(",")];
 
-    rows.forEach((row) => {
-      const escape = (val) => {
+      exportRows.forEach((row) => {
+        const escape = (val) => {
         if (val == null) return '""';
         const str = String(val).replace(/"/g, '""');
         return `"${str}"`;
       };
 
-      const rowValues = [
+        const rowValues = [
         escape(row.id),
         escape(row.createdAt ? formatDate(row.createdAt) : ""),
         escape(row.name),
@@ -168,69 +172,36 @@ export default function EnquiriesClient({ initialRows }) {
         escape(row.isRead ? "Read" : "Unread"),
       ];
 
-      csvRows.push(rowValues.join(","));
-    });
+        csvRows.push(rowValues.join(","));
+      });
 
-    const csvContent = csvRows.join("\r\n");
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute("download", `contact_messages_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    toast("Contact messages CSV downloaded", "success");
-  }
-
-  // ── Filter & Search ───────────────────────────────────────────────
-  const filtered = useMemo(() => {
-    return rows.filter((row) => {
-      // Read / Unread filter
-      if (filter === "UNREAD" && row.isRead) return false;
-      if (filter === "READ" && !row.isRead) return false;
-
-      // Search query
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const matches =
-          (row.name && row.name.toLowerCase().includes(q)) ||
-          (row.email && row.email.toLowerCase().includes(q)) ||
-          (row.phone && row.phone.toLowerCase().includes(q)) ||
-          (row.subject && row.subject.toLowerCase().includes(q)) ||
-          (row.message && row.message.toLowerCase().includes(q));
-        if (!matches) return false;
-      }
-      return true;
-    });
-  }, [rows, filter, search]);
-
-  // ── Sort ──────────────────────────────────────────────────────────
-  const sorted = useMemo(() => {
-    if (!sortKey) return filtered;
-    return [...filtered].sort((a, b) => {
-      const av = a[sortKey] ?? "";
-      const bv = b[sortKey] ?? "";
-      if (av < bv) return sortAsc ? -1 : 1;
-      if (av > bv) return sortAsc ? 1 : -1;
-      return 0;
-    });
-  }, [filtered, sortKey, sortAsc]);
-
-  function handleSort(key) {
-    if (sortKey === key) setSortAsc((prev) => !prev);
-    else {
-      setSortKey(key);
-      setSortAsc(true);
+      const csvContent = csvRows.join("\r\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", `contact_messages_${new Date().toISOString().slice(0, 10)}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast("Contact messages CSV downloaded", "success");
+    } catch (error) {
+      toast(error.message || "Failed to export messages", "error");
+    } finally {
+      setExporting(false);
     }
   }
 
-  // ── Pagination ────────────────────────────────────────────────────
-  const total = sorted.length;
+  function handleSort(key) {
+    const ascending = sortKey === key ? !sortAsc : true;
+    updateQuery({ sort: key, dir: ascending ? "asc" : "desc", page: 1 });
+  }
+
+  const total = pagination.total;
   const totalPages = Math.max(1, Math.ceil(total / entries));
-  const safePage = Math.min(page, totalPages);
-  const sliced = sorted.slice((safePage - 1) * entries, safePage * entries);
+  const safePage = page;
+  const sliced = rows;
   const from = total === 0 ? 0 : (safePage - 1) * entries + 1;
   const to = Math.min(safePage * entries, total);
 
@@ -242,7 +213,8 @@ export default function EnquiriesClient({ initialRows }) {
     return pages;
   }, [safePage, totalPages]);
 
-  const unreadCount = useMemo(() => rows.filter((r) => !r.isRead).length, [rows]);
+  const unreadCount = readCounts.UNREAD || 0;
+  const allCount = (readCounts.UNREAD || 0) + (readCounts.READ || 0);
 
   return (
     <>
@@ -262,17 +234,17 @@ export default function EnquiriesClient({ initialRows }) {
           {/* Read / Unread Filter */}
           <select
             value={filter}
-            onChange={(e) => setFilter(e.target.value)}
+            onChange={(e) => updateQuery({ status: e.target.value === "ALL" ? null : e.target.value, page: 1 })}
             className="adt-enquiries-filter"
           >
-            <option value="ALL">All Messages ({rows.length})</option>
+            <option value="ALL">All Messages ({allCount})</option>
             <option value="UNREAD">Unread Only ({unreadCount})</option>
-            <option value="READ">Read Only ({rows.length - unreadCount})</option>
+            <option value="READ">Read Only ({readCounts.READ || 0})</option>
           </select>
 
           {/* Export CSV Button */}
-          <button className="adt-btn-export" onClick={exportCSV}>
-            <Download size={14} /> Export CSV
+          <button className="adt-btn-export" onClick={exportCSV} disabled={exporting}>
+            <Download size={14} /> {exporting ? "Exporting..." : "Export CSV"}
           </button>
         </div>
       </div>
@@ -284,7 +256,7 @@ export default function EnquiriesClient({ initialRows }) {
           <div className="adt-entries">
             <label>
               Show{" "}
-              <select value={entries} onChange={(e) => setEntries(Number(e.target.value))}>
+              <select value={entries} onChange={(e) => updateQuery({ size: e.target.value, page: 1 })}>
                 {[10, 25, 50, 100].map((n) => (
                   <option key={n} value={n}>
                     {n}
@@ -310,7 +282,7 @@ export default function EnquiriesClient({ initialRows }) {
 
         {/* Table */}
         <div className="adt-table-wrap">
-          <table className="adt-table adt-enquiries-table">
+          <table className="adt-table adt-enquiries-table" aria-busy={isPending}>
             <thead>
               <tr>
                 <th className="adt-th adt-th-sr adt-enquiry-col-sr">Sr. No.</th>
@@ -424,7 +396,7 @@ export default function EnquiriesClient({ initialRows }) {
             <button
               className="adt-page-btn"
               disabled={safePage === 1}
-              onClick={() => setPage((p) => p - 1)}
+              onClick={() => updateQuery({ page: page - 1 })}
             >
               Previous
             </button>
@@ -432,7 +404,7 @@ export default function EnquiriesClient({ initialRows }) {
               <button
                 key={n}
                 className={`adt-page-btn ${n === safePage ? "adt-page-active" : ""}`}
-                onClick={() => setPage(n)}
+                onClick={() => updateQuery({ page: n })}
               >
                 {n}
               </button>
@@ -440,7 +412,7 @@ export default function EnquiriesClient({ initialRows }) {
             <button
               className="adt-page-btn"
               disabled={safePage === totalPages}
-              onClick={() => setPage((p) => p + 1)}
+              onClick={() => updateQuery({ page: page + 1 })}
             >
               Next
             </button>

@@ -7,7 +7,6 @@ import { sanitizeSeoFaqs, sanitizeSeoSections } from "@/lib/sanitizeSeoPage";
 import { validateSchemaJson } from "@/lib/validateSchema";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { syncPageToSitemapFile } from "@/lib/sitemapSync";
-import { ensureDbSchema } from "@/lib/ensureDbSchema";
 import { removeExcludedSitemapUrl } from "@/lib/sitemapDb";
 
 export const dynamic = "force-dynamic";
@@ -16,7 +15,6 @@ export async function GET() {
   if (!isAdmin()) return unauthorized();
 
   try {
-    await ensureDbSchema();
     const pages = await prisma.seoPage.findMany({
       orderBy: { createdAt: "desc" },
     });
@@ -31,8 +29,6 @@ export async function POST(req) {
   if (!isAdmin()) return unauthorized();
 
   try {
-    await ensureDbSchema();
-
     const body = await req.json().catch(() => ({}));
 
     const h1Title = clean(body.h1Title || body.h1_title, 255);

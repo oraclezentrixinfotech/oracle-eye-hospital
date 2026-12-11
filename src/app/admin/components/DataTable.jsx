@@ -1,24 +1,33 @@
 "use client";
 import { useState, useMemo, useEffect } from "react";
 import { ChevronUp, ChevronDown, Edit2, Trash2 } from "lucide-react";
+import { useAdminListNavigation } from "../useAdminListNavigation";
 import "./datatable.css";
 
 function columnClassName(key) {
   return `adt-col-${String(key).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`;
 }
 
-export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete }) {
-  const [search, setSearch] = useState("");
-  const [entries, setEntries] = useState(10);
-  const [page, setPage] = useState(1);
-  const [sortKey, setSortKey] = useState(null);
-  const [sortAsc, setSortAsc] = useState(true);
+export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete, serverPagination }) {
+  const serverMode = Boolean(serverPagination);
+  const { search, setSearch, updateQuery, isPending } = useAdminListNavigation(serverPagination);
+  const [localEntries, setLocalEntries] = useState(10);
+  const [localPage, setLocalPage] = useState(1);
+  const [localSortKey, setLocalSortKey] = useState(null);
+  const [localSortAsc, setLocalSortAsc] = useState(true);
+  const entries = serverMode ? serverPagination.pageSize : localEntries;
+  const page = serverMode ? serverPagination.page : localPage;
+  const sortKey = serverMode ? serverPagination.sortKey : localSortKey;
+  const sortAsc = serverMode ? serverPagination.sortAsc : localSortAsc;
 
   // Reset page on search or entries change
-  useEffect(() => { setPage(1); }, [search, entries]);
+  useEffect(() => {
+    if (!serverMode) setLocalPage(1);
+  }, [search, entries, serverMode]);
 
   // Filter
   const filtered = useMemo(() => {
+    if (serverMode) return rows;
     if (!search.trim()) return rows;
     const q = search.toLowerCase();
     return rows.filter(row =>
@@ -27,10 +36,11 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete 
         return v != null && String(v).toLowerCase().includes(q);
       })
     );
-  }, [rows, search, columns, searchKeys]);
+  }, [rows, search, columns, searchKeys, serverMode]);
 
   // Sort
   const sorted = useMemo(() => {
+    if (serverMode) return filtered;
     if (!sortKey) return filtered;
     return [...filtered].sort((a, b) => {
       const av = a[sortKey] ?? "";
@@ -39,17 +49,26 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete 
       if (av > bv) return sortAsc ? 1 : -1;
       return 0;
     });
-  }, [filtered, sortKey, sortAsc]);
+  }, [filtered, sortKey, sortAsc, serverMode]);
 
   // Paginate
-  const total = sorted.length;
+  const total = serverMode ? serverPagination.total : sorted.length;
   const totalPages = Math.max(1, Math.ceil(total / entries));
   const safePage = Math.min(page, totalPages);
-  const sliced = sorted.slice((safePage - 1) * entries, safePage * entries);
+  const sliced = serverMode
+    ? rows
+    : sorted.slice((safePage - 1) * entries, safePage * entries);
 
   function handleSort(key) {
-    if (sortKey === key) setSortAsc(a => !a);
-    else { setSortKey(key); setSortAsc(true); }
+    if (serverMode) {
+      const direction = sortKey === key && sortAsc ? "desc" : "asc";
+      updateQuery({ page: 1, sort: key, dir: direction });
+    } else if (sortKey === key) {
+      setLocalSortAsc((asc) => !asc);
+    } else {
+      setLocalSortKey(key);
+      setLocalSortAsc(true);
+    }
   }
 
   // Build page number array (max 5 around current)
@@ -65,13 +84,18 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete 
   const to = Math.min(safePage * entries, total);
 
   return (
-    <div className="adt-root">
+    <div className="adt-root" aria-busy={isPending}>
       {/* Top controls */}
       <div className="adt-controls">
         <div className="adt-entries">
           <label>
             Show{" "}
-            <select value={entries} onChange={e => setEntries(Number(e.target.value))}>
+            <select
+              value={entries}
+              onChange={(e) => serverMode
+                ? updateQuery({ page: 1, size: Number(e.target.value) })
+                : setLocalEntries(Number(e.target.value))}
+            >
               {[10, 25, 50, 100].map(n => <option key={n}>{n}</option>)}
             </select>
             {" "}entries
@@ -169,8 +193,10 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete 
         <div className="adt-pagination">
           <button
             className="adt-page-btn"
-            disabled={safePage === 1}
-            onClick={() => setPage(p => p - 1)}
+            onClick={() => serverMode
+              ? updateQuery({ page: safePage - 1 })
+              : setLocalPage((p) => p - 1)}
+            disabled={safePage === 1 || isPending}
           >
             Previous
           </button>
@@ -178,15 +204,18 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete 
             <button
               key={n}
               className={`adt-page-btn ${n === safePage ? "adt-page-active" : ""}`}
-              onClick={() => setPage(n)}
+              onClick={() => serverMode ? updateQuery({ page: n }) : setLocalPage(n)}
+              disabled={isPending}
             >
               {n}
             </button>
           ))}
           <button
             className="adt-page-btn"
-            disabled={safePage === totalPages}
-            onClick={() => setPage(p => p + 1)}
+            onClick={() => serverMode
+              ? updateQuery({ page: safePage + 1 })
+              : setLocalPage((p) => p + 1)}
+            disabled={safePage === totalPages || isPending}
           >
             Next
           </button>

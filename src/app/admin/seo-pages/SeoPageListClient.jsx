@@ -42,7 +42,7 @@ function TitleCell({ r }) {
       >
         <Link
           href={`/admin/seo-pages/${r.id}/edit`}
-          prefetch={true}
+          prefetch={false}
           title={`Click to edit: ${r.h1Title}`}
           style={{ fontWeight: 600, color: "#0f766e", fontSize: 13.5, textDecoration: "none" }}
         >
@@ -171,7 +171,7 @@ function ActionButtons({ r, onOpenDelete }) {
 
       <Link
         href={`/admin/seo-pages/${r.id}/edit`}
-        prefetch={true}
+        prefetch={false}
         title="Edit page"
         className="adt-action-btn adt-action-edit"
       >
@@ -242,7 +242,7 @@ function StatusCell({ r, onStatusChange }) {
   );
 }
 
-export default function SeoPageListClient({ rows = [], doctorsList = [], allPages = [] }) {
+export default function SeoPageListClient({ rows = [], serverPagination }) {
   const router = useRouter();
   const [listRows, setListRows] = useState(rows);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -252,11 +252,28 @@ export default function SeoPageListClient({ rows = [], doctorsList = [], allPage
   const [exportStartDate, setExportStartDate] = useState("");
   const [exportEndDate, setExportEndDate] = useState("");
   const [downloadingExport, setDownloadingExport] = useState(false);
+  const [importReferences, setImportReferences] = useState(null);
+  const [loadingImportReferences, setLoadingImportReferences] = useState(false);
 
   // Sync if parent rows change
   useEffect(() => {
     setListRows(rows);
   }, [rows]);
+
+  async function openImportModal() {
+    setLoadingImportReferences(true);
+    try {
+      const response = await fetch("/api/admin/seo-pages/references");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Failed to load SEO references.");
+      setImportReferences(data);
+      setImportModalOpen(true);
+    } catch (error) {
+      toast(error.message || "Failed to load SEO references.", "error");
+    } finally {
+      setLoadingImportReferences(false);
+    }
+  }
 
   async function handleStatusChange(pageId, nextStatus, oldStatus) {
     // 1. Optimistic update
@@ -510,7 +527,8 @@ export default function SeoPageListClient({ rows = [], doctorsList = [], allPage
 
           <button
             type="button"
-            onClick={() => setImportModalOpen(true)}
+            onClick={openImportModal}
+            disabled={loadingImportReferences}
             title="Import content from Word (.docx) or Text document"
             style={{
               height: 32,
@@ -536,7 +554,7 @@ export default function SeoPageListClient({ rows = [], doctorsList = [], allPage
 
           <Link
             href="/admin/seo-pages/new"
-            prefetch={true}
+            prefetch={false}
             title="Create a new keyword-targeted SEO Page"
             style={{
               height: 32,
@@ -568,6 +586,7 @@ export default function SeoPageListClient({ rows = [], doctorsList = [], allPage
           columns={columns}
           rows={listRows}
           searchKeys={["h1Title", "slug", "metaTitle", "keywords", "heroBadge"]}
+          serverPagination={serverPagination}
         />
       </div>
 
@@ -804,8 +823,8 @@ export default function SeoPageListClient({ rows = [], doctorsList = [], allPage
         <DocumentImportModal
           isOpen={importModalOpen}
           onClose={() => setImportModalOpen(false)}
-          doctorsList={doctorsList}
-          allPages={allPages}
+          doctorsList={importReferences?.doctorsList || []}
+          allPages={importReferences?.allPages || []}
         />
       )}
 
