@@ -25,7 +25,7 @@ export default function BlogDetailClient({
   const heroDescription = post.excerpt ? String(post.excerpt).trim() : "";
   const isNews = post.type === "NEWS";
   const viewAllHref = isNews ? "/news" : "/blog";
-  const visibleRelatedPosts = relatedPosts.slice(0, 3);
+  const visibleRelatedPosts = relatedPosts.slice(0, 4);
 
   // Group blocks into SEO article sections (each heading starts a section block)
   const groupedSections = [];
@@ -336,7 +336,7 @@ export default function BlogDetailClient({
       )}
 
       {/* ============================================================ */}
-      {/* 4. MORE BLOGS / ARTICLES (Max 3 + View All option)           */}
+      {/* 4. MORE BLOGS / ARTICLES (Max 4 + View All option)           */}
       {/* ============================================================ */}
       {visibleRelatedPosts.length > 0 && (
         <section className="seo-section" style={{ backgroundColor: "#ffffff" }}>
@@ -348,7 +348,7 @@ export default function BlogDetailClient({
               </h2>
             </div>
 
-            <div className="row g-4 justify-content-center">
+            <div className="row g-3 g-lg-4 justify-content-center">
               {visibleRelatedPosts.map((item) => {
                 const dateText = item.createdAt
                   ? new Date(item.createdAt).toLocaleDateString("en-IN", {
@@ -358,7 +358,7 @@ export default function BlogDetailClient({
                     })
                   : "";
                 return (
-                  <div key={item.id} className="col-md-6 col-lg-4">
+                  <div key={item.id} className="col-md-6 col-lg-3">
                     <Link href={`/blog/${item.slug}`} className="oeh-blog-grid-card">
                       <div className="oeh-blog-grid-media">
                         <img

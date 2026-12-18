@@ -32,7 +32,7 @@ export default async function BlogPost({ params }) {
           NOT: { id: p.id },
         },
         orderBy: { createdAt: "desc" },
-        take: 3,
+        take: 4,
         select: { id: true, slug: true, title: true, excerpt: true, image: true, createdAt: true },
       }),
     ]);

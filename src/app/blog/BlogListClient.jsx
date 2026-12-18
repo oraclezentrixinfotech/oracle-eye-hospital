@@ -161,11 +161,11 @@ export default function BlogListClient({ posts = [] }) {
               .
             </div>
           ) : (
-            <div className="row g-4">
+            <div className="row g-3 g-lg-4">
               {filteredPosts.map((p) => {
                 const readMin = estimateReadMinutes(p.body || p.excerpt);
                 return (
-                  <div key={p.id} className="col-md-6 col-lg-4">
+                  <div key={p.id} className="col-md-6 col-lg-3">
                     <Link href={`/blog/${p.slug}`} className="oeh-blog-grid-card">
                       <div className="oeh-blog-grid-media">
                         <img
