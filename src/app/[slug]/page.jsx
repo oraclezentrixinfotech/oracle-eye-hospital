@@ -72,6 +72,11 @@ export async function generateMetadata({ params }) {
         description: pageDesc,
         images: [ogImg],
       },
+      icons: {
+        icon: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+        shortcut: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+        apple: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+      },
       robots: {
         index: true,
         follow: true,

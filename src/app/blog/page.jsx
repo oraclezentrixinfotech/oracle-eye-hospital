@@ -5,6 +5,11 @@ export const dynamic = "force-dynamic";
 export const metadata = {
   title: "Eye Care Blog | Oracle Eye Hospital",
   description: "Practical eye health tips, surgical insights, and doctor updates from Oracle Eye Hospital, Moradabad.",
+  icons: {
+    icon: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+    shortcut: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+    apple: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
+  },
 };
 
 export default async function Blog() {

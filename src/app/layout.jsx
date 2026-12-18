@@ -13,6 +13,16 @@ export const viewport = {
   initialScale: 1,
 };
 
+const FAVICON_PATH = "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png";
+
+export const metadata = {
+  icons: {
+    icon: FAVICON_PATH,
+    shortcut: FAVICON_PATH,
+    apple: FAVICON_PATH,
+  },
+};
+
 export default async function RootLayout({ children }) {
   const settings = await getSettings();
 

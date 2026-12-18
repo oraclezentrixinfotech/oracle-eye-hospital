@@ -29,6 +29,11 @@ export async function generateMetadata({ params }) {
   const ogDesc = meta?.openGraph?.description || description;
   const twImg = meta?.twitter?.images?.[0] || ogImg;
 
+  const iconUrl =
+    meta?.icons?.icon && meta.icons.icon !== "/Assets/img/logo.png"
+      ? meta.icons.icon
+      : DEFAULT_BLOG_ICON;
+
   return {
     title,
     description,
@@ -57,7 +62,9 @@ export async function generateMetadata({ params }) {
       images: [twImg],
     },
     icons: {
-      icon: meta?.icons?.icon || DEFAULT_BLOG_ICON,
+      icon: iconUrl,
+      shortcut: iconUrl,
+      apple: iconUrl,
     },
   };
 }

@@ -3,7 +3,7 @@ import { parseBlogBody } from "@/lib/parseBlogBody";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 
 export const DEFAULT_BLOG_IMAGE = "/Assets/img/services/Cataract-Service.png";
-export const DEFAULT_BLOG_ICON = "/Assets/img/logo.png";
+export const DEFAULT_BLOG_ICON = "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png";
 export const DEFAULT_BLOG_CATEGORY = "Eye Care";
 export const DEFAULT_BLOG_AUTHOR = "Dr. Girjesh Kain";
 
