@@ -25,7 +25,7 @@ const PRIORITY_OPTIONS = ["1.0", "0.9", "0.8", "0.7", "0.6", "0.5", "0.4", "0.3"
 
 export default function SitemapManagerClient() {
   const [loading, setLoading] = useState(true);
-  const [data, setData] = useState({ siteUrl: "", customEntries: [], dbSeoPages: [] });
+  const [data, setData] = useState({ siteUrl: "", customEntries: [], dbSeoPages: [], dbBlogPosts: [] });
   const [activeTab, setActiveTab] = useState("custom"); // "custom" | "database" | "overview"
   const [search, setSearch] = useState("");
 
@@ -160,14 +160,19 @@ export default function SitemapManagerClient() {
     e.loc.toLowerCase().includes(search.toLowerCase())
   );
 
-  const filteredDb = (data.dbSeoPages || []).filter(
+  const allDbEntries = [
+    ...(data.dbSeoPages || []).map((e) => ({ ...e, kind: "SEO Page" })),
+    ...(data.dbBlogPosts || []).map((e) => ({ ...e, kind: "Blog Post" })),
+  ];
+
+  const filteredDb = allDbEntries.filter(
     (e) =>
       e.slug.toLowerCase().includes(search.toLowerCase()) ||
       (e.h1Title && e.h1Title.toLowerCase().includes(search.toLowerCase())) ||
       e.fullUrl.toLowerCase().includes(search.toLowerCase())
   );
 
-  const totalEntries = (data.customEntries?.length || 0) + (data.dbSeoPages?.length || 0);
+  const totalEntries = (data.customEntries?.length || 0) + allDbEntries.length;
 
   return (
     <>
@@ -342,7 +347,7 @@ export default function SitemapManagerClient() {
               DB Published Pages
             </div>
             <div style={{ fontSize: 22, fontWeight: 700, color: "#0f172a" }}>
-              {data.dbSeoPages?.length || 0}
+              {allDbEntries.length}
             </div>
           </div>
         </div>
@@ -404,7 +409,7 @@ export default function SitemapManagerClient() {
               }}
             >
               <Database size={15} />
-              <span>Database SEO Pages ({data.dbSeoPages?.length || 0})</span>
+              <span>Database Pages &amp; Blogs ({allDbEntries.length})</span>
             </button>
           </div>
 
@@ -561,10 +566,24 @@ export default function SitemapManagerClient() {
                   </tr>
                 ) : (
                   filteredDb.map((p) => (
-                    <tr key={p.id} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                    <tr key={`${p.kind}-${p.id}`} style={{ borderBottom: "1px solid #f1f5f9" }}>
                       <td style={{ padding: "12px 18px" }}>
-                        <div style={{ fontWeight: 600, fontSize: 13.5, color: "#1e293b" }}>
-                          {p.h1Title || p.slug}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 600, fontSize: 13.5, color: "#1e293b" }}>
+                            {p.h1Title || p.slug}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              padding: "1px 7px",
+                              borderRadius: 999,
+                              background: p.kind === "Blog Post" ? "#eff6ff" : "#f0fdfa",
+                              color: p.kind === "Blog Post" ? "#1d4ed8" : "#0f766e",
+                            }}
+                          >
+                            {p.kind || "SEO Page"}
+                          </span>
                         </div>
                         <div style={{ fontSize: 12, color: "#64748b", fontFamily: "monospace" }}>
                           /{p.slug}

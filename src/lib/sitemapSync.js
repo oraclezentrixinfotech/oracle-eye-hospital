@@ -133,3 +133,20 @@ export function syncPageToSitemapFile({ slug, canonicalUrl, updatedAt, priority 
 
   return writeSitemapXmlEntries(entries);
 }
+
+/**
+ * Removes a page URL or slug from public/sitemap.xml
+ */
+export function removePageFromSitemapFile(urlOrSlug) {
+  if (!urlOrSlug) return false;
+  const targetLoc = normalizeCanonicalUrl(urlOrSlug);
+  if (!targetLoc) return false;
+
+  const entries = getSitemapXmlEntries();
+  const filtered = entries.filter(
+    (e) => normalizeCanonicalUrl(e.loc).toLowerCase() !== targetLoc.toLowerCase()
+  );
+
+  if (filtered.length === entries.length) return true;
+  return writeSitemapXmlEntries(filtered);
+}

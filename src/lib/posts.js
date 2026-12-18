@@ -3,6 +3,7 @@ import {
   BASE_POST_SELECT,
   FULL_POST_SELECT,
   runWithPostSchemaRetry,
+  withLegacyPostDefaults,
 } from "@/lib/postSchema";
 
 // Returns [] instead of crashing the page if the database is unreachable.
@@ -21,7 +22,7 @@ export async function getPosts(type) {
           orderBy: { createdAt: "desc" },
           select: BASE_POST_SELECT,
         });
-        return rows.map((row) => ({ ...row, heroBadge: null }));
+        return rows.map(withLegacyPostDefaults);
       }
     );
   } catch (e) {
@@ -30,20 +31,21 @@ export async function getPosts(type) {
   }
 }
 
-export async function getPost(slug) {
+export async function getPost(slug, { includeDrafts = false } = {}) {
   try {
+    const where = includeDrafts ? { slug } : { slug, published: true };
     return await runWithPostSchemaRetry(
       () =>
         prisma.post.findFirst({
-          where: { slug, published: true },
+          where,
           select: FULL_POST_SELECT,
         }),
       async () => {
         const row = await prisma.post.findFirst({
-          where: { slug, published: true },
+          where,
           select: BASE_POST_SELECT,
         });
-        return row ? { ...row, heroBadge: null } : null;
+        return withLegacyPostDefaults(row);
       }
     );
   } catch (e) {

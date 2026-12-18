@@ -9,8 +9,19 @@ import {
   ChevronDown,
 } from "lucide-react";
 import AppointmentForm from "@/components/AppointmentForm";
+import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import "../(seo_pages)/_components/seo-landing.css";
 import "./blog.css";
+
+function slugifySectionHeading(text, fallback) {
+  const s = String(text || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  return s || fallback;
+}
 
 export default function BlogDetailClient({
   post,
@@ -22,48 +33,146 @@ export default function BlogDetailClient({
   const [tocOpen, setTocOpen] = useState(true);
 
   const heroImage = post.image || "/Assets/img/services/Cataract-Service.png";
-  const heroDescription = post.excerpt ? String(post.excerpt).trim() : "";
+  const heroDescription = (post.subtitle || post.excerpt || "").trim();
+  const heroBadgeText = post.heroBadge || post.category || "";
   const isNews = post.type === "NEWS";
   const viewAllHref = isNews ? "/news" : "/blog";
   const visibleRelatedPosts = relatedPosts.slice(0, 4);
 
-  // Group blocks into SEO article sections (each heading starts a section block)
+  const structured =
+    post.fullContent &&
+    typeof post.fullContent === "object" &&
+    (Boolean(post.fullContent.introduction) ||
+      (Array.isArray(post.fullContent.sections) && post.fullContent.sections.length > 0))
+      ? post.fullContent
+      : null;
+
   const groupedSections = [];
-  let currentGroup = { id: "article-overview", heading: null, headingLevel: 2, contentBlocks: [] };
   const faqItems = [];
 
-  for (const block of blocks) {
-    if (block.type === "faq") {
-      if (Array.isArray(block.faq)) {
-        faqItems.push(...block.faq);
-      }
-      continue;
+  if (Array.isArray(post.faqs) && post.faqs.length > 0) {
+    for (const f of post.faqs) {
+      const q = String(f?.question || f?.q || "").trim();
+      const a = String(f?.answer || f?.a || "").trim();
+      if (q && a) faqItems.push({ q, a });
     }
-
-    if (/^h[1-6]$/.test(block.type)) {
-      if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
-        groupedSections.push(currentGroup);
-      }
-      const headingLevel = Number(block.type.slice(1));
-      currentGroup = {
-        id: block.id || `section-${groupedSections.length + 1}`,
-        heading: block.text,
-        headingLevel: headingLevel,
-        contentBlocks: [],
-      };
-      continue;
-    }
-
-    currentGroup.contentBlocks.push(block);
   }
 
-  if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
-    groupedSections.push(currentGroup);
+  if (structured) {
+    if (structured.introduction && String(structured.introduction).trim()) {
+      groupedSections.push({
+        id: "article-introduction",
+        heading: null,
+        headingLevel: 2,
+        contentBlocks: [
+          {
+            type: "html",
+            html: sanitizeHtml(String(structured.introduction).trim()),
+          },
+        ],
+      });
+    }
+
+    const usedIds = new Set(["article-introduction"]);
+    const faqHeadingRegex = /^(?:Frequently Asked Questions(?:\s*\([^)]*\))?(?:\s+(?:About|on|for)\s+.+)?|Patient FAQs|General FAQs|FAQs?)$/i;
+
+    (structured.sections || []).forEach((sec, sIdx) => {
+      if (sec.heading && faqHeadingRegex.test(String(sec.heading).trim())) {
+        if (faqItems.length === 0) {
+          let pendingQ = "";
+          for (const blk of sec.content || []) {
+            if (blk.type === "paragraph" && blk.text) {
+              const plain = String(blk.text).replace(/<[^>]+>/g, "").trim();
+              const qMatch = plain.match(/^(?:\d+\.\s*)?(?:Q\d*|Question\s*\d*)\s*[:.-]\s*(.+)$/i);
+              if (qMatch || (plain.endsWith("?") && plain.length < 260)) {
+                pendingQ = (qMatch ? qMatch[1] : plain).trim();
+              } else if (pendingQ) {
+                const ans = String(blk.text).replace(/^(?:A\d*|Answer\s*\d*)\s*[:.-]\s*/i, "").trim();
+                faqItems.push({ q: pendingQ, a: ans });
+                pendingQ = "";
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      const baseId = slugifySectionHeading(sec.heading, `section-${sIdx + 1}`);
+      let id = baseId;
+      let suffix = 2;
+      while (usedIds.has(id)) {
+        id = `${baseId}-${suffix++}`;
+      }
+      usedIds.add(id);
+
+      const contentBlocks = [];
+      for (const blk of sec.content || []) {
+        if (blk.type === "bullets" && Array.isArray(blk.items) && blk.items.length > 0) {
+          contentBlocks.push({
+            type: "ul_html",
+            items: blk.items
+              .map((item) => sanitizeHtml(String(item || "").trim()))
+              .filter(Boolean),
+          });
+        } else if (blk.text && String(blk.text).trim()) {
+          contentBlocks.push({
+            type: "html",
+            html: sanitizeHtml(String(blk.text).trim()),
+          });
+        }
+      }
+
+      if (sec.heading || contentBlocks.length > 0) {
+        groupedSections.push({
+          id,
+          heading: sec.heading || null,
+          headingLevel: 2,
+          contentBlocks,
+        });
+      }
+    });
+  } else {
+    // Legacy body blocks path
+    let currentGroup = { id: "article-overview", heading: null, headingLevel: 2, contentBlocks: [] };
+
+    for (const block of blocks) {
+      if (block.type === "faq") {
+        if (Array.isArray(block.faq)) {
+          faqItems.push(...block.faq);
+        }
+        continue;
+      }
+
+      if (/^h[1-6]$/.test(block.type)) {
+        if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
+          groupedSections.push(currentGroup);
+        }
+        const headingLevel = Number(block.type.slice(1));
+        currentGroup = {
+          id: block.id || `section-${groupedSections.length + 1}`,
+          heading: block.text,
+          headingLevel: headingLevel,
+          contentBlocks: [],
+        };
+        continue;
+      }
+
+      currentGroup.contentBlocks.push(block);
+    }
+
+    if (currentGroup.heading || currentGroup.contentBlocks.length > 0) {
+      groupedSections.push(currentGroup);
+    }
   }
 
   const tocItems = groupedSections
     .filter((sec) => sec.heading && String(sec.heading).trim())
     .map((sec) => ({ id: sec.id, heading: String(sec.heading).trim() }));
+
+  const reviewedBy = structured?.reviewedBy;
+  const hasReviewedBy =
+    reviewedBy &&
+    (reviewedBy.hospital || reviewedBy.department || reviewedBy.phone || reviewedBy.address);
 
   return (
     <div className="seo-content-wrapper" style={{ backgroundColor: "#f8fafc" }}>
@@ -91,8 +200,8 @@ export default function BlogDetailClient({
               </div>
 
               <div className="oeh-blog-hero-copy">
-                {post.heroBadge && (
-                  <span className="seo-badge-pill oeh-blog-hero-badge">{post.heroBadge}</span>
+                {heroBadgeText && (
+                  <span className="seo-badge-pill oeh-blog-hero-badge">{heroBadgeText}</span>
                 )}
                 <h1 className="seo-hero-h1">{post.title}</h1>
 
@@ -164,6 +273,19 @@ export default function BlogDetailClient({
                           );
                         }
 
+                        if (blk.type === "ul_html" && Array.isArray(blk.items)) {
+                          return (
+                            <ul key={bIdx} className="seo-article-list">
+                              {blk.items.map((itemHtml, itemIdx) => (
+                                <li
+                                  key={itemIdx}
+                                  dangerouslySetInnerHTML={{ __html: itemHtml }}
+                                />
+                              ))}
+                            </ul>
+                          );
+                        }
+
                         if (blk.type === "ul" && Array.isArray(blk.items)) {
                           return (
                             <ul key={bIdx} className="seo-article-list">
@@ -224,10 +346,46 @@ export default function BlogDetailClient({
                     </div>
                   );
                 })}
+
+                {hasReviewedBy && (
+                  <div className="seo-article-callout" style={{ marginTop: 22 }}>
+                    <h4>
+                      Medically Reviewed By{" "}
+                      {reviewedBy.department ? `${reviewedBy.department}, ` : ""}
+                      {reviewedBy.hospital || "Oracle Eye Hospital"}
+                    </h4>
+                    <p style={{ margin: 0 }}>
+                      {reviewedBy.address && (
+                        <>
+                          {reviewedBy.address}
+                          <br />
+                        </>
+                      )}
+                      {reviewedBy.phone && (
+                        <>
+                          <strong>Helpline:</strong>{" "}
+                          <a href={`tel:${reviewedBy.phone.replace(/\s+/g, "")}`}>
+                            {reviewedBy.phone}
+                          </a>
+                          {reviewedBy.website ? " • " : ""}
+                        </>
+                      )}
+                      {reviewedBy.website && (
+                        <a
+                          href={reviewedBy.website}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {reviewedBy.website}
+                        </a>
+                      )}
+                    </p>
+                  </div>
+                )}
               </article>
             </div>
 
-            {/* Right Column: Sticky Sidebar (Book an Appointment + TOC / Recent Articles) */}
+            {/* Right Column: Sticky Sidebar (Book an Appointment + TOC) */}
             <div className="col-lg-4 seo-sidebar-col">
               <aside className="seo-sticky-appointment-card" id="sidebar-appointment">
                 <div className="seo-sidebar-box seo-sidebar-form-box" style={{ marginBottom: "14px" }}>
@@ -276,6 +434,13 @@ export default function BlogDetailClient({
                               </a>
                             </li>
                           ))}
+                          {faqItems.length > 0 && (
+                            <li>
+                              <a href="#faq-section" title="Frequently Asked Questions">
+                                • FAQs
+                              </a>
+                            </li>
+                          )}
                         </ul>
                       </div>
                     )}
@@ -288,18 +453,23 @@ export default function BlogDetailClient({
       </section>
 
       {/* ============================================================ */}
-      {/* 3. FAQ ACCORDION (when FAQs exist in post body)              */}
+      {/* 3. INTERACTIVE FAQ ACCORDION (Matches SEO Page)              */}
       {/* ============================================================ */}
       {faqItems.length > 0 && (
         <section
           className="seo-section"
-          style={{ backgroundColor: "#ffffff" }}
+          style={{ backgroundColor: "#f8fafc" }}
           id="faq-section"
         >
           <div className="container">
             <div className="seo-section-title-wrap text-center">
               <span className="seo-badge-pill">Patient Questions</span>
-              <h2 className="seo-section-h2">Frequently Asked Questions</h2>
+              <h2 className="seo-section-h2">
+                Frequently Asked Questions About {post.title}
+              </h2>
+              <p className="seo-section-desc">
+                Clear answers to help you make an informed decision for yourself and your family.
+              </p>
             </div>
 
             <div className="row justify-content-center">
@@ -325,7 +495,12 @@ export default function BlogDetailClient({
                           }}
                         />
                       </button>
-                      {isOpen && <div className="seo-faq-body">{faq.a}</div>}
+                      {isOpen && (
+                        <div
+                          className="seo-faq-body"
+                          dangerouslySetInnerHTML={{ __html: sanitizeHtml(faq.a || "") }}
+                        />
+                      )}
                     </div>
                   );
                 })}

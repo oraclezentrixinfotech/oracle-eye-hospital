@@ -37,6 +37,7 @@ export default async function EditBlogPostPage({ params }) {
   const serialized = {
     ...post,
     createdAt: post.createdAt ? post.createdAt.toISOString() : null,
+    updatedAt: post.updatedAt ? post.updatedAt.toISOString() : null,
   };
 
   return <BlogPostForm initialData={serialized} />;

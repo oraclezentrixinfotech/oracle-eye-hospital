@@ -13,7 +13,7 @@ const ALLOWED_TAGS = new Set([
 ]);
 
 const ALLOWED_ATTRIBUTES = {
-  a: new Set(["href", "title", "target", "rel"]),
+  a: new Set(["href", "title", "target", "rel", "style"]),
   p: new Set(["style"]),
   h2: new Set(["style"]),
   h3: new Set(["style"]),
@@ -22,7 +22,7 @@ const ALLOWED_ATTRIBUTES = {
   h6: new Set(["style"]),
   th: new Set(["colspan", "rowspan", "scope", "align", "style"]),
   td: new Set(["colspan", "rowspan", "align", "style"]),
-  span: new Set(["class"]),
+  span: new Set(["class", "style"]),
   code: new Set(["class"]),
   img: new Set(["src", "alt", "width", "height", "loading", "class", "data-align"]),
 };
@@ -62,9 +62,17 @@ export function sanitizeHtml(rawHtml) {
         if (!/^\d{1,4}$/.test(value)) return "";
       }
       if (attr === "style") {
+        const safeParts = [];
         const alignMatch = value.match(/text-align\s*:\s*(left|center|right|justify)\s*;?/i);
-        if (!alignMatch) return "";
-        attrs.push(`style="text-align: ${alignMatch[1].toLowerCase()}"`);
+        if (alignMatch) {
+          safeParts.push(`text-align: ${alignMatch[1].toLowerCase()}`);
+        }
+        const colorMatch = value.match(/(?:^|;)\s*color\s*:\s*(#[0-9a-f]{3,6}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\))\s*;?/i);
+        if (colorMatch) {
+          safeParts.push(`color: ${colorMatch[1]}`);
+        }
+        if (safeParts.length === 0) return "";
+        attrs.push(`style="${safeParts.join("; ")}"`);
         return "";
       }
       attrs.push(`${attr}="${value.replace(/"/g, "&quot;")}"`);

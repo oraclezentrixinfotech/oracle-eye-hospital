@@ -8,7 +8,7 @@ function columnClassName(key) {
   return `adt-col-${String(key).toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`;
 }
 
-export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete, serverPagination }) {
+export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete, renderRowActions, serverPagination }) {
   const serverMode = Boolean(serverPagination);
   const { search, setSearch, updateQuery, isPending } = useAdminListNavigation(serverPagination);
   const [localEntries, setLocalEntries] = useState(10);
@@ -144,7 +144,7 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete,
                   </span>
                 </th>
               ))}
-              {(onEdit || onDelete) && <th className="adt-th adt-col-action">Action</th>}
+              {(onEdit || onDelete || renderRowActions) && <th className="adt-th adt-col-action">Action</th>}
             </tr>
           </thead>
           <tbody>
@@ -152,7 +152,7 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete,
               <tr>
                 <td
                   className="adt-empty"
-                  colSpan={columns.length + 1 + (onEdit || onDelete ? 1 : 0)}
+                  colSpan={columns.length + 1 + (onEdit || onDelete || renderRowActions ? 1 : 0)}
                 >
                   No matching records found
                 </td>
@@ -165,8 +165,9 @@ export default function DataTable({ columns, rows, searchKeys, onEdit, onDelete,
                     {col.render ? col.render(row) : (row[col.key] ?? "—")}
                   </td>
                 ))}
-                {(onEdit || onDelete) && (
+                {(onEdit || onDelete || renderRowActions) && (
                   <td className="adt-td adt-actions adt-col-action">
+                    {renderRowActions && renderRowActions(row)}
                     {onEdit && (
                       <button className="adt-btn-edit" onClick={() => onEdit(row)}>
                         <Edit2 size={13} /> Edit

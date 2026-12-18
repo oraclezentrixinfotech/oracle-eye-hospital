@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { SEO_PAGES as CODE_SEO_PAGES } from "@/app/(seo_pages)/_lib/pages";
 import { getExcludedSitemapUrls, getCustomSitemapEntries } from "@/lib/sitemapDb";
+import { runWithPostSchemaRetry } from "@/lib/postSchema";
 
 export const dynamic = "force-dynamic";
 
@@ -87,7 +88,7 @@ export async function GET() {
   try {
     const urls = [];
     const seenLocs = new Set();
-    const [excludedSet, dbCustom, dbSeoPages] = await Promise.all([
+    const [excludedSet, dbCustom, dbSeoPages, dbBlogPosts] = await Promise.all([
       getExcludedSitemapUrls(),
       getCustomSitemapEntries(),
       prisma.seoPage.findMany({
@@ -101,6 +102,31 @@ export async function GET() {
         orderBy: { updatedAt: "desc" },
       }).catch((dbErr) => {
         console.warn("DB SEO pages query note in sitemap:", dbErr?.message || dbErr);
+        return [];
+      }),
+      runWithPostSchemaRetry(
+        () =>
+          prisma.post.findMany({
+            where: { type: "BLOG", published: true },
+            select: {
+              slug: true,
+              metaTags: true,
+              updatedAt: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+          }),
+        () =>
+          prisma.post.findMany({
+            where: { type: "BLOG", published: true },
+            select: {
+              slug: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+          })
+      ).catch((dbErr) => {
+        console.warn("DB Blog posts query note in sitemap:", dbErr?.message || dbErr);
         return [];
       }),
     ]);
@@ -180,6 +206,25 @@ export async function GET() {
     <lastmod>${lastmod}</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
+  </url>`);
+      }
+    }
+
+    // 4. Published Blog Posts from Database (Admin created/managed)
+    for (const post of dbBlogPosts) {
+      if (!post.slug) continue;
+      const cleanSlug = String(post.slug).trim().replace(/^\/+/, "");
+      const customCanonical = post.metaTags?.alternates?.canonical;
+      const fullUrl = normalizeCanonicalUrl(customCanonical || `/blog/${cleanSlug}`);
+
+      if (!excludedSet.has(fullUrl.toLowerCase()) && !seenLocs.has(fullUrl)) {
+        seenLocs.add(fullUrl);
+        const lastmod = formatDate(post.updatedAt || post.createdAt);
+        urls.push(`  <url>
+    <loc>${escapeXml(fullUrl)}</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
   </url>`);
       }
     }

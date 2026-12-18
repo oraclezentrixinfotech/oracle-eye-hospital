@@ -1,14 +1,19 @@
 "use client";
 import { useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { Plus, X, Loader2, RefreshCw } from "lucide-react";
+import { Plus, X, Loader2, RefreshCw, Eye, Download, UploadCloud, Edit2, Trash2 } from "lucide-react";
 import DataTable from "./DataTable";
 import ConfirmModal from "./ConfirmModal";
 import ImageUpload from "./ImageUpload";
 import { toast } from "./Toast";
 import "../admin.css";
 import "./datatable.css";
+
+const BlogImportModal = dynamic(() => import("../blog/components/BlogImportModal"), {
+  ssr: false,
+});
 
 const EMPTY_FORM = {
   title: "",
@@ -59,6 +64,37 @@ export default function PostManager({ type, rows = [], serverPagination }) {
   const [formError, setFormError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [togglingId, setTogglingId] = useState(null);
+
+  async function handleQuickToggleStatus(row) {
+    if (isNews || togglingId === row.id) return;
+    const nextPublished = !row.published;
+    setTogglingId(row.id);
+    try {
+      const res = await fetch(`/api/admin/posts/${row.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ published: nextPublished }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(data.error || "Failed to update status.", "error");
+      } else {
+        toast(
+          nextPublished
+            ? "Blog published & updated in sitemap!"
+            : "Blog moved to Draft & removed from sitemap.",
+          "success"
+        );
+        router.refresh();
+      }
+    } catch {
+      toast("Network error updating status.", "error");
+    } finally {
+      setTogglingId(null);
+    }
+  }
 
   // ── Open Add Modal ──────────────────────────────────────────────
   function openAdd() {
@@ -249,11 +285,27 @@ export default function PostManager({ type, rows = [], serverPagination }) {
     {
       key: "published",
       label: "Status",
-      render: (r) => (
-        <span className={`adt-badge ${r.published ? "adt-badge-active" : "adt-badge-inactive"}`}>
-          {r.published ? "Published" : "Draft"}
-        </span>
-      ),
+      render: (r) =>
+        isNews ? (
+          <span className={`adt-badge ${r.published ? "adt-badge-active" : "adt-badge-inactive"}`}>
+            {r.published ? "Published" : "Draft"}
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => handleQuickToggleStatus(r)}
+            disabled={togglingId === r.id}
+            title={r.published ? "Click to switch to Draft" : "Click to Publish & sync Sitemap"}
+            className={`adt-badge ${r.published ? "adt-badge-active" : "adt-badge-inactive"}`}
+            style={{
+              border: "none",
+              cursor: togglingId === r.id ? "wait" : "pointer",
+              opacity: togglingId === r.id ? 0.6 : 1,
+            }}
+          >
+            {r.published ? "Published" : "Draft"}
+          </button>
+        ),
     },
     {
       key: "createdAt",
@@ -265,16 +317,60 @@ export default function PostManager({ type, rows = [], serverPagination }) {
   return (
     <>
       {/* ── Header Card ── */}
-      <div className="adt-header-card">
+      <div className="adt-header-card" style={{ flexWrap: "wrap", gap: 10 }}>
         <h2 className="adt-header-title">Manage {pluralLabel}</h2>
         {isNews ? (
           <button className="adt-btn-save" onClick={openAdd}>
             <Plus size={15} /> Add {singularLabel}
           </button>
         ) : (
-          <Link href="/admin/blog/new" prefetch={false} className="adt-btn-save">
-            <Plus size={15} /> Add {singularLabel}
-          </Link>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <a
+              href="/api/admin/posts/download-template"
+              download="blog-template.docx"
+              title="Download Blog Word Template (.docx)"
+              style={{
+                padding: "8px 14px",
+                background: "#ffffff",
+                border: "1px solid #cbd5e1",
+                color: "#475569",
+                borderRadius: 4,
+                fontSize: 13,
+                fontWeight: 500,
+                textDecoration: "none",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Download size={14} /> Download Template
+            </a>
+
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              title="Import Blog from .docx, .txt, or content.jsx"
+              style={{
+                padding: "8px 14px",
+                background: "#ffffff",
+                border: "1px solid #bae6fd",
+                color: "#0284c7",
+                borderRadius: 4,
+                fontSize: 13,
+                fontWeight: 500,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                cursor: "pointer",
+              }}
+            >
+              <UploadCloud size={14} /> Import Blog
+            </button>
+
+            <Link href="/admin/blog/new" prefetch={false} className="adt-btn-save">
+              <Plus size={15} /> Add {singularLabel}
+            </Link>
+          </div>
         )}
       </div>
 
@@ -285,10 +381,50 @@ export default function PostManager({ type, rows = [], serverPagination }) {
           rows={rows}
           searchKeys={["title", "slug", "excerpt"]}
           serverPagination={serverPagination}
-          onEdit={openEdit}
-          onDelete={(row) => setDeleteTarget(row)}
+          onEdit={isNews ? openEdit : undefined}
+          onDelete={isNews ? (row) => setDeleteTarget(row) : undefined}
+          renderRowActions={
+            !isNews
+              ? (row) => (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
+                    <a
+                      href={`/blog/${row.slug}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={row.published ? "View live blog post" : "Preview draft"}
+                      aria-label="Preview blog post"
+                      className="adt-action-btn adt-action-view"
+                    >
+                      <Eye size={15} color="#2563eb" strokeWidth={2} />
+                    </a>
+                    <Link
+                      href={`/admin/blog/${row.id}/edit`}
+                      prefetch={false}
+                      title="Edit blog post"
+                      aria-label="Edit blog post"
+                      className="adt-action-btn adt-action-edit"
+                    >
+                      <Edit2 size={14} color="#b45309" strokeWidth={2} />
+                    </Link>
+                    <button
+                      type="button"
+                      title="Delete blog post"
+                      aria-label="Delete blog post"
+                      onClick={() => setDeleteTarget(row)}
+                      className="adt-action-btn adt-action-delete"
+                    >
+                      <Trash2 size={15} color="#dc2626" strokeWidth={2} />
+                    </button>
+                  </div>
+                )
+              : undefined
+          }
         />
       </div>
+
+      {!isNews && importOpen && (
+        <BlogImportModal isOpen={importOpen} onClose={() => setImportOpen(false)} />
+      )}
 
       {/* ── Add / Edit Modal ── */}
       {modalOpen && (

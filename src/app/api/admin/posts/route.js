@@ -9,7 +9,58 @@ import {
   normalizePostBody,
   postDatabaseError,
   runWithPostSchemaRetry,
+  withLegacyPostDefaults,
 } from "@/lib/postSchema";
+import {
+  compileBlogBodyHtml,
+  getBlogCanonicalUrl,
+  normalizeBlogStructuredFields,
+} from "@/lib/blogContent";
+import { syncPageToSitemapFile, removePageFromSitemapFile } from "@/lib/sitemapSync";
+import {
+  addExcludedSitemapUrl,
+  removeExcludedSitemapUrl,
+  getCustomSitemapEntries,
+  saveCustomSitemapEntries,
+} from "@/lib/sitemapDb";
+
+async function syncBlogPostToSitemap(post) {
+  if (!post || post.type !== "BLOG") return;
+  const canonicalUrl = getBlogCanonicalUrl(
+    post.slug,
+    post.metaTags?.alternates?.canonical
+  );
+  const pathSlug = `blog/${post.slug}`;
+
+  try {
+    if (post.published) {
+      await removeExcludedSitemapUrl(canonicalUrl);
+      await removeExcludedSitemapUrl(pathSlug);
+      syncPageToSitemapFile({
+        slug: pathSlug,
+        canonicalUrl,
+        updatedAt: post.updatedAt || post.createdAt || new Date(),
+        priority: "0.8",
+        changefreq: "weekly",
+      });
+    } else {
+      await addExcludedSitemapUrl(canonicalUrl);
+      await addExcludedSitemapUrl(pathSlug);
+      removePageFromSitemapFile(canonicalUrl);
+      removePageFromSitemapFile(pathSlug);
+
+      const dbCustom = await getCustomSitemapEntries();
+      const nextCustom = dbCustom.filter(
+        (e) => e.loc.toLowerCase() !== canonicalUrl.toLowerCase()
+      );
+      if (nextCustom.length !== dbCustom.length) {
+        await saveCustomSitemapEntries(nextCustom);
+      }
+    }
+  } catch (err) {
+    console.warn("[admin/posts] Sitemap sync warning:", err?.message || err);
+  }
+}
 
 export async function GET(req) {
   if (!isAdmin()) return unauthorized();
@@ -32,7 +83,7 @@ export async function GET(req) {
           orderBy: { createdAt: "desc" },
           select: BASE_POST_SELECT,
         });
-        return rows.map((row) => ({ ...row, heroBadge: null }));
+        return rows.map(withLegacyPostDefaults);
       }
     );
     return NextResponse.json(posts);
@@ -49,8 +100,6 @@ export async function POST(req) {
   const type = b.type === "NEWS" ? "NEWS" : b.type === "BLOG" ? "BLOG" : null;
   const rawSlug = clean(b.slug, 120);
   const slug = slugify(rawSlug || title);
-  const excerpt = cleanMultiline(b.excerpt, 1000);
-  const body = normalizePostBody(b.body);
   const image = b.image && typeof b.image === "string" ? clean(b.image, 500) : null;
   const heroBadge = clean(b.heroBadge, 255) || null;
   const published = b.published === undefined ? true : Boolean(b.published);
@@ -67,7 +116,6 @@ export async function POST(req) {
     return NextResponse.json({ error: "A valid slug is required." }, { status: 400 });
   }
 
-  // Check unique slug (minimal select avoids touching optional columns)
   let existing;
   try {
     existing = await prisma.post.findUnique({
@@ -81,24 +129,78 @@ export async function POST(req) {
   if (existing) {
     return NextResponse.json(
       { error: `The slug "${slug}" is already in use. Please enter a different slug.` },
-      { status: 400 }
+      { status: 409 }
     );
   }
 
+  const rawExcerpt = b.excerpt || b.content || b.subtitle || b?.fullContent?.introduction || "";
+  const excerpt = cleanMultiline(rawExcerpt, 1000);
+
+  let structuredFields = null;
+  let body = normalizePostBody(b.body);
+
+  if (type === "BLOG") {
+    const hasStructuredInput =
+      b.fullContent !== undefined ||
+      b.metaTags !== undefined ||
+      b.faqs !== undefined ||
+      b.subtitle !== undefined ||
+      b.category !== undefined ||
+      b.author !== undefined ||
+      b.tags !== undefined;
+
+    if (hasStructuredInput) {
+      structuredFields = normalizeBlogStructuredFields(
+        { ...b, title, slug, image },
+        slug,
+        title,
+        excerpt,
+        image
+      );
+      if (!body) {
+        body = normalizePostBody(compileBlogBodyHtml(structuredFields.fullContent, ""));
+      }
+    }
+  }
+
   if (!excerpt) {
-    return NextResponse.json({ error: "Excerpt is required." }, { status: 400 });
+    return NextResponse.json({ error: "Excerpt / summary is required." }, { status: 400 });
   }
 
   if (!body) {
-    return NextResponse.json({ error: "Body content is required." }, { status: 400 });
+    return NextResponse.json({ error: "Body content or article sections are required." }, { status: 400 });
   }
 
   let post;
   try {
+    const extendedData = structuredFields
+      ? {
+          subtitle: structuredFields.subtitle || null,
+          category: structuredFields.category || null,
+          author: structuredFields.author || null,
+          publishedDate: structuredFields.publishedDate || null,
+          readTime: structuredFields.readTime || null,
+          tags: structuredFields.tags,
+          fullContent: structuredFields.fullContent,
+          faqs: structuredFields.faqs,
+          metaTags: structuredFields.metaTags,
+        }
+      : {};
+
     post = await runWithPostSchemaRetry(
       () =>
         prisma.post.create({
-          data: { title, slug, excerpt, body, type, image, heroBadge, published },
+          data: {
+            title,
+            slug,
+            excerpt,
+            body,
+            type,
+            image,
+            heroBadge,
+            published,
+            ...extendedData,
+          },
           select: FULL_POST_SELECT,
         }),
       async () => {
@@ -106,21 +208,24 @@ export async function POST(req) {
           data: { title, slug, excerpt, body, type, image, published },
           select: BASE_POST_SELECT,
         });
-        return { ...created, heroBadge: null };
+        return withLegacyPostDefaults(created);
       }
     );
   } catch (error) {
     return postDatabaseError(error, "save the post");
   }
 
-  // Revalidate public and admin paths
   if (type === "NEWS") {
     revalidatePath("/news");
     revalidatePath("/admin/news");
   } else {
+    await syncBlogPostToSitemap(post);
     revalidatePath("/blog");
     revalidatePath(`/blog/${slug}`);
     revalidatePath("/admin/blog");
+    revalidatePath("/admin/sitemap");
+    revalidatePath("/sitemap.xml");
+    revalidatePath("/api/sitemap");
   }
 
   return NextResponse.json(post, { status: 201 });

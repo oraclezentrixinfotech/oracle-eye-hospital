@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <!-- Core Static Pages -->
+  <!-- Code-based & Database Published SEO Pages Sitemap -->
   <url>
     <loc>https://www.oracleeyehospital.com</loc>
     <lastmod>2026-10-26</lastmod>
@@ -19,8 +19,6 @@
     <changefreq>monthly</changefreq>
     <priority>0.5</priority>
   </url>
-
-  <!-- Code-based SEO Pages -->
   <url>
     <loc>https://www.oracleeyehospital.com/cataract-surgery-in-moradabad</loc>
     <lastmod>2026-10-19</lastmod>
@@ -50,5 +48,11 @@
     <lastmod>2026-11-12</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://www.oracleeyehospital.com/blog/laser-cataract-surgery-vs-traditional-surgery-moradabad</loc>
+    <lastmod>2026-12-18</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
   </url>
 </urlset>

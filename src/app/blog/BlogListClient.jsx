@@ -163,7 +163,9 @@ export default function BlogListClient({ posts = [] }) {
           ) : (
             <div className="row g-3 g-lg-4">
               {filteredPosts.map((p) => {
-                const readMin = estimateReadMinutes(p.body || p.excerpt);
+                const readLabel = p.readTime || `${estimateReadMinutes(p.body || p.excerpt)} min read`;
+                const displayDate = p.publishedDate || formatDisplayDate(p.createdAt);
+                const categoryLabel = p.category || "Eye Care";
                 return (
                   <div key={p.id} className="col-md-6 col-lg-3">
                     <Link href={`/blog/${p.slug}`} className="oeh-blog-grid-card">
@@ -174,19 +176,21 @@ export default function BlogListClient({ posts = [] }) {
                         />
                         <span className="oeh-blog-read-badge">
                           <Clock size={12} />
-                          <span>{readMin} min read</span>
+                          <span>{readLabel}</span>
                         </span>
                       </div>
                       <div className="oeh-blog-grid-body">
                         <div className="oeh-blog-grid-meta">
                           <span className="oeh-blog-grid-date">
                             <Calendar size={12} />
-                            <span>{formatDisplayDate(p.createdAt)}</span>
+                            <span>{displayDate}</span>
                           </span>
-                          <span className="oeh-blog-grid-tag">Eye Care</span>
+                          <span className="oeh-blog-grid-tag">{categoryLabel}</span>
                         </div>
                         <h3 className="oeh-blog-grid-title">{p.title}</h3>
-                        {p.excerpt && <p className="oeh-blog-grid-excerpt">{p.excerpt}</p>}
+                        {(p.excerpt || p.subtitle) && (
+                          <p className="oeh-blog-grid-excerpt">{p.excerpt || p.subtitle}</p>
+                        )}
                         <div className="oeh-blog-grid-footer">
                           <span className="oeh-blog-grid-link">Read Full Article</span>
                           <span className="oeh-blog-grid-arrow">

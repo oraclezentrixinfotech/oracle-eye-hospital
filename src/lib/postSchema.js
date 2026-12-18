@@ -20,56 +20,97 @@ export const BASE_POST_SELECT = {
 export const FULL_POST_SELECT = {
   ...BASE_POST_SELECT,
   heroBadge: true,
+  subtitle: true,
+  category: true,
+  author: true,
+  publishedDate: true,
+  readTime: true,
+  tags: true,
+  fullContent: true,
+  faqs: true,
+  metaTags: true,
+  updatedAt: true,
 };
+
+export function withLegacyPostDefaults(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    heroBadge: row.heroBadge ?? null,
+    subtitle: row.subtitle ?? null,
+    category: row.category ?? null,
+    author: row.author ?? null,
+    publishedDate: row.publishedDate ?? null,
+    readTime: row.readTime ?? null,
+    tags: row.tags ?? null,
+    fullContent: row.fullContent ?? null,
+    faqs: row.faqs ?? null,
+    metaTags: row.metaTags ?? null,
+    updatedAt: row.updatedAt ?? row.createdAt ?? null,
+  };
+}
 
 export function isMissingColumnError(error) {
   return (
     error?.code === "P2022" ||
-    /column .*heroBadge.* does not exist/i.test(String(error?.message || ""))
+    /column .* does not exist/i.test(String(error?.message || ""))
   );
 }
 
 /**
- * Ensures the Post.heroBadge column exists if a deployment did not run migrations.
+ * Ensures the Post extended columns exist if a deployment did not run migrations.
  * Cached per process so normal requests incur zero extra database queries.
  */
-export async function ensurePostHeroBadgeColumn() {
-  if (globalForPostSchema.__postHeroBadgeReady) return true;
-  if (globalForPostSchema.__postHeroBadgePromise) {
-    return globalForPostSchema.__postHeroBadgePromise;
+export async function ensurePostExtendedColumns() {
+  if (globalForPostSchema.__postExtendedColumnsReady) return true;
+  if (globalForPostSchema.__postExtendedColumnsPromise) {
+    return globalForPostSchema.__postExtendedColumnsPromise;
   }
 
-  globalForPostSchema.__postHeroBadgePromise = (async () => {
+  globalForPostSchema.__postExtendedColumnsPromise = (async () => {
     try {
-      await prisma.$executeRawUnsafe(
-        'ALTER TABLE "Post" ADD COLUMN IF NOT EXISTS "heroBadge" TEXT;'
-      );
-      globalForPostSchema.__postHeroBadgeReady = true;
+      await prisma.$executeRawUnsafe(`
+        ALTER TABLE "Post"
+          ADD COLUMN IF NOT EXISTS "heroBadge" TEXT,
+          ADD COLUMN IF NOT EXISTS "subtitle" TEXT,
+          ADD COLUMN IF NOT EXISTS "category" TEXT,
+          ADD COLUMN IF NOT EXISTS "author" TEXT,
+          ADD COLUMN IF NOT EXISTS "publishedDate" TEXT,
+          ADD COLUMN IF NOT EXISTS "readTime" TEXT,
+          ADD COLUMN IF NOT EXISTS "tags" JSONB,
+          ADD COLUMN IF NOT EXISTS "fullContent" JSONB,
+          ADD COLUMN IF NOT EXISTS "faqs" JSONB,
+          ADD COLUMN IF NOT EXISTS "metaTags" JSONB,
+          ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
+      `);
+      globalForPostSchema.__postExtendedColumnsReady = true;
       return true;
     } catch (err) {
       console.warn(
-        "[postSchema] Could not auto-add Post.heroBadge column:",
+        "[postSchema] Could not auto-add extended Post columns:",
         err?.message || err
       );
       return false;
     } finally {
-      globalForPostSchema.__postHeroBadgePromise = null;
+      globalForPostSchema.__postExtendedColumnsPromise = null;
     }
   })();
 
-  return globalForPostSchema.__postHeroBadgePromise;
+  return globalForPostSchema.__postExtendedColumnsPromise;
 }
 
+export const ensurePostHeroBadgeColumn = ensurePostExtendedColumns;
+
 /**
- * Runs a Prisma Post operation that uses heroBadge; on P2022, auto-adds the
- * missing column once and retries, or falls back to the legacy-schema operation.
+ * Runs a Prisma Post operation that uses extended columns; on P2022, auto-adds the
+ * missing columns once and retries, or falls back to the legacy-schema operation.
  */
 export async function runWithPostSchemaRetry(primaryFn, fallbackFn) {
   try {
     return await primaryFn();
   } catch (error) {
     if (!isMissingColumnError(error)) throw error;
-    const added = await ensurePostHeroBadgeColumn();
+    const added = await ensurePostExtendedColumns();
     if (added) {
       return await primaryFn();
     }

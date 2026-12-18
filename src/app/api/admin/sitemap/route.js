@@ -12,6 +12,7 @@ import {
   getCustomSitemapEntries,
   saveCustomSitemapEntries,
 } from "@/lib/sitemapDb";
+import { runWithPostSchemaRetry } from "@/lib/postSchema";
 
 export const dynamic = "force-dynamic";
 
@@ -151,12 +152,56 @@ export async function GET() {
       console.warn("DB SeoPages fetch note in /api/admin/sitemap:", dbErr?.message || dbErr);
     }
 
+    let dbBlogPosts = [];
+    try {
+      const allBlogPosts = await runWithPostSchemaRetry(
+        () =>
+          prisma.post.findMany({
+            where: { type: "BLOG", published: true },
+            select: {
+              id: true,
+              slug: true,
+              title: true,
+              metaTags: true,
+              updatedAt: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+          }),
+        () =>
+          prisma.post.findMany({
+            where: { type: "BLOG", published: true },
+            select: {
+              id: true,
+              slug: true,
+              title: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+          })
+      );
+
+      dbBlogPosts = allBlogPosts.filter((p) => {
+        const fullUrl = normalizeCanonicalUrl(p.metaTags?.alternates?.canonical || `/blog/${p.slug}`);
+        return !excludedSet.has(fullUrl.toLowerCase());
+      });
+    } catch (blogErr) {
+      console.warn("DB BlogPosts fetch note in /api/admin/sitemap:", blogErr?.message || blogErr);
+    }
+
     return NextResponse.json({
       siteUrl: "https://www.oracleeyehospital.com",
       customEntries,
       dbSeoPages: dbSeoPages.map((p) => ({
         ...p,
         fullUrl: normalizeCanonicalUrl(p.canonicalUrl || p.slug),
+        lastmod: formatDate(p.updatedAt || p.createdAt),
+      })),
+      dbBlogPosts: dbBlogPosts.map((p) => ({
+        id: p.id,
+        slug: `blog/${p.slug}`,
+        h1Title: p.title,
+        fullUrl: normalizeCanonicalUrl(p.metaTags?.alternates?.canonical || `/blog/${p.slug}`),
         lastmod: formatDate(p.updatedAt || p.createdAt),
       })),
     });
@@ -275,7 +320,7 @@ export async function DELETE(req) {
     const nextCustom = dbCustom.filter((e) => e.loc.toLowerCase() !== locToDelete.toLowerCase());
     await saveCustomSitemapEntries(nextCustom);
 
-    // 3. If this URL corresponds to a database SEO page, unpublish it (set to draft)
+    // 3. If this URL corresponds to a database SEO page or Blog post, unpublish it
     try {
       const slugMatch = locToDelete.replace(/^https?:\/\/(www\.)?oracleeyehospital\.com\/?/i, "").replace(/^\/+|\/+$/g, "");
       if (slugMatch) {
@@ -291,6 +336,16 @@ export async function DELETE(req) {
             updatedAt: new Date(),
           },
         });
+
+        if (slugMatch.startsWith("blog/")) {
+          const blogSlug = slugMatch.slice(5);
+          if (blogSlug) {
+            await prisma.post.updateMany({
+              where: { slug: blogSlug, type: "BLOG" },
+              data: { published: false },
+            });
+          }
+        }
       }
     } catch (unpubErr) {
       console.warn("Unpublish DB page note during sitemap delete:", unpubErr?.message || unpubErr);
@@ -304,6 +359,7 @@ export async function DELETE(req) {
     revalidatePath("/api/sitemap");
     revalidatePath("/admin/sitemap");
     revalidatePath("/admin/seo-pages");
+    revalidatePath("/admin/blog");
 
     return NextResponse.json({ success: true, message: "URL removed from sitemap successfully." });
   } catch (err) {
