@@ -164,7 +164,9 @@ model SeoPage {
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
   @@index([status, slug], map: "idx_seo_pages_status_slug")
+  @@index([status, h1Title], map: "idx_seo_pages_status_h1_title")
   @@index([status, updatedAt(sort: Desc)], map: "idx_seo_pages_status_updated_at")
+  @@index([createdAt(sort: Desc), id(sort: Desc)], map: "idx_seo_pages_created_at_id_desc")
   @@index([createdAt])
   @@index([h1Title])
   @@map("seo_pages")

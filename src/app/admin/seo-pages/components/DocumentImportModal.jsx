@@ -2,6 +2,7 @@
 
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
+import dynamic from "next/dynamic";
 import {
   UploadCloud,
   FileText,
@@ -27,8 +28,12 @@ import {
   Edit2,
 } from "lucide-react";
 import { parseBasicText, validateSeoPageData, slugify } from "./parseEngine";
-import SeoPagePreviewModal from "./SeoPagePreviewModal";
 import { toast } from "../../components/Toast";
+import { fetchSeoReferences, invalidateSeoReferencesCache } from "../seoReferencesCache";
+
+const SeoPagePreviewModal = dynamic(() => import("./SeoPagePreviewModal"), {
+  ssr: false,
+});
 
 export default function DocumentImportModal({
   isOpen,
@@ -36,6 +41,9 @@ export default function DocumentImportModal({
   onApplyToForm,
   doctorsList = [],
   allPages = [],
+  loadingReferences = false,
+  referencesError = "",
+  onRetryReferences,
 }) {
   const router = useRouter();
 
@@ -148,7 +156,7 @@ export default function DocumentImportModal({
   }
 
   // ── Process Pasted Text Mode ──────────────────────────────────────
-  function handleProcessPastedText() {
+  async function handleProcessPastedText() {
     if (!pastedText.trim()) {
       setErrorMessage("Please paste SEO content into the text area.");
       return;
@@ -158,14 +166,26 @@ export default function DocumentImportModal({
     setErrorMessage("");
 
     try {
-      const parsed = parseBasicText(pastedText, doctorsList, allPages);
+      let activeDoctors = doctorsList;
+      let activePages = allPages;
+      if (loadingReferences || (activeDoctors.length === 0 && activePages.length === 0)) {
+        try {
+          const refs = await fetchSeoReferences();
+          activeDoctors = refs.doctorsList;
+          activePages = refs.allPages;
+        } catch {
+          // Continue with available lists if reference sync fails
+        }
+      }
+
+      const parsed = parseBasicText(pastedText, activeDoctors, activePages);
       if (!parsed) {
         setErrorMessage("Could not parse content from text.");
         setProcessingState("idle");
         return;
       }
 
-      const existingSlugs = allPages.map((p) => p.slug);
+      const existingSlugs = activePages.map((p) => p.slug);
       const report = validateSeoPageData(parsed, existingSlugs);
 
       setExtractedMeta({
@@ -178,7 +198,7 @@ export default function DocumentImportModal({
       setValidationReport(report);
       setUnmappedContent(parsed.unmappedContent || []);
 
-      const conflict = allPages.find((p) => p.slug === parsed.slug);
+      const conflict = activePages.find((p) => p.slug === parsed.slug);
       setSlugConflict(conflict ? { exists: true, existingTitle: conflict.h1Title, existingSlug: conflict.slug, existingId: conflict.id } : null);
 
       setProcessingState("reviewed");
@@ -286,6 +306,7 @@ export default function DocumentImportModal({
       }
 
       const savedId = json?.id || slugConflict?.existingId;
+      invalidateSeoReferencesCache();
 
       if (redirectToEdit && savedId) {
         try {
@@ -294,7 +315,6 @@ export default function DocumentImportModal({
         toast("Draft saved — opening full Edit Page before publishing.", "success");
         onClose();
         router.push(`/admin/seo-pages/${savedId}/edit`);
-        router.refresh();
         return;
       }
 
@@ -404,6 +424,66 @@ export default function DocumentImportModal({
 
           {/* Body Container */}
           <div style={{ flex: 1, overflowY: "auto", padding: 24 }}>
+            {/* Non-blocking Background Reference Sync Status */}
+            {loadingReferences && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  background: "#f0f9ff",
+                  border: "1px solid #bae6fd",
+                  borderRadius: 8,
+                  color: "#0369a1",
+                  fontSize: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  marginBottom: 14,
+                }}
+              >
+                <Loader2 size={14} className="adt-spin" style={{ flexShrink: 0 }} />
+                <span>Syncing doctors &amp; existing SEO page references in background...</span>
+              </div>
+            )}
+
+            {!loadingReferences && referencesError && (
+              <div
+                style={{
+                  padding: "8px 12px",
+                  background: "#fffbeb",
+                  border: "1px solid #fde68a",
+                  borderRadius: 8,
+                  color: "#92400e",
+                  fontSize: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  marginBottom: 14,
+                }}
+              >
+                <span>Could not sync reference lists: {referencesError}</span>
+                {onRetryReferences && (
+                  <button
+                    type="button"
+                    onClick={onRetryReferences}
+                    style={{
+                      padding: "4px 10px",
+                      background: "#ffffff",
+                      border: "1px solid #f59e0b",
+                      borderRadius: 5,
+                      color: "#b45309",
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Error Banner */}
             {errorMessage && (
               <div

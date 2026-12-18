@@ -55,9 +55,6 @@ export async function POST(req) {
         const rawResult = await mammoth.extractRawText({ buffer });
         extractedText = rawResult.value || "";
 
-        const htmlResult = await mammoth.convertToHtml({ buffer });
-        extractedHtml = htmlResult.value || "";
-
         if (!extractedText.trim()) {
           return NextResponse.json(
             { error: "The Word document (.docx) contains no readable text or is corrupted." },
@@ -140,19 +137,16 @@ export async function POST(req) {
     let existingPages = [];
 
     try {
-      [doctorsList, allPages, existingPages] = await Promise.all([
+      [doctorsList, existingPages] = await Promise.all([
         prisma.doctor.findMany({
           where: { active: true },
           select: { id: true, name: true, role: true, qualification: true },
         }),
         prisma.seoPage.findMany({
-          where: { status: "published" },
-          select: { id: true, slug: true, h1Title: true },
-        }),
-        prisma.seoPage.findMany({
           select: { id: true, slug: true, h1Title: true, status: true },
         }),
       ]);
+      allPages = existingPages.filter((p) => p.status === "published");
     } catch (dbErr) {
       console.warn("DB load warning during document import:", dbErr?.message);
     }

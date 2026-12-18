@@ -1,15 +1,25 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { useState, useEffect, useCallback, useMemo, memo } from "react";
+import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { Plus, ExternalLink, Edit2, Trash2, Eye, UploadCloud, Download, ChevronDown, FileSpreadsheet, Calendar, X } from "lucide-react";
+import dynamic from "next/dynamic";
+import { Plus, Edit2, Trash2, Eye, UploadCloud, Download, ChevronDown, FileSpreadsheet, X } from "lucide-react";
 import DataTable from "../components/DataTable";
 import ConfirmModal from "../components/ConfirmModal";
-import DocumentImportModal from "./components/DocumentImportModal";
 import { toast } from "../components/Toast";
+import {
+  getCachedSeoReferences,
+  fetchSeoReferences,
+  invalidateSeoReferencesCache,
+  saveSeoPagesListUrl,
+} from "./seoReferencesCache";
 import "../admin.css";
 import "../components/datatable.css";
+
+const DocumentImportModal = dynamic(() => import("./components/DocumentImportModal"), {
+  ssr: false,
+});
 
 function formatDate(iso) {
   if (!iso) return "—";
@@ -25,9 +35,10 @@ function formatDate(iso) {
   }
 }
 
-function TitleCell({ r }) {
+const TitleCell = memo(function TitleCell({ r, onPrefetch }) {
   const [expanded, setExpanded] = useState(false);
   const isLong = (r.h1Title || "").length > 55;
+  const editHref = `/admin/seo-pages/${r.id}/edit`;
 
   return (
     <div style={{ maxWidth: 320, minWidth: 180 }}>
@@ -41,8 +52,10 @@ function TitleCell({ r }) {
         }}
       >
         <Link
-          href={`/admin/seo-pages/${r.id}/edit`}
+          href={editHref}
           prefetch={false}
+          onMouseEnter={() => onPrefetch?.(editHref)}
+          onFocus={() => onPrefetch?.(editHref)}
           title={`Click to edit: ${r.h1Title}`}
           style={{ fontWeight: 600, color: "#0f766e", fontSize: 13.5, textDecoration: "none" }}
         >
@@ -93,9 +106,9 @@ function TitleCell({ r }) {
       )}
     </div>
   );
-}
+});
 
-function SlugCell({ slug }) {
+const SlugCell = memo(function SlugCell({ slug }) {
   const [expanded, setExpanded] = useState(false);
   const isLong = (slug || "").length > 32;
 
@@ -153,10 +166,11 @@ function SlugCell({ slug }) {
       )}
     </div>
   );
-}
+});
 
-function ActionButtons({ r, onOpenDelete }) {
+const ActionButtons = memo(function ActionButtons({ r, onOpenDelete, onPrefetch }) {
   const cleanSlug = String(r.slug || "").trim().replace(/^\/+/, "");
+  const editHref = `/admin/seo-pages/${r.id}/edit`;
   return (
     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
       <a
@@ -170,8 +184,10 @@ function ActionButtons({ r, onOpenDelete }) {
       </a>
 
       <Link
-        href={`/admin/seo-pages/${r.id}/edit`}
+        href={editHref}
         prefetch={false}
+        onMouseEnter={() => onPrefetch?.(editHref)}
+        onFocus={() => onPrefetch?.(editHref)}
         title="Edit page"
         className="adt-action-btn adt-action-edit"
       >
@@ -188,9 +204,9 @@ function ActionButtons({ r, onOpenDelete }) {
       </button>
     </div>
   );
-}
+});
 
-function StatusCell({ r, onStatusChange }) {
+const StatusCell = memo(function StatusCell({ r, onStatusChange }) {
   const [updating, setUpdating] = useState(false);
   const isPublished = r.status === "published";
 
@@ -240,10 +256,14 @@ function StatusCell({ r, onStatusChange }) {
       />
     </div>
   );
-}
+});
 
 export default function SeoPageListClient({ rows = [], serverPagination }) {
   const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const queryString = searchParams.toString();
+
   const [listRows, setListRows] = useState(rows);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -252,30 +272,55 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
   const [exportStartDate, setExportStartDate] = useState("");
   const [exportEndDate, setExportEndDate] = useState("");
   const [downloadingExport, setDownloadingExport] = useState(false);
-  const [importReferences, setImportReferences] = useState(null);
+  const [importReferences, setImportReferences] = useState(() => getCachedSeoReferences());
   const [loadingImportReferences, setLoadingImportReferences] = useState(false);
+  const [importReferencesError, setImportReferencesError] = useState("");
+
+  // Persist current list URL (pagination, search, sort) so Back/Cancel/Save restores it
+  useEffect(() => {
+    const fullUrl = queryString ? `${pathname}?${queryString}` : pathname;
+    saveSeoPagesListUrl(fullUrl);
+  }, [pathname, queryString]);
 
   // Sync if parent rows change
   useEffect(() => {
     setListRows(rows);
   }, [rows]);
 
-  async function openImportModal() {
+  const handlePrefetchRoute = useCallback((href) => {
+    if (href) router.prefetch(href);
+  }, [router]);
+
+  const loadImportReferences = useCallback(async ({ force = false } = {}) => {
+    if (!force) {
+      const cached = getCachedSeoReferences();
+      if (cached) {
+        setImportReferences(cached);
+        setImportReferencesError("");
+        setLoadingImportReferences(false);
+        return;
+      }
+    }
+
     setLoadingImportReferences(true);
+    setImportReferencesError("");
     try {
-      const response = await fetch("/api/admin/seo-pages/references");
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "Failed to load SEO references.");
+      const data = await fetchSeoReferences({ force });
       setImportReferences(data);
-      setImportModalOpen(true);
     } catch (error) {
-      toast(error.message || "Failed to load SEO references.", "error");
+      setImportReferencesError(error?.message || "Failed to load SEO references.");
     } finally {
       setLoadingImportReferences(false);
     }
+  }, []);
+
+  function openImportModal() {
+    // Open modal immediately without blocking on API calls
+    setImportModalOpen(true);
+    loadImportReferences();
   }
 
-  async function handleStatusChange(pageId, nextStatus, oldStatus) {
+  const handleStatusChange = useCallback(async (pageId, nextStatus, oldStatus) => {
     // 1. Optimistic update
     setListRows((prev) =>
       prev.map((item) => (item.id === pageId ? { ...item, status: nextStatus } : item))
@@ -297,6 +342,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
         );
         toast(data.error || "Failed to update status.", "error");
       } else {
+        invalidateSeoReferencesCache();
         toast(`Status changed to ${nextStatus === "published" ? "Published" : "Draft"}!`, "success");
         router.refresh();
       }
@@ -307,7 +353,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
       );
       toast("Network error. Could not update status.", "error");
     }
-  }
+  }, [router]);
 
   async function handleDelete() {
     if (!deleteTarget) return;
@@ -322,6 +368,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
       if (!res.ok) {
         toast(data.error || "Delete failed.", "error");
       } else {
+        invalidateSeoReferencesCache();
         toast("SEO page deleted successfully.", "success");
         setListRows((prev) => prev.filter((item) => item.id !== deleteTarget.id));
         router.refresh();
@@ -334,7 +381,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
     }
   }
 
-  const columns = [
+  const columns = useMemo(() => [
     {
       key: "heroImage",
       label: "Image",
@@ -344,6 +391,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
           <img
             src={r.heroImage}
             alt=""
+            loading="lazy"
             style={{
               width: 48,
               height: 36,
@@ -377,7 +425,7 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
       key: "h1Title",
       label: "Title",
       sortable: true,
-      render: (r) => <TitleCell r={r} />,
+      render: (r) => <TitleCell r={r} onPrefetch={handlePrefetchRoute} />,
     },
     {
       key: "slug",
@@ -405,9 +453,15 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
       key: "actions",
       label: "Actions",
       sortable: false,
-      render: (r) => <ActionButtons r={r} onOpenDelete={setDeleteTarget} />,
+      render: (r) => (
+        <ActionButtons
+          r={r}
+          onOpenDelete={setDeleteTarget}
+          onPrefetch={handlePrefetchRoute}
+        />
+      ),
     },
-  ];
+  ], [handlePrefetchRoute, handleStatusChange]);
 
   return (
     <>
@@ -528,7 +582,10 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
           <button
             type="button"
             onClick={openImportModal}
-            disabled={loadingImportReferences}
+            onMouseEnter={() => {
+              import("./components/DocumentImportModal");
+              if (!getCachedSeoReferences()) loadImportReferences();
+            }}
             title="Import content from Word (.docx) or Text document"
             style={{
               height: 32,
@@ -555,6 +612,8 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
           <Link
             href="/admin/seo-pages/new"
             prefetch={false}
+            onMouseEnter={() => handlePrefetchRoute("/admin/seo-pages/new")}
+            onFocus={() => handlePrefetchRoute("/admin/seo-pages/new")}
             title="Create a new keyword-targeted SEO Page"
             style={{
               height: 32,
@@ -825,6 +884,9 @@ export default function SeoPageListClient({ rows = [], serverPagination }) {
           onClose={() => setImportModalOpen(false)}
           doctorsList={importReferences?.doctorsList || []}
           allPages={importReferences?.allPages || []}
+          loadingReferences={loadingImportReferences}
+          referencesError={importReferencesError}
+          onRetryReferences={() => loadImportReferences({ force: true })}
         />
       )}
 

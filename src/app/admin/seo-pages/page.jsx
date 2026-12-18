@@ -44,7 +44,6 @@ export default async function AdminSeoPagesPage({ searchParams = {} }) {
   const rows = list.rows.map((p) => ({
     ...p,
     createdAt: p.createdAt ? p.createdAt.toISOString() : null,
-    updatedAt: p.updatedAt ? p.updatedAt.toISOString() : null,
   }));
 
   return (

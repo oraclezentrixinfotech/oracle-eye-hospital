@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import {
   ArrowLeft,
   ArrowRight,
@@ -31,13 +32,38 @@ import {
   Clock,
 } from "lucide-react";
 import ImageUpload from "../../components/ImageUpload";
-import RichHtmlEditor from "./RichHtmlEditor";
-import FloatingVerticalToolbar from "./FloatingVerticalToolbar";
 import { toast } from "../../components/Toast";
-import SeoPagePreviewModal from "./SeoPagePreviewModal";
 import { normalizeCanonicalUrl } from "@/lib/siteUrl";
+import {
+  getCachedSeoReferences,
+  fetchSeoReferences,
+  invalidateSeoReferencesCache,
+  getSavedSeoPagesListUrl,
+} from "../seoReferencesCache";
 import "../../admin.css";
 import "../../components/datatable.css";
+
+const RichHtmlEditor = dynamic(() => import("./RichHtmlEditor"), {
+  ssr: false,
+  loading: () => (
+    <div
+      className="adt-skeleton"
+      style={{
+        height: 170,
+        borderRadius: 6,
+        border: "1px solid #e2e8f0",
+      }}
+    />
+  ),
+});
+
+const FloatingVerticalToolbar = dynamic(() => import("./FloatingVerticalToolbar"), {
+  ssr: false,
+});
+
+const SeoPagePreviewModal = dynamic(() => import("./SeoPagePreviewModal"), {
+  ssr: false,
+});
 
 function slugify(text) {
   return String(text || "")
@@ -48,15 +74,8 @@ function slugify(text) {
     .slice(0, 120);
 }
 
-export default function SeoPageForm({ initialData = null, doctorsList = [], allPages = [] }) {
-  const router = useRouter();
-  const isEditing = Boolean(initialData && initialData.id);
-
-  // Active Tab: "seo" | "hero" | "content" | "doctors" | "related" | "schema"
-  const [activeTab, setActiveTab] = useState("seo");
-
-  // Form State
-  const [form, setForm] = useState({
+function buildInitialFormState(initialData, isEditing) {
+  return {
     slug: initialData?.slug || "",
     status: initialData?.status || "published",
     metaTitle: initialData?.metaTitle || "",
@@ -111,7 +130,28 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
       : initialData?.customSchema || "",
     relatedIds: Array.isArray(initialData?.relatedIds) ? initialData.relatedIds : [],
     customLinks: Array.isArray(initialData?.customLinks) ? initialData.customLinks : [],
+  };
+}
+
+export default function SeoPageForm({ initialData = null, doctorsList = [], allPages = [] }) {
+  const router = useRouter();
+  const isEditing = Boolean(initialData && initialData.id);
+
+  // Active Tab: "seo" | "hero" | "content" | "doctors" | "related" | "schema"
+  const [activeTab, setActiveTab] = useState("seo");
+
+  // Form State
+  const [form, setForm] = useState(() => buildInitialFormState(initialData, isEditing));
+
+  // Lazy-loaded published SEO pages (for Related Links & Preview)
+  const [loadedAllPages, setLoadedAllPages] = useState(() => {
+    if (Array.isArray(allPages) && allPages.length > 0) return allPages;
+    return getCachedSeoReferences()?.allPages || [];
   });
+  const [loadingAllPages, setLoadingAllPages] = useState(false);
+  const [allPagesError, setAllPagesError] = useState("");
+  const [remoteSlugDuplicate, setRemoteSlugDuplicate] = useState(false);
+  const [backHref, setBackHref] = useState("/admin/seo-pages");
 
   const [schemaUpdatedAt, setSchemaUpdatedAt] = useState(
     initialData?.schemaUpdatedAt || initialData?.schema_updated_at || null
@@ -194,6 +234,79 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
     return () => clearTimeout(timer);
   }, [form, activeTab, DRAFT_KEY]);
 
+  // Resolve saved list URL (pagination/search/filter) and prefetch it for fast Back navigation
+  useEffect(() => {
+    const savedUrl = getSavedSeoPagesListUrl();
+    setBackHref(savedUrl);
+    router.prefetch(savedUrl);
+  }, [router]);
+
+  const ensureRelatedPagesLoaded = useCallback(async ({ force = false } = {}) => {
+    if (!force && loadedAllPages.length > 0) return;
+
+    if (!force) {
+      const cached = getCachedSeoReferences();
+      if (cached && Array.isArray(cached.allPages) && cached.allPages.length > 0) {
+        setLoadedAllPages(cached.allPages);
+        setAllPagesError("");
+        return;
+      }
+    }
+
+    setLoadingAllPages(true);
+    setAllPagesError("");
+    try {
+      const refs = await fetchSeoReferences({ force });
+      setLoadedAllPages(refs.allPages || []);
+    } catch (err) {
+      setAllPagesError(err?.message || "Failed to load related SEO pages.");
+    } finally {
+      setLoadingAllPages(false);
+    }
+  }, [loadedAllPages.length]);
+
+  // Fetch published SEO pages lazily only when Tab 5 or Preview is opened
+  useEffect(() => {
+    if ((activeTab === "related" || showPreview) && loadedAllPages.length === 0) {
+      ensureRelatedPagesLoaded();
+    }
+  }, [activeTab, showPreview, loadedAllPages.length, ensureRelatedPagesLoaded]);
+
+  // Lightweight slug duplicate check when allPages isn't loaded yet
+  useEffect(() => {
+    const trimmedSlug = form.slug.trim().toLowerCase();
+    if (!trimmedSlug || loadedAllPages.length > 0) {
+      setRemoteSlugDuplicate(false);
+      return undefined;
+    }
+    if (isEditing && trimmedSlug === String(initialData?.slug || "").trim().toLowerCase()) {
+      setRemoteSlugDuplicate(false);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ slug: trimmedSlug });
+        if (initialData?.id) params.set("excludeId", String(initialData.id));
+        const res = await fetch(`/api/admin/seo-pages/check-slug?${params.toString()}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        setRemoteSlugDuplicate(Boolean(data.exists));
+      } catch {
+        // ignore abort/network error
+      }
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [form.slug, loadedAllPages.length, isEditing, initialData?.id, initialData?.slug]);
+
   function handleDiscardDraft() {
     const confirmText = isEditing
       ? "Are you sure you want to discard your unsaved changes and reload original data?"
@@ -202,8 +315,10 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
       try {
         localStorage.removeItem(DRAFT_KEY);
       } catch { }
+      setForm(buildInitialFormState(initialData, isEditing));
+      setSlugLocked(isEditing);
       setHasRestoredDraft(false);
-      window.location.reload();
+      toast(isEditing ? "Unsaved changes discarded." : "Draft discarded.", "info");
     }
   }
 
@@ -226,6 +341,7 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
       if (!res.ok) {
         toast(data.error || "Failed to add doctor.", "error");
       } else {
+        invalidateSeoReferencesCache();
         toast(`Doctor "${data.name}" added successfully!`, "success");
         setLocalDoctors((prev) => [...prev, data]);
         // Auto-select this newly created doctor
@@ -657,8 +773,9 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
         try {
           localStorage.removeItem(DRAFT_KEY);
         } catch { }
+        invalidateSeoReferencesCache();
         toast(isEditing ? "SEO page updated!" : "SEO page created successfully!", "success");
-        router.push("/admin/seo-pages");
+        router.push(backHref);
         router.refresh();
       }
     } catch {
@@ -767,38 +884,54 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
     }
   }
 
-  // Filter other pages for related selection (exclude self)
-  const availableRelatedPages = allPages.filter((p) => p.id !== initialData?.id);
+  // Filter other pages for related selection (exclude self) and sort selected/in-use links first
+  const availableRelatedPages = useMemo(() => {
+    const selectedSet = new Set(Array.isArray(form.relatedIds) ? form.relatedIds : []);
+    return loadedAllPages
+      .filter((p) => p.id !== initialData?.id)
+      .sort((a, b) => {
+        const aSelected = selectedSet.has(a.id) ? 0 : 1;
+        const bSelected = selectedSet.has(b.id) ? 0 : 1;
+        if (aSelected !== bSelected) return aSelected - bSelected;
+        return String(a.h1Title || "").localeCompare(String(b.h1Title || ""));
+      });
+  }, [loadedAllPages, initialData?.id, form.relatedIds]);
 
   // Search filtered pages for internal linking
-  const filteredRelatedPages = availableRelatedPages.filter((page) => {
-    if (!relatedSearch.trim()) return true;
+  const filteredRelatedPages = useMemo(() => {
+    if (!relatedSearch.trim()) return availableRelatedPages;
     const q = relatedSearch.toLowerCase().trim();
-    return (
+    return availableRelatedPages.filter((page) => (
       page.h1Title?.toLowerCase().includes(q) ||
       page.slug?.toLowerCase().includes(q) ||
       page.metaTitle?.toLowerCase().includes(q)
-    );
-  });
+    ));
+  }, [availableRelatedPages, relatedSearch]);
 
   // Pagination for Related Pages: 20 items per page
   const RELATED_PER_PAGE = 20;
   const totalRelatedPages = Math.ceil(filteredRelatedPages.length / RELATED_PER_PAGE) || 1;
   const currentRelatedPage = Math.min(Math.max(1, relatedPageNumber), totalRelatedPages);
-  const paginatedRelatedPages = filteredRelatedPages.slice(
-    (currentRelatedPage - 1) * RELATED_PER_PAGE,
-    currentRelatedPage * RELATED_PER_PAGE
-  );
+  const paginatedRelatedPages = useMemo(() => {
+    return filteredRelatedPages.slice(
+      (currentRelatedPage - 1) * RELATED_PER_PAGE,
+      currentRelatedPage * RELATED_PER_PAGE
+    );
+  }, [filteredRelatedPages, currentRelatedPage]);
 
   // Check if current slug is already taken by another page
-  const isSlugDuplicate = Boolean(
-    form.slug.trim() &&
-    allPages.some(
-      (p) =>
-        p.slug?.toLowerCase().trim() === form.slug.toLowerCase().trim() &&
-        p.id !== initialData?.id
-    )
-  );
+  const isSlugDuplicate = useMemo(() => {
+    const cleanSlug = form.slug.toLowerCase().trim();
+    if (!cleanSlug) return false;
+    if (loadedAllPages.length > 0) {
+      return loadedAllPages.some(
+        (p) =>
+          p.slug?.toLowerCase().trim() === cleanSlug &&
+          p.id !== initialData?.id
+      );
+    }
+    return remoteSlugDuplicate;
+  }, [form.slug, loadedAllPages, initialData?.id, remoteSlugDuplicate]);
 
   return (
     <div style={{ maxWidth: 1100, margin: "0 auto", paddingBottom: 60 }}>
@@ -825,8 +958,8 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: 1 }}>
           <Link
-            href="/admin/seo-pages"
-            prefetch={false}
+            href={backHref}
+            onMouseEnter={() => router.prefetch(backHref)}
             title="Back to SEO Pages List"
             style={{
               height: 32,
@@ -1010,6 +1143,10 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
 
           <button
             type="button"
+            onMouseEnter={() => {
+              import("./SeoPagePreviewModal");
+              if (loadedAllPages.length === 0) ensureRelatedPagesLoaded();
+            }}
             onClick={() => setShowPreview(true)}
             title="Preview Page"
             style={{
@@ -1156,6 +1293,14 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
             <button
               key={tab.id}
               type="button"
+              onMouseEnter={() => {
+                if (tab.id === "content") {
+                  import("./RichHtmlEditor");
+                  import("./FloatingVerticalToolbar");
+                } else if (tab.id === "related" && loadedAllPages.length === 0) {
+                  ensureRelatedPagesLoaded();
+                }
+              }}
               onClick={() => setActiveTab(tab.id)}
               style={{
                 display: "inline-flex",
@@ -2406,65 +2551,94 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                 )}
               </div>
 
-              {/* Search Bar for Related Pages */}
+              {/* Search Bar + Add Custom Link Button */}
               <div style={{ marginBottom: 16 }}>
                 <div
                   style={{
-                    position: "relative",
-                    maxWidth: 420,
                     display: "flex",
                     alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
                   }}
                 >
-                  <Search
-                    size={16}
+                  <div
                     style={{
-                      position: "absolute",
-                      left: 12,
-                      color: "#94a3b8",
-                      pointerEvents: "none",
+                      position: "relative",
+                      flex: "1 1 320px",
+                      maxWidth: 440,
+                      display: "flex",
+                      alignItems: "center",
                     }}
-                  />
-                  <input
-                    type="text"
-                    value={relatedSearch}
-                    onChange={(e) => {
-                      setRelatedSearch(e.target.value);
-                      setRelatedPageNumber(1);
-                    }}
-                    placeholder="Search landing pages by title or slug..."
-                    style={{
-                      width: "100%",
-                      padding: "9px 36px 9px 36px",
-                      borderRadius: 7,
-                      border: "1px solid #cbd5e1",
-                      fontSize: 13,
-                      outline: "none",
-                      boxSizing: "border-box",
-                    }}
-                  />
-                  {relatedSearch && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRelatedSearch("");
-                        setRelatedPageNumber(1);
-                      }}
+                  >
+                    <Search
+                      size={16}
                       style={{
                         position: "absolute",
-                        right: 8,
-                        background: "transparent",
-                        border: "none",
+                        left: 12,
                         color: "#94a3b8",
-                        cursor: "pointer",
-                        padding: 4,
-                        display: "inline-flex",
+                        pointerEvents: "none",
                       }}
-                    >
-                      <X size={15} />
-                    </button>
-                  )}
+                    />
+                    <input
+                      type="text"
+                      value={relatedSearch}
+                      onChange={(e) => {
+                        setRelatedSearch(e.target.value);
+                        setRelatedPageNumber(1);
+                      }}
+                      placeholder="Search landing pages by title or slug..."
+                      style={{
+                        width: "100%",
+                        padding: "9px 36px 9px 36px",
+                        borderRadius: 7,
+                        border: "1px solid #cbd5e1",
+                        fontSize: 13,
+                        outline: "none",
+                        boxSizing: "border-box",
+                      }}
+                    />
+                    {relatedSearch && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRelatedSearch("");
+                          setRelatedPageNumber(1);
+                        }}
+                        style={{
+                          position: "absolute",
+                          right: 8,
+                          background: "transparent",
+                          border: "none",
+                          color: "#94a3b8",
+                          cursor: "pointer",
+                          padding: 4,
+                          display: "inline-flex",
+                        }}
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={addCustomLink}
+                    className="adt-btn-save"
+                    style={{
+                      background: "#0d9488",
+                      fontSize: 12.5,
+                      padding: "8px 14px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Plus size={14} /> Add Custom Link
+                  </button>
                 </div>
+
                 {relatedSearch && (
                   <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>
                     Showing {filteredRelatedPages.length} matching result(s)
@@ -2472,7 +2646,147 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                 )}
               </div>
 
-              {availableRelatedPages.length === 0 ? (
+              {/* Active / In-Use Custom Related Links shown at the start when added */}
+              {Array.isArray(form.customLinks) && form.customLinks.length > 0 && (
+                <div
+                  style={{
+                    marginBottom: 20,
+                    padding: 14,
+                    background: "#f8fafc",
+                    borderRadius: 8,
+                    border: "1px solid #cbd5e1",
+                  }}
+                >
+                  <div style={{ marginBottom: 10 }}>
+                    <h4 style={{ margin: 0, fontSize: 14, color: "#0f172a", fontWeight: 700 }}>
+                      Custom Related Links ({form.customLinks.length})
+                    </h4>
+                    <p style={{ margin: "2px 0 0 0", fontSize: 12, color: "#64748b" }}>
+                      Custom links appear alongside selected related pages in the &quot;Related Specialities&quot; grid.
+                    </p>
+                  </div>
+
+                  <div style={{ display: "grid", gap: 10 }}>
+                    {form.customLinks.map((link, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1.5fr auto",
+                          gap: 10,
+                          alignItems: "center",
+                          padding: "10px 12px",
+                          background: "#ffffff",
+                          borderRadius: 8,
+                          border: "1px solid #e2e8f0",
+                        }}
+                      >
+                        <div>
+                          <input
+                            type="text"
+                            placeholder="Title (e.g. Eye Checkup Packages)"
+                            value={link.title || ""}
+                            onChange={(e) => updateCustomLink(idx, "title", e.target.value)}
+                            style={{
+                              width: "100%",
+                              padding: "7px 10px",
+                              fontSize: 13,
+                              border: "1px solid #cbd5e1",
+                              borderRadius: 6,
+                              boxSizing: "border-box",
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <input
+                            type="text"
+                            placeholder="https://www.oracleeyehospital.com/"
+                            value={link.url || ""}
+                            onChange={(e) => updateCustomLink(idx, "url", e.target.value)}
+                            style={{
+                              width: "100%",
+                              padding: "7px 10px",
+                              fontSize: 13,
+                              border: "1px solid #cbd5e1",
+                              borderRadius: 6,
+                              boxSizing: "border-box",
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => removeCustomLink(idx)}
+                            title="Remove custom link"
+                            style={{
+                              background: "#fee2e2",
+                              border: "1px solid #fecaca",
+                              color: "#dc2626",
+                              padding: "7px 10px",
+                              borderRadius: 6,
+                              cursor: "pointer",
+                              display: "inline-flex",
+                              alignItems: "center",
+                            }}
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {loadingAllPages && loadedAllPages.length === 0 ? (
+                <div
+                  style={{
+                    padding: 30,
+                    background: "#f8fafc",
+                    borderRadius: 8,
+                    border: "1px solid #e2e8f0",
+                    textAlign: "center",
+                    color: "#475569",
+                    fontSize: 13,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 10,
+                  }}
+                >
+                  <Loader2 size={18} className="adt-spin" color="#0d9488" />
+                  <span>Loading published SEO pages...</span>
+                </div>
+              ) : allPagesError && loadedAllPages.length === 0 ? (
+                <div
+                  style={{
+                    padding: 24,
+                    background: "#fef2f2",
+                    borderRadius: 8,
+                    border: "1px solid #fecaca",
+                    textAlign: "center",
+                    color: "#991b1b",
+                    fontSize: 13,
+                  }}
+                >
+                  <p style={{ margin: "0 0 10px 0" }}>{allPagesError}</p>
+                  <button
+                    type="button"
+                    onClick={() => ensureRelatedPagesLoaded({ force: true })}
+                    style={{
+                      padding: "6px 14px",
+                      background: "#ffffff",
+                      border: "1px solid #fca5a5",
+                      borderRadius: 6,
+                      color: "#b91c1c",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Retry Loading Pages
+                  </button>
+                </div>
+              ) : availableRelatedPages.length === 0 ? (
                 <div
                   style={{
                     padding: 30,
@@ -2596,25 +2910,16 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                 </>
               )}
 
-              {/* ── Custom Links Section ── */}
-              <div
-                style={{
-                  marginTop: 32,
-                  paddingTop: 24,
-                  borderTop: "2px dashed #e2e8f0",
-                }}
-              >
+              {/* ── Custom Links Empty Hint (when no custom links added yet) ── */}
+              {(!Array.isArray(form.customLinks) || form.customLinks.length === 0) && (
                 <div
                   style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    marginBottom: 14,
-                    flexWrap: "wrap",
-                    gap: 10,
+                    marginTop: 28,
+                    paddingTop: 20,
+                    borderTop: "2px dashed #e2e8f0",
                   }}
                 >
-                  <div>
+                  <div style={{ marginBottom: 10 }}>
                     <h4 style={{ margin: 0, fontSize: 15, color: "#111827", fontWeight: 700 }}>
                       Custom Related Links
                     </h4>
@@ -2622,24 +2927,6 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                       Add external or custom internal links with a custom title and URL. These appear alongside related pages in the &quot;Related Specialities&quot; grid.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={addCustomLink}
-                    className="adt-btn-save"
-                    style={{
-                      background: "#0d9488",
-                      fontSize: 12,
-                      padding: "6px 12px",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                    }}
-                  >
-                    <Plus size={14} /> Add Custom Link
-                  </button>
-                </div>
-
-                {(!Array.isArray(form.customLinks) || form.customLinks.length === 0) ? (
                   <div
                     style={{
                       padding: 16,
@@ -2651,80 +2938,10 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                       textAlign: "center",
                     }}
                   >
-                    No custom links added yet. Click &quot;Add Custom Link&quot; to add links.
+                    No custom links added yet. Click &quot;Add Custom Link&quot; next to the search bar to add links.
                   </div>
-                ) : (
-                  <div style={{ display: "grid", gap: 10 }}>
-                    {form.customLinks.map((link, idx) => (
-                      <div
-                        key={idx}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "1fr 1.5fr auto",
-                          gap: 10,
-                          alignItems: "center",
-                          padding: "10px 12px",
-                          background: "#f8fafc",
-                          borderRadius: 8,
-                          border: "1px solid #e2e8f0",
-                        }}
-                      >
-                        <div>
-                          <input
-                            type="text"
-                            placeholder="Title (e.g. Eye Checkup Packages)"
-                            value={link.title || ""}
-                            onChange={(e) => updateCustomLink(idx, "title", e.target.value)}
-                            style={{
-                              width: "100%",
-                              padding: "7px 10px",
-                              fontSize: 13,
-                              border: "1px solid #cbd5e1",
-                              borderRadius: 6,
-                              boxSizing: "border-box",
-                            }}
-                          />
-                        </div>
-                        <div>
-                          <input
-                            type="text"
-                            placeholder="https://www.oracleeyehospital.com/"
-                            value={link.url || ""}
-                            onChange={(e) => updateCustomLink(idx, "url", e.target.value)}
-                            style={{
-                              width: "100%",
-                              padding: "7px 10px",
-                              fontSize: 13,
-                              border: "1px solid #cbd5e1",
-                              borderRadius: 6,
-                              boxSizing: "border-box",
-                            }}
-                          />
-                        </div>
-                        <div>
-                          <button
-                            type="button"
-                            onClick={() => removeCustomLink(idx)}
-                            title="Remove custom link"
-                            style={{
-                              background: "#fee2e2",
-                              border: "1px solid #fecaca",
-                              color: "#dc2626",
-                              padding: "7px 10px",
-                              borderRadius: 6,
-                              cursor: "pointer",
-                              display: "inline-flex",
-                              alignItems: "center",
-                            }}
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -3077,7 +3294,8 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
           >
             <div>
               <Link
-                href="/admin/seo-pages"
+                href={backHref}
+                onMouseEnter={() => router.prefetch(backHref)}
                 className="adt-btn-cancel-form"
                 style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
               >
@@ -3156,7 +3374,7 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
           onClose={() => setShowPreview(false)}
           pageData={form}
           doctorsList={localDoctors}
-          allPages={allPages}
+          allPages={loadedAllPages}
         />
       )}
 
@@ -3465,12 +3683,14 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
       )}
 
       {/* Floating Vertical Toolbar pinned permanently on right during editing */}
-      <FloatingVerticalToolbar
-        activeEditor={activeEditor}
-        onToggleExternalBullets={handleToggleExternalBullets}
-        onToggleExternalNumbered={handleToggleExternalNumbered}
-        visible={activeTab === "content"}
-      />
+      {activeTab === "content" && (
+        <FloatingVerticalToolbar
+          activeEditor={activeEditor}
+          onToggleExternalBullets={handleToggleExternalBullets}
+          onToggleExternalNumbered={handleToggleExternalNumbered}
+          visible
+        />
+      )}
     </div>
   );
 }

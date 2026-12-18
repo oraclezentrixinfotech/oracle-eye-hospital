@@ -12,8 +12,38 @@ export default async function EditSeoPage({ params }) {
   const id = parseInt(params?.id, 10);
   if (isNaN(id)) notFound();
 
-  const [page, doctors, allPages] = await Promise.all([
-    prisma.seoPage.findUnique({ where: { id } }),
+  const [page, doctors] = await Promise.all([
+    prisma.seoPage.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        slug: true,
+        status: true,
+        metaTitle: true,
+        metaDescription: true,
+        keywords: true,
+        canonicalUrl: true,
+        ogImage: true,
+        heroBadge: true,
+        h1Title: true,
+        heroSubtitle: true,
+        heroImage: true,
+        heroChips: true,
+        ctaPrimaryText: true,
+        ctaPrimaryLink: true,
+        ctaPhone: true,
+        sections: true,
+        doctorIds: true,
+        faqs: true,
+        customSchema: true,
+        schemaJson: true,
+        schemaUpdatedAt: true,
+        relatedIds: true,
+        customLinks: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    }),
     prisma.doctor.findMany({
       where: { active: true },
       select: {
@@ -26,11 +56,6 @@ export default async function EditSeoPage({ params }) {
       },
       orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
     }),
-    prisma.seoPage.findMany({
-      where: { status: "published" },
-      select: { id: true, slug: true, h1Title: true, metaTitle: true },
-      orderBy: { h1Title: "asc" },
-    }),
   ]);
 
   if (!page) notFound();
@@ -40,7 +65,8 @@ export default async function EditSeoPage({ params }) {
     ...page,
     createdAt: page.createdAt ? page.createdAt.toISOString() : null,
     updatedAt: page.updatedAt ? page.updatedAt.toISOString() : null,
+    schemaUpdatedAt: page.schemaUpdatedAt ? page.schemaUpdatedAt.toISOString() : null,
   };
 
-  return <SeoPageForm initialData={serialized} doctorsList={doctors} allPages={allPages} />;
+  return <SeoPageForm initialData={serialized} doctorsList={doctors} />;
 }
