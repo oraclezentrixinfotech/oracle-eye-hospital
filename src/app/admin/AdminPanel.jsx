@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { Settings, Megaphone, Image as ImageIcon, Video, Mail, Calendar, Layout, Tv, Play, FileText } from "lucide-react";
+import { Settings, Megaphone, Image as ImageIcon, Video, Mail, Calendar, Layout, Tv, Play, FileText, BookOpen } from "lucide-react";
 import "./admin.css";
 
 export default function AdminPanel({ counts }) {
@@ -107,6 +107,25 @@ export default function AdminPanel({ counts }) {
             </span>
             <span style={{ fontSize: 11, fontWeight: 600, color: '#0d9488', background: '#ccfbf1', padding: '2px 6px', borderRadius: 4 }}>
               {counts.seoPagesPublished ?? 0} Published
+            </span>
+          </div>
+        </Link>
+
+        {/* Total Blogs */}
+        <Link href="/admin/blog" className="ad-stat-box" style={{ textDecoration: 'none', cursor: 'pointer' }}>
+          <div className="ad-stat-box-float bg-blue">
+            <BookOpen size={28} color="#fff" />
+          </div>
+          <div className="ad-stat-box-top">
+            <div className="ad-stat-box-title text-blue">Total Blogs</div>
+            <div className="ad-stat-box-value">{counts.blogs ?? 0}</div>
+          </div>
+          <div className="ad-stat-box-bottom" style={{ justifyContent: 'space-between' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <BookOpen size={14} color="#4e7cff" /> Manage Blog
+            </span>
+            <span style={{ fontSize: 11, fontWeight: 600, color: '#2563eb', background: '#dbeafe', padding: '2px 6px', borderRadius: 4 }}>
+              {counts.blogsPublished ?? 0} Published
             </span>
           </div>
         </Link>

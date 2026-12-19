@@ -4,10 +4,11 @@ import { useState, useEffect, useCallback, useMemo, memo } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { Plus, Edit2, Trash2, Eye, UploadCloud, Download, ChevronDown, FileSpreadsheet, X } from "lucide-react";
+import { Plus, Edit2, Trash2, Eye, UploadCloud, Download, ChevronDown, FileSpreadsheet, X, Copy, Check } from "lucide-react";
 import DataTable from "../components/DataTable";
 import ConfirmModal from "../components/ConfirmModal";
 import { toast } from "../components/Toast";
+import { normalizeCanonicalUrl } from "@/lib/siteUrl";
 import {
   getCachedSeoReferences,
   fetchSeoReferences,
@@ -169,8 +170,46 @@ const SlugCell = memo(function SlugCell({ slug }) {
 });
 
 const ActionButtons = memo(function ActionButtons({ r, onOpenDelete, onPrefetch }) {
+  const [copied, setCopied] = useState(false);
   const cleanSlug = String(r.slug || "").trim().replace(/^\/+/, "");
   const editHref = `/admin/seo-pages/${r.id}/edit`;
+  const liveUrl = normalizeCanonicalUrl(r.canonicalUrl || cleanSlug);
+
+  async function handleCopyUrl() {
+    let ok = false;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(liveUrl);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = liveUrl;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      setCopied(true);
+      toast(`Copied: ${liveUrl}`, "success");
+      setTimeout(() => setCopied(false), 1600);
+    } else {
+      toast("Could not copy URL.", "error");
+    }
+  }
+
   return (
     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
       <a
@@ -193,6 +232,21 @@ const ActionButtons = memo(function ActionButtons({ r, onOpenDelete, onPrefetch 
       >
         <Edit2 size={14} color="#b45309" strokeWidth={2} />
       </Link>
+
+      <button
+        type="button"
+        onClick={handleCopyUrl}
+        title={copied ? "Copied!" : `Copy URL (${liveUrl})`}
+        aria-label="Copy page URL"
+        className={`adt-action-btn adt-action-copy ${copied ? "is-copied" : ""}`}
+      >
+        {copied ? (
+          <Check size={15} color="#15803d" strokeWidth={2.4} />
+        ) : (
+          <Copy size={14} color="#0f766e" strokeWidth={2} />
+        )}
+        {copied && <span className="adt-copied-badge">Copied!</span>}
+      </button>
 
       <button
         type="button"

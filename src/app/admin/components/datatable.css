@@ -1427,6 +1427,85 @@
   background: #fecaca !important;
 }
 
+.adt-action-copy {
+  position: relative;
+  background: #f0fdfa !important;
+  color: #0f766e !important;
+  border-color: #99f6e4 !important;
+}
+.adt-action-copy:hover {
+  background: #ccfbf1 !important;
+}
+.adt-action-copy.is-copied {
+  background: #dcfce7 !important;
+  color: #15803d !important;
+  border-color: #86efac !important;
+  animation: adt-copy-pop 0.42s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.adt-copied-badge {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.22);
+  animation: adt-copied-float 1.6s ease forwards;
+  z-index: 30;
+}
+
+.adt-copied-badge::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border-width: 4px;
+  border-style: solid;
+  border-color: #0f172a transparent transparent transparent;
+}
+
+@keyframes adt-copy-pop {
+  0% {
+    transform: scale(1) translateY(0);
+  }
+  35% {
+    transform: scale(1.2) translateY(-3px);
+  }
+  70% {
+    transform: scale(0.95) translateY(1px);
+  }
+  100% {
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes adt-copied-float {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 5px) scale(0.9);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, -2px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -6px) scale(0.96);
+  }
+}
+
 .ad-root .adt-root .adt-data-table .adt-col-status {
   width: 112px;
   white-space: nowrap;

@@ -3,11 +3,12 @@ import { useState } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { Plus, X, Loader2, RefreshCw, Eye, Download, UploadCloud, Edit2, Trash2 } from "lucide-react";
+import { Plus, X, Loader2, RefreshCw, Eye, Download, UploadCloud, Edit2, Trash2, Copy, Check } from "lucide-react";
 import DataTable from "./DataTable";
 import ConfirmModal from "./ConfirmModal";
 import ImageUpload from "./ImageUpload";
 import { toast } from "./Toast";
+import { normalizeCanonicalUrl } from "@/lib/siteUrl";
 import "../admin.css";
 import "./datatable.css";
 
@@ -66,6 +67,47 @@ export default function PostManager({ type, rows = [], serverPagination }) {
   const [deleting, setDeleting] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
+  const [copiedId, setCopiedId] = useState(null);
+
+  async function handleCopyBlogUrl(row) {
+    const cleanSlug = String(row.slug || "").trim().replace(/^\/+/, "");
+    const liveUrl = normalizeCanonicalUrl(`/blog/${cleanSlug}`);
+    let ok = false;
+
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(liveUrl);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = liveUrl;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      setCopiedId(row.id);
+      toast(`Copied: ${liveUrl}`, "success");
+      setTimeout(() => {
+        setCopiedId((prev) => (prev === row.id ? null : prev));
+      }, 1600);
+    } else {
+      toast("Could not copy URL.", "error");
+    }
+  }
 
   async function handleQuickToggleStatus(row) {
     if (isNews || togglingId === row.id) return;
@@ -406,6 +448,20 @@ export default function PostManager({ type, rows = [], serverPagination }) {
                     >
                       <Edit2 size={14} color="#b45309" strokeWidth={2} />
                     </Link>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyBlogUrl(row)}
+                      title={copiedId === row.id ? "Copied!" : "Copy blog URL"}
+                      aria-label="Copy blog URL"
+                      className={`adt-action-btn adt-action-copy ${copiedId === row.id ? "is-copied" : ""}`}
+                    >
+                      {copiedId === row.id ? (
+                        <Check size={15} color="#15803d" strokeWidth={2.4} />
+                      ) : (
+                        <Copy size={14} color="#0f766e" strokeWidth={2} />
+                      )}
+                      {copiedId === row.id && <span className="adt-copied-badge">Copied!</span>}
+                    </button>
                     <button
                       type="button"
                       title="Delete blog post"
