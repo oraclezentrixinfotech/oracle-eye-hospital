@@ -191,8 +191,9 @@ export default function BlogDetailClient({
                     alt={post.title}
                     style={{
                       width: "100%",
-                      height: "200px",
-                      objectFit: "cover",
+                      height: "auto",
+                      maxHeight: "320px",
+                      objectFit: "contain",
                       objectPosition: "center",
                     }}
                   />
@@ -219,8 +220,9 @@ export default function BlogDetailClient({
                   alt={post.title}
                   style={{
                     width: "100%",
-                    height: "240px",
-                    objectFit: "cover",
+                    height: "auto",
+                    maxHeight: "360px",
+                    objectFit: "contain",
                     objectPosition: "center",
                   }}
                 />

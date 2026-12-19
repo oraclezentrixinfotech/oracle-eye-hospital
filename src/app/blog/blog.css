@@ -47,7 +47,13 @@
 }
 
 .seo-hero-section.oeh-blog-hero .seo-hero-media img {
+  width: 100%;
+  height: auto !important;
+  max-height: 360px;
+  object-fit: contain !important;
+  object-position: center;
   border-radius: 12px;
+  display: block;
 }
 
 /* Listing Toolbar (Heading + Search) */
@@ -163,16 +169,19 @@
 .oeh-blog-grid-media {
   position: relative;
   width: 100%;
-  height: 150px;
-  background: #eaf4f5;
+  height: 180px;
+  background: #f8fafc;
   overflow: hidden;
   border-bottom: 1px solid #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .oeh-blog-grid-media img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   object-position: center;
   display: block;
   transition: transform 0.4s ease;
