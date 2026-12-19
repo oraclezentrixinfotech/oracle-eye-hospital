@@ -280,6 +280,12 @@ export default function Header({ settings = {} }) {
                 </li>
 
                 <li>
+                  <Link href="/blog" onClick={closeMobileMenu}>
+                    <span>Blog</span>
+                  </Link>
+                </li>
+
+                <li>
                   <Link href="/contact-us" onClick={closeMobileMenu}>
                     <span>Contact Us</span>
                   </Link>
