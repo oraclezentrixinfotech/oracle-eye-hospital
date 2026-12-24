@@ -2,6 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { prisma } from "@/lib/prisma";
 import ServiceContentClient from "@/app/services/[slug]/ServiceContentClient";
+import { OPTOMETRISTS } from "@/lib/content";
+import OptometristProfile from "./OptometristProfile";
 
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { isAdmin } from "@/lib/auth";
@@ -91,6 +93,18 @@ export async function generateMetadata({ params }) {
     };
   }
 
+  const optometrist = OPTOMETRISTS.find(
+    (member) => member.slug.toLowerCase() === slug.toLowerCase()
+  );
+  if (optometrist) {
+    const canonical = normalizeCanonicalUrl(optometrist.slug);
+    return {
+      title: `${optometrist.name} | Oracle Eye Hospital`,
+      description: `${optometrist.name}, ${optometrist.qualification} at Oracle Eye Hospital, Moradabad.`,
+      alternates: { canonical },
+    };
+  }
+
   return {};
 }
 
@@ -169,6 +183,10 @@ export default async function RootSeoPage({ params }) {
 
   // If no published SEO Page found in DB -> 404
   if (!seoPage) {
+    const optometrist = OPTOMETRISTS.find(
+      (member) => member.slug.toLowerCase() === slug.toLowerCase()
+    );
+    if (optometrist) return <OptometristProfile optometrist={optometrist} />;
     notFound();
   }
 

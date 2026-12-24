@@ -1,0 +1,137 @@
+.notFound {
+  display: grid;
+  min-height: 480px;
+  padding: 72px 24px 88px;
+  place-items: center;
+  background:
+    radial-gradient(ellipse at 50% 43%, rgba(255, 255, 255, 0.98), transparent 58%),
+    linear-gradient(135deg, #fbf4f8 0%, #f3f8f7 100%);
+  color: #183239;
+  text-align: center;
+}
+
+.content {
+  width: min(100%, 650px);
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 13px;
+  border: 1px solid rgba(121, 23, 74, 0.15);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8);
+  color: #79174a;
+  font-family: Arial, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.errorCode {
+  margin: 23px 0 0;
+  color: #79174a;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(90px, 16vw, 142px);
+  font-weight: 400;
+  letter-spacing: -0.09em;
+  line-height: 0.9;
+  opacity: 0.12;
+}
+
+.content h1 {
+  margin: -13px 0 12px;
+  color: #193139;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(32px, 5vw, 44px);
+  font-weight: 400;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+}
+
+.message {
+  max-width: 510px;
+  margin: 0 auto;
+  color: #627579;
+  font-family: Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.75;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 13px;
+  margin-top: 27px;
+}
+
+.homeLink,
+.servicesLink {
+  display: inline-flex;
+  min-height: 47px;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 0 18px;
+  border: 1px solid #79174a;
+  border-radius: 5px;
+  font-family: Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background-color 180ms ease, color 180ms ease, transform 180ms ease;
+}
+
+.homeLink {
+  background: #79174a;
+  color: #fff;
+}
+
+.homeLink:hover {
+  transform: translateY(-2px);
+  background: #5e1039;
+  color: #fff;
+}
+
+.servicesLink {
+  background: #fff;
+  color: #79174a;
+}
+
+.servicesLink:hover {
+  transform: translateY(-2px);
+  background: #fbf4f8;
+  color: #5e1039;
+}
+
+.homeLink:focus-visible,
+.servicesLink:focus-visible {
+  outline: 3px solid #bd7e9f;
+  outline-offset: 4px;
+}
+
+@media (max-width: 520px) {
+  .notFound {
+    min-height: 420px;
+    padding: 60px 20px 72px;
+  }
+
+  .actions {
+    align-items: stretch;
+    flex-direction: column;
+    margin-right: auto;
+    margin-left: auto;
+    max-width: 260px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .homeLink,
+  .servicesLink {
+    transition: none;
+  }
+}

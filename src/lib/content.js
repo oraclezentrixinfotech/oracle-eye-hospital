@@ -101,6 +101,81 @@ export const DOCTORS = [
   },
 ];
 
+export const OPTOMETRISTS = [
+  {
+    slug: "irshad-ahmad",
+    name: "Irshad Ahmad",
+    qualification: "B.Optom",
+    photo: "/Assets/img/team/5.png",
+  },
+  {
+    slug: "suraj-chaurasiya",
+    name: "Suraj Chaurasiya",
+    qualification: "M.Optom, FIACLE",
+    photo: "/Assets/img/team/optometrist-team/Suraj-Chaurasiya.png",
+  },
+  {
+    slug: "saba-siddique",
+    name: "Saba Siddique",
+    qualification: "D. Optom",
+    photo: "/Assets/img/team/optometrist-team/Saba-Siddique.png",
+  },
+  {
+    slug: "rohit-saini",
+    name: "Rohit Saini",
+    qualification: "B.Optom",
+    photo: "/Assets/img/team/optometrist-team/Rohit-Saini.png",
+  },
+  {
+    slug: "ayushi-chaudhary",
+    name: "Ayushi Chaudhary",
+    qualification: "B.Optom",
+    photo: "/Assets/img/team/optometrist-team/Ayushi-Chaudhary.png",
+  },
+  {
+    slug: "bushraNoor",
+    name: "Bushra Noor",
+    qualification: "D.Optom",
+    photo: "/Assets/img/team/optometrist-team/Bushra-Noor.png",
+  },
+  {
+    slug: "warishaKhanam",
+    name: "Warisha Khanam",
+    qualification: "D.Optom",
+    photo: "/Assets/img/team/optometrist-team/Warisha-Khanam.png",
+  },
+  {
+    slug: "Farheen",
+    name: "Farheen",
+    qualification: "B.Optom",
+    photo: "/Assets/img/team/optometrist-team/Farheen.png",
+  },
+  {
+    slug: "Amit",
+    name: "Amit Kumar",
+    qualification: "D.Optom",
+    photo: "/Assets/img/team/optometrist-team/Amit.png",
+  },
+  {
+    slug: "AshishSingh",
+    name: "Ashish Singh",
+    qualification: "D. Pharma",
+    photo: "/Assets/img/team/optometrist-team/Ashish-Singh.png",
+  },
+  {
+    slug: "SahilAbbas",
+    name: "Sahil Abbas",
+    qualification: "B.Optom",
+    photo: "/Assets/img/team/optometrist-team/Sahil-Abbas.png",
+  },
+  {
+    slug: "Dushyant",
+    name: "Dushyant",
+    qualification: "D. Pharma",
+    photo: "/Assets/img/team/optometrist-team/Dushyant.png",
+  },
+];
+
 // NOTE: Medical copy below is general patient information. Have your doctors review it before going live.
 export const SERVICES = [
   {
