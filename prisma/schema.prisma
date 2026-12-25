@@ -48,9 +48,9 @@ model Appointment {
   createdAt     DateTime          @default(now())
 
   @@index([status, createdAt])
-  @@index([createdAt])
-  @@index([preferredDate])
-  @@index([name])
+  @@index([createdAt], map: "appointment_createdat_idx")
+  @@index([preferredDate], map: "appointment_preferreddate_idx")
+  @@index([name], map: "appointment_name_idx")
 }
 
 // Contact page messages
@@ -64,10 +64,10 @@ model Enquiry {
   isRead    Boolean  @default(false)
   createdAt DateTime @default(now())
 
-  @@index([isRead, createdAt])
-  @@index([createdAt])
-  @@index([name])
-  @@index([subject])
+  @@index([isRead, createdAt], map: "enquiry_isread_createdat_idx")
+  @@index([createdAt], map: "enquiry_createdat_idx")
+  @@index([name], map: "enquiry_name_idx")
+  @@index([subject], map: "enquiry_subject_idx")
 }
 
 // Blogs and News & Events share one table (type decides where it shows)
@@ -94,8 +94,8 @@ model Post {
   updatedAt     DateTime @default(now()) @updatedAt
 
   @@index([type, published, createdAt])
-  @@index([type, createdAt])
-  @@index([type, title])
+  @@index([type, createdAt], map: "post_type_createdat_idx")
+  @@index([type, title], map: "post_type_title_idx")
 }
 
 model Video {
@@ -107,7 +107,7 @@ model Video {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@index([sortOrder])
+  @@index([sortOrder], map: "video_sortorder_idx")
 }
 
 model Photo {
@@ -118,7 +118,7 @@ model Photo {
   sortOrder Int      @default(0)
   createdAt DateTime @default(now())
 
-  @@index([sortOrder])
+  @@index([sortOrder], map: "photo_sortorder_idx")
 }
 
 model Setting {
@@ -161,7 +161,7 @@ model SeoPage {
   heroImage       String?   @map("hero_image")
   heroChips       Json?     @default("[]") @map("hero_chips")
   ctaPrimaryText  String?   @default("Book Consultation") @map("cta_primary_text")
-  ctaPrimaryLink  String?   @default("https://www.oracleeyehospital.com/") @map("cta_primary_link")
+  ctaPrimaryLink  String?   @default("https://www.oracleeyehospital.com/") @map("cta_primary_link") @db.VarChar(500)
   ctaPhone        String?   @default("+919458422606") @map("cta_phone")
   sections        Json?     @default("[]")
   doctorIds       Int[]     @default([]) @map("doctor_ids")
@@ -171,6 +171,7 @@ model SeoPage {
   schemaUpdatedAt DateTime? @map("schema_updated_at")
   relatedIds      Int[]     @default([]) @map("related_ids")
   customLinks     Json?     @default("[]") @map("custom_links")
+  isActive        Boolean?  @default(true) @map("is_active")
   internalLinkRules       InternalLinkRule[]       @relation("InternalLinkRuleTarget")
   internalLinkSources     InternalLinkSuggestion[] @relation("InternalLinkSuggestionSource")
   internalLinkTargets     InternalLinkSuggestion[] @relation("InternalLinkSuggestionTarget")
@@ -222,7 +223,7 @@ model InternalDestination {
   suggestions          InternalLinkSuggestion[]
   edgesIn              InternalLinkEdge[]
   createdAt            DateTime  @default(now()) @map("created_at")
-  updatedAt            DateTime  @updatedAt @map("updated_at")
+  updatedAt            DateTime  @default(now()) @updatedAt @map("updated_at")
 
   @@index([isEligible, category], map: "internal_destinations_eligible_cat_idx")
   @@index([sourceType, isEligible], map: "internal_destinations_source_eligible_idx")
@@ -273,12 +274,12 @@ model InternalLinkSuggestion {
   id            Int      @id @default(autoincrement())
   sourcePageId  Int      @map("source_page_id")
   targetPageId  Int?     @map("target_page_id")
-  sourcePage    SeoPage  @relation("InternalLinkSuggestionSource", fields: [sourcePageId], references: [id], onDelete: Cascade)
+  sourcePage    SeoPage  @relation("InternalLinkSuggestionSource", fields: [sourcePageId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   targetPage    SeoPage? @relation("InternalLinkSuggestionTarget", fields: [targetPageId], references: [id], onDelete: SetNull)
   destinationId Int?     @map("destination_id")
   destination   InternalDestination? @relation(fields: [destinationId], references: [id], onDelete: Cascade)
   ruleId        Int?     @map("rule_id")
-  rule          InternalLinkRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+  rule          InternalLinkRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull, onUpdate: NoAction)
   scanId        Int?     @map("scan_id")
   matchedPhrase String   @map("matched_phrase") @db.VarChar(160)
   anchorText    String   @map("anchor_text") @db.VarChar(200)
@@ -301,7 +302,7 @@ model InternalLinkEdge {
   id            Int      @id @default(autoincrement())
   edgeKey       String   @unique @map("edge_key") @db.VarChar(64)
   sourcePageId  Int      @map("source_page_id")
-  sourcePage    SeoPage  @relation("InternalLinkEdgeSource", fields: [sourcePageId], references: [id], onDelete: Cascade)
+  sourcePage    SeoPage  @relation("InternalLinkEdgeSource", fields: [sourcePageId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   targetPageId  Int?     @map("target_page_id")
   targetPage    SeoPage? @relation("InternalLinkEdgeTarget", fields: [targetPageId], references: [id], onDelete: SetNull)
   destinationId Int?     @map("destination_id")
@@ -321,7 +322,7 @@ model InternalLinkIssue {
   id            Int      @id @default(autoincrement())
   issueKey      String   @unique @map("issue_key") @db.VarChar(64)
   sourcePageId  Int      @map("source_page_id")
-  sourcePage    SeoPage  @relation(fields: [sourcePageId], references: [id], onDelete: Cascade)
+  sourcePage    SeoPage  @relation(fields: [sourcePageId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   href          String   @db.VarChar(500)
   anchorText    String   @map("anchor_text") @db.VarChar(200)
   location      Json
@@ -337,7 +338,7 @@ model InternalLinkIssue {
 
 model InternalLinkPageMetric {
   pageId        Int      @id @map("page_id")
-  page          SeoPage  @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  page          SeoPage  @relation(fields: [pageId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   inboundLinks  Int      @default(0) @map("inbound_links")
   outboundLinks Int      @default(0) @map("outbound_links")
   lastScannedAt DateTime @default(now()) @map("last_scanned_at")
@@ -354,7 +355,7 @@ model InternalLinkSettings {
   sitemapUrl          String    @default("https://www.oracleeyehospital.com/sitemap.xml") @map("sitemap_url") @db.VarChar(500)
   lastSitemapSyncAt   DateTime? @map("last_sitemap_sync_at")
   lastSyncStats       Json?     @map("last_sync_stats")
-  updatedAt           DateTime  @updatedAt @map("updated_at")
+  updatedAt           DateTime  @default(now()) @updatedAt @map("updated_at")
 
   @@map("internal_link_settings")
 }

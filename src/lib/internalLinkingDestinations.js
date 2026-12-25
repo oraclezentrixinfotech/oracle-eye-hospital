@@ -776,17 +776,29 @@ export async function syncUnifiedDestinations({
   sitemapUrl = DEFAULT_SITEMAP_URL,
   validateLive = true,
   revalidateAll = false,
+  includeRemoteSitemap = true,
 } = {}) {
   const startedAt = Date.now();
   const targetSitemapUrl = normalizeDestinationUrl(sitemapUrl)?.ok ? sitemapUrl.trim() : DEFAULT_SITEMAP_URL;
 
-  const sitemapResult = await fetchAndParseSitemap(targetSitemapUrl);
+  const sitemapResult = includeRemoteSitemap
+    ? await fetchAndParseSitemap(targetSitemapUrl)
+    : {
+        ok: true,
+        sitemapUrl: targetSitemapUrl,
+        nestedSitemaps: 0,
+        totalDiscovered: 0,
+        discoveredRaw: [],
+        errors: [],
+      };
   const { entries, duplicateCount, invalidInputCount } = await buildRegistrySnapshot({ sitemapResult });
 
   const existingRows = await prisma.internalDestination.findMany({
     select: {
       id: true,
       path: true,
+      canonicalUrl: true,
+      seoPageId: true,
       title: true,
       keywords: true,
       httpStatus: true,
@@ -861,36 +873,45 @@ export async function syncUnifiedDestinations({
   // Persist into internal_destinations in batches (1 batch createMany + concurrent updates)
   const toCreate = [];
   const toUpdate = [];
+  const seenSeoPageIds = new Set(existingRows.map((r) => r.seoPageId).filter(Boolean));
+  const seenCanonUrls = new Set(existingRows.map((r) => r.canonicalUrl).filter(Boolean));
   for (const entry of entries) {
+    const cleanCanon = String(entry.canonicalUrl || "").slice(0, 500);
+    const cleanPath = String(entry.path || "/").slice(0, 400);
+    const cleanSlug = String(entry.slug || "").slice(0, 300);
+    const safeSeoPageId = entry.seoPageId && !seenSeoPageIds.has(entry.seoPageId) ? entry.seoPageId : null;
+    if (safeSeoPageId) seenSeoPageIds.add(safeSeoPageId);
+
     const payload = {
-      canonicalUrl: entry.canonicalUrl,
-      path: entry.path,
-      slug: entry.slug,
-      title: entry.title.slice(0, 390),
-      keywords: entry.keywords ? entry.keywords.slice(0, 2000) : null,
-      category: entry.category,
-      sourceType: entry.sourceType,
-      seoPageId: entry.seoPageId,
-      postId: entry.postId,
-      doctorId: entry.doctorId,
-      inSitemap: entry.inSitemap,
-      inDatabase: entry.inDatabase,
-      editableSource: entry.editableSource,
-      isPublished: entry.isPublished,
-      isIndexable: entry.isIndexable,
-      isEligible: entry.isEligible,
-      needsReview: entry.needsReview,
-      reviewReason: entry.reviewReason,
-      validationStatus: entry.validationStatus,
+      canonicalUrl: cleanCanon,
+      path: cleanPath,
+      slug: cleanSlug,
+      title: String(entry.title || "").slice(0, 390),
+      keywords: entry.keywords ? String(entry.keywords).slice(0, 2000) : null,
+      category: String(entry.category || "other").slice(0, 32),
+      sourceType: String(entry.sourceType || "sitemap_only").slice(0, 32),
+      seoPageId: existingByPath.get(entry.path) ? entry.seoPageId : safeSeoPageId,
+      postId: entry.postId ? String(entry.postId).slice(0, 64) : null,
+      doctorId: entry.doctorId ?? null,
+      inSitemap: Boolean(entry.inSitemap),
+      inDatabase: Boolean(entry.inDatabase),
+      editableSource: Boolean(entry.editableSource),
+      isPublished: Boolean(entry.isPublished),
+      isIndexable: Boolean(entry.isIndexable),
+      isEligible: Boolean(entry.isEligible),
+      needsReview: Boolean(entry.needsReview),
+      reviewReason: entry.reviewReason ? String(entry.reviewReason).slice(0, 300) : null,
+      validationStatus: String(entry.validationStatus || "verified").slice(0, 32),
       httpStatus: entry.httpStatus ?? null,
-      resolvedCanonicalUrl: entry.resolvedCanonicalUrl ?? entry.canonicalUrl,
+      resolvedCanonicalUrl: String(entry.resolvedCanonicalUrl ?? cleanCanon).slice(0, 500),
       lastValidatedAt: entry.lastValidatedAt ?? now,
       lastSyncedAt: now,
     };
     const existing = existingByPath.get(entry.path);
     if (existing) {
       toUpdate.push({ id: existing.id, payload });
-    } else {
+    } else if (!seenCanonUrls.has(cleanCanon)) {
+      seenCanonUrls.add(cleanCanon);
       toCreate.push(payload);
     }
   }
@@ -966,11 +987,21 @@ export async function syncUnifiedDestinations({
   return stats;
 }
 
+let bootstrapPromise = null;
+
 export async function ensureDestinationsBootstrapped() {
   const count = await prisma.internalDestination.count();
   if (count > 0) return false;
-  // First-load fast bootstrap from DB + static routes + sitemap without blocking long HTTP loops
-  await syncUnifiedDestinations({ validateLive: false });
+  // Fast local DB + codebase bootstrap without blocking dashboard requests on self-HTTP sitemap fetch
+  if (!bootstrapPromise) {
+    bootstrapPromise = syncUnifiedDestinations({
+      validateLive: false,
+      includeRemoteSitemap: false,
+    }).finally(() => {
+      bootstrapPromise = null;
+    });
+  }
+  await bootstrapPromise;
   return true;
 }
 

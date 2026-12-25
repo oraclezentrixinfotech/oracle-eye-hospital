@@ -398,11 +398,16 @@ async function refreshMetricsIfFullScanExists(tx) {
 }
 
 export async function getInternalLinkSettings(db = prisma) {
-  return db.internalLinkSettings.upsert({
-    where: { id: 1 },
-    update: {},
-    create: { id: 1 },
-  });
+  const existing = await db.internalLinkSettings.findUnique({ where: { id: 1 } });
+  if (existing) return existing;
+  try {
+    return await db.internalLinkSettings.create({ data: { id: 1 } });
+  } catch (error) {
+    if (error?.code === "P2002") {
+      return db.internalLinkSettings.findUnique({ where: { id: 1 } });
+    }
+    throw error;
+  }
 }
 
 export async function scanSeoPageForInternalLinks(sourcePageId) {
