@@ -6,8 +6,12 @@ import { revalidatePath } from "next/cache";
 import { sanitizeSeoFaqs, sanitizeSeoSections } from "@/lib/sanitizeSeoPage";
 import { validateSchemaJson } from "@/lib/validateSchema";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
-import { syncPageToSitemapFile } from "@/lib/sitemapSync";
+import { removePageFromSitemapFile, syncPageToSitemapFile } from "@/lib/sitemapSync";
 import { addExcludedSitemapUrl, removeExcludedSitemapUrl, getCustomSitemapEntries, saveCustomSitemapEntries } from "@/lib/sitemapDb";
+import {
+  queueAutomaticInternalLinkScan,
+  scanSeoPageForInternalLinks,
+} from "@/lib/internalLinkingService";
 
 export const dynamic = "force-dynamic";
 
@@ -71,6 +75,7 @@ export async function PUT(req, { params }) {
     }
 
     const status = body.status === "published" ? "published" : "draft";
+    const noindex = body.noindex === undefined ? existing.noindex : Boolean(body.noindex);
     const metaTitle = clean(body.metaTitle || body.meta_title, 255) || h1Title;
     const metaDescription = cleanMultiline(body.metaDescription || body.meta_description, 1000);
     const keywords = cleanMultiline(body.keywords, 1000);
@@ -131,6 +136,7 @@ export async function PUT(req, { params }) {
       data: {
         slug,
         status,
+        noindex,
         metaTitle,
         metaDescription,
         keywords,
@@ -156,8 +162,23 @@ export async function PUT(req, { params }) {
       },
     });
 
+    if (updated.status === "published" && !updated.noindex) {
+      try {
+        await scanSeoPageForInternalLinks(updated.id);
+      } catch (scanErr) {
+        console.error("Automatic internal-link scan failed for SEO page:", scanErr?.message || scanErr);
+      }
+      if (existing.status !== "published" || (existing.noindex && !updated.noindex)) {
+        try {
+          await queueAutomaticInternalLinkScan();
+        } catch (scanErr) {
+          console.error("Could not queue automatic internal-link scan:", scanErr?.message || scanErr);
+        }
+      }
+    }
+
     try {
-      if (updated.status === "published") {
+      if (updated.status === "published" && !updated.noindex) {
         await removeExcludedSitemapUrl(updated.canonicalUrl);
         await removeExcludedSitemapUrl(updated.slug);
         syncPageToSitemapFile({
@@ -168,6 +189,8 @@ export async function PUT(req, { params }) {
       } else {
         await addExcludedSitemapUrl(updated.canonicalUrl);
         await addExcludedSitemapUrl(updated.slug);
+        removePageFromSitemapFile(updated.canonicalUrl);
+        removePageFromSitemapFile(updated.slug);
       }
       if (existing.slug !== updated.slug) {
         await addExcludedSitemapUrl(existing.slug);
@@ -221,11 +244,27 @@ export async function PATCH(req, { params }) {
       select: { id: true, status: true, slug: true },
     });
 
+    if (updated.status === "published" && !existing.noindex) {
+      try {
+        await scanSeoPageForInternalLinks(updated.id);
+      } catch (scanErr) {
+        console.error("Automatic internal-link scan failed after page publication:", scanErr?.message || scanErr);
+      }
+      if (existing.status !== "published") {
+        try {
+          await queueAutomaticInternalLinkScan();
+        } catch (scanErr) {
+          console.error("Could not queue automatic internal-link scan:", scanErr?.message || scanErr);
+        }
+      }
+    }
+
     try {
-      if (updated.status === "published") {
+      if (updated.status === "published" && !existing.noindex) {
         await removeExcludedSitemapUrl(existing.canonicalUrl || existing.slug);
       } else {
         await addExcludedSitemapUrl(existing.canonicalUrl || existing.slug);
+        removePageFromSitemapFile(existing.canonicalUrl || existing.slug);
       }
       revalidatePath("/" + existing.slug);
       revalidatePath("/services/" + existing.slug);

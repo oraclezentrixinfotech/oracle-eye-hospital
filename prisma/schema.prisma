@@ -149,6 +149,7 @@ model SeoPage {
   id              Int       @id @default(autoincrement())
   slug            String    @unique
   status          String    @default("draft")
+  noindex         Boolean   @default(false) @map("noindex")
   metaTitle       String?   @map("meta_title")
   metaDescription String?   @map("meta_description")
   keywords        String?
@@ -170,14 +171,204 @@ model SeoPage {
   schemaUpdatedAt DateTime? @map("schema_updated_at")
   relatedIds      Int[]     @default([]) @map("related_ids")
   customLinks     Json?     @default("[]") @map("custom_links")
+  internalLinkRules       InternalLinkRule[]       @relation("InternalLinkRuleTarget")
+  internalLinkSources     InternalLinkSuggestion[] @relation("InternalLinkSuggestionSource")
+  internalLinkTargets     InternalLinkSuggestion[] @relation("InternalLinkSuggestionTarget")
+  internalLinkEdgesOut    InternalLinkEdge[]       @relation("InternalLinkEdgeSource")
+  internalLinkEdgesIn     InternalLinkEdge[]       @relation("InternalLinkEdgeTarget")
+  internalDestination     InternalDestination?
+  internalLinkIssues      InternalLinkIssue[]
+  internalLinkMetric      InternalLinkPageMetric?
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
   @@index([status, slug], map: "idx_seo_pages_status_slug")
+  @@index([status, noindex], map: "idx_seo_pages_status_noindex")
   @@index([status, h1Title], map: "idx_seo_pages_status_h1_title")
   @@index([status, updatedAt(sort: Desc)], map: "idx_seo_pages_status_updated_at")
   @@index([createdAt(sort: Desc), id(sort: Desc)], map: "idx_seo_pages_created_at_id_desc")
   @@index([createdAt])
   @@index([h1Title])
   @@map("seo_pages")
+}
+
+model InternalDestination {
+  id                   Int       @id @default(autoincrement())
+  canonicalUrl         String    @unique @map("canonical_url") @db.VarChar(500)
+  path                 String    @unique @db.VarChar(400)
+  slug                 String    @db.VarChar(300)
+  title                String    @db.VarChar(400)
+  keywords             String?   @db.Text
+  category             String    @default("other") @db.VarChar(32)
+  sourceType           String    @default("sitemap_only") @map("source_type") @db.VarChar(32)
+  seoPageId            Int?      @unique @map("seo_page_id")
+  seoPage              SeoPage?  @relation(fields: [seoPageId], references: [id], onDelete: SetNull)
+  postId               String?   @map("post_id") @db.VarChar(64)
+  doctorId             Int?      @map("doctor_id")
+  inSitemap            Boolean   @default(false) @map("in_sitemap")
+  inDatabase           Boolean   @default(false) @map("in_database")
+  editableSource       Boolean   @default(false) @map("editable_source")
+  isPublished          Boolean   @default(true) @map("is_published")
+  isIndexable          Boolean   @default(true) @map("is_indexable")
+  isEligible           Boolean   @default(true) @map("is_eligible")
+  needsReview          Boolean   @default(false) @map("needs_review")
+  reviewReason         String?   @map("review_reason") @db.VarChar(300)
+  validationStatus     String    @default("verified") @map("validation_status") @db.VarChar(32)
+  httpStatus           Int?      @map("http_status")
+  resolvedCanonicalUrl String?   @map("resolved_canonical_url") @db.VarChar(500)
+  lastValidatedAt      DateTime? @map("last_validated_at")
+  lastSyncedAt         DateTime? @map("last_synced_at")
+  rules                InternalLinkRule[]
+  suggestions          InternalLinkSuggestion[]
+  edgesIn              InternalLinkEdge[]
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  @@index([isEligible, category], map: "internal_destinations_eligible_cat_idx")
+  @@index([sourceType, isEligible], map: "internal_destinations_source_eligible_idx")
+  @@index([needsReview], map: "internal_destinations_needs_review_idx")
+  @@index([title], map: "internal_destinations_title_idx")
+  @@map("internal_destinations")
+}
+
+model InternalLinkRule {
+  id               Int                  @id @default(autoincrement())
+  keyword          String               @db.VarChar(160)
+  anchorVariations Json                 @default("[]") @map("anchor_variations")
+  category         String               @default("category") @db.VarChar(24)
+  active           Boolean              @default(true)
+  targetPageId     Int?                 @map("target_page_id")
+  targetPage       SeoPage?             @relation("InternalLinkRuleTarget", fields: [targetPageId], references: [id], onDelete: SetNull)
+  destinationId    Int?                 @map("destination_id")
+  destination      InternalDestination? @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+  suggestions      InternalLinkSuggestion[]
+  createdAt        DateTime             @default(now()) @map("created_at")
+  updatedAt        DateTime             @updatedAt @map("updated_at")
+
+  @@unique([keyword, destinationId], map: "internal_link_rules_keyword_dest_key")
+  @@index([active, category], map: "internal_link_rules_active_category_idx")
+  @@index([targetPageId, active], map: "internal_link_rules_target_active_idx")
+  @@index([destinationId, active], map: "internal_link_rules_dest_active_idx")
+  @@map("internal_link_rules")
+}
+
+model InternalLinkScan {
+  id              Int       @id @default(autoincrement())
+  status          String    @default("running") @db.VarChar(16)
+  automatic       Boolean   @default(false)
+  isFull          Boolean   @default(true) @map("is_full")
+  pageIds         Json      @default("[]") @map("page_ids")
+  totalPages      Int       @default(0) @map("total_pages")
+  processedPages  Int       @default(0) @map("processed_pages")
+  afterPageId     Int       @default(0) @map("after_page_id")
+  error            String?   @db.Text
+  createdAt       DateTime  @default(now()) @map("created_at")
+  completedAt     DateTime? @map("completed_at")
+
+  @@index([status, createdAt(sort: Desc)], map: "internal_link_scans_status_created_idx")
+  @@map("internal_link_scans")
+}
+
+model InternalLinkSuggestion {
+  id            Int      @id @default(autoincrement())
+  sourcePageId  Int      @map("source_page_id")
+  targetPageId  Int?     @map("target_page_id")
+  sourcePage    SeoPage  @relation("InternalLinkSuggestionSource", fields: [sourcePageId], references: [id], onDelete: Cascade)
+  targetPage    SeoPage? @relation("InternalLinkSuggestionTarget", fields: [targetPageId], references: [id], onDelete: SetNull)
+  destinationId Int?     @map("destination_id")
+  destination   InternalDestination? @relation(fields: [destinationId], references: [id], onDelete: Cascade)
+  ruleId        Int?     @map("rule_id")
+  rule          InternalLinkRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull)
+  scanId        Int?     @map("scan_id")
+  matchedPhrase String   @map("matched_phrase") @db.VarChar(160)
+  anchorText    String   @map("anchor_text") @db.VarChar(200)
+  location      Json
+  relevance     Float    @default(0)
+  status        String   @default("pending") @db.VarChar(16)
+  dedupeKey     String   @unique @map("dedupe_key") @db.VarChar(64)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([status, relevance(sort: Desc)], map: "internal_link_suggestions_status_relevance_idx")
+  @@index([sourcePageId, status], map: "internal_link_suggestions_source_status_idx")
+  @@index([targetPageId, status], map: "internal_link_suggestions_target_status_idx")
+  @@index([destinationId, status], map: "internal_link_suggestions_dest_status_idx")
+  @@index([scanId], map: "internal_link_suggestions_scan_id_idx")
+  @@map("internal_link_suggestions")
+}
+
+model InternalLinkEdge {
+  id            Int      @id @default(autoincrement())
+  edgeKey       String   @unique @map("edge_key") @db.VarChar(64)
+  sourcePageId  Int      @map("source_page_id")
+  sourcePage    SeoPage  @relation("InternalLinkEdgeSource", fields: [sourcePageId], references: [id], onDelete: Cascade)
+  targetPageId  Int?     @map("target_page_id")
+  targetPage    SeoPage? @relation("InternalLinkEdgeTarget", fields: [targetPageId], references: [id], onDelete: SetNull)
+  destinationId Int?     @map("destination_id")
+  destination   InternalDestination? @relation(fields: [destinationId], references: [id], onDelete: SetNull)
+  href          String   @db.VarChar(500)
+  anchorText    String   @map("anchor_text") @db.VarChar(200)
+  location      Json
+  lastScannedAt DateTime @default(now()) @map("last_scanned_at")
+
+  @@index([sourcePageId], map: "internal_link_edges_source_idx")
+  @@index([targetPageId], map: "internal_link_edges_target_idx")
+  @@index([destinationId], map: "internal_link_edges_dest_idx")
+  @@map("internal_link_edges")
+}
+
+model InternalLinkIssue {
+  id            Int      @id @default(autoincrement())
+  issueKey      String   @unique @map("issue_key") @db.VarChar(64)
+  sourcePageId  Int      @map("source_page_id")
+  sourcePage    SeoPage  @relation(fields: [sourcePageId], references: [id], onDelete: Cascade)
+  href          String   @db.VarChar(500)
+  anchorText    String   @map("anchor_text") @db.VarChar(200)
+  location      Json
+  reason        String   @db.VarChar(32)
+  status        String   @default("open") @db.VarChar(16)
+  lastSeenScanId Int?    @map("last_seen_scan_id")
+  lastSeenAt    DateTime @default(now()) @map("last_seen_at")
+
+  @@index([status, reason], map: "internal_link_issues_status_reason_idx")
+  @@index([sourcePageId, status], map: "internal_link_issues_source_status_idx")
+  @@map("internal_link_issues")
+}
+
+model InternalLinkPageMetric {
+  pageId        Int      @id @map("page_id")
+  page          SeoPage  @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  inboundLinks  Int      @default(0) @map("inbound_links")
+  outboundLinks Int      @default(0) @map("outbound_links")
+  lastScannedAt DateTime @default(now()) @map("last_scanned_at")
+
+  @@index([inboundLinks], map: "internal_link_page_metrics_inbound_idx")
+  @@map("internal_link_page_metrics")
+}
+
+model InternalLinkSettings {
+  id                  Int       @id @default(1)
+  maxLinksPerPage     Int       @default(5) @map("max_links_per_page")
+  relevanceThreshold  Float     @default(0.55) @map("relevance_threshold")
+  batchSize           Int       @default(10) @map("batch_size")
+  sitemapUrl          String    @default("https://www.oracleeyehospital.com/sitemap.xml") @map("sitemap_url") @db.VarChar(500)
+  lastSitemapSyncAt   DateTime? @map("last_sitemap_sync_at")
+  lastSyncStats       Json?     @map("last_sync_stats")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  @@map("internal_link_settings")
+}
+
+model InternalLinkAudit {
+  id            Int       @id @default(autoincrement())
+  sourcePageId  Int       @map("source_page_id")
+  suggestionIds Json      @default("[]") @map("suggestion_ids")
+  beforeContent Json      @map("before_content")
+  afterContent  Json      @map("after_content")
+  operation     String    @default("apply") @db.VarChar(16)
+  rolledBackAt  DateTime? @map("rolled_back_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@index([sourcePageId, createdAt(sort: Desc)], map: "internal_link_audit_source_created_idx")
+  @@map("internal_link_audits")
 }

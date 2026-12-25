@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Home, Grid, Settings, Megaphone, FileText, Image as ImageIcon, Video, Calendar, Mail, 
-  ChevronDown, ChevronRight, Menu, LogOut
+  ChevronDown, ChevronRight, Menu, LogOut, Link2
 } from "lucide-react";
 import "./admin.css";
 import { ToastContainer } from "./components/Toast";
@@ -32,6 +32,7 @@ export default function AdminLayoutClient({ children }) {
     { href: "/admin/news", label: "Manage News", exact: true },
     { href: "/admin/blog", label: "Manage Blog", exact: false },
     { href: "/admin/seo-pages", label: "Manage SEO Pages", exact: false },
+    { href: "/admin/internal-links", label: "Internal Linking", exact: false, icon: Link2 },
     { href: "/admin/sitemap", label: "Manage Sitemap", exact: true },
     { href: "/admin/photo-gallery", label: "Photo Gallery", exact: true },
     { href: "/admin/video-gallery", label: "Video Gallery", exact: true },
@@ -74,7 +75,7 @@ export default function AdminLayoutClient({ children }) {
                   const isActive = item.exact ? pathname === item.href : pathname.startsWith(item.href);
                   return (
                     <Link key={item.href} href={item.href} prefetch={false} className={`ad-nav-light-subitem ${isActive ? "active" : ""}`} onClick={() => setSidebarOpen(false)}>
-                      <ChevronRight size={14} className="ad-sub-icon" />
+                      {item.icon ? <item.icon size={14} className="ad-sub-icon" /> : <ChevronRight size={14} className="ad-sub-icon" />}
                       <span>{item.label}</span>
                     </Link>
                   );

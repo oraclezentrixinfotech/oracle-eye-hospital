@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/ui";
 import { SERVICES, SITE } from "@/lib/content";
 import { prisma } from "@/lib/prisma";
 import ServiceContentClient from "./ServiceContentClient";
+import RelatedSeoLinks from "@/components/seo/RelatedSeoLinks";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
 import { isAdmin } from "@/lib/auth";
 
@@ -79,10 +80,10 @@ export async function generateMetadata({ params }) {
         apple: "/uploads/logos/c4550579-1574-4a3b-8255-8c0bd6c690ee.png",
       },
       robots: {
-        index: true,
+        index: !seoPage.noindex,
         follow: true,
         googleBot: {
-          index: true,
+          index: !seoPage.noindex,
           follow: true,
           "max-video-preview": -1,
           "max-image-preview": "large",
@@ -150,13 +151,13 @@ export default async function ServicePage({ params }) {
       // Fetch related published services
       if (Array.isArray(seoPage.relatedIds) && seoPage.relatedIds.length > 0) {
         relatedServices = await prisma.seoPage.findMany({
-          where: { id: { in: seoPage.relatedIds }, status: "published" },
+          where: { id: { in: seoPage.relatedIds }, status: "published", noindex: false },
           select: { id: true, slug: true, h1Title: true, heroBadge: true },
         });
       }
       if (relatedServices.length === 0 && (!Array.isArray(seoPage.customLinks) || seoPage.customLinks.length === 0)) {
         relatedServices = await prisma.seoPage.findMany({
-          where: { NOT: { id: seoPage.id }, status: "published" },
+          where: { NOT: { id: seoPage.id }, status: "published", noindex: false },
           select: { id: true, slug: true, h1Title: true, heroBadge: true },
           take: 4,
         });
@@ -223,6 +224,10 @@ export default async function ServicePage({ params }) {
           doctors={doctors}
           faqs={seoPage.faqs || []}
           relatedServices={relatedServices}
+        />
+        <RelatedSeoLinks
+          pageId={seoPage.id}
+          excludeIds={relatedServices.map((item) => item.id).filter((id) => typeof id === "number")}
         />
       </>
     );

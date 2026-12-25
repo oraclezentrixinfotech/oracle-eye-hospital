@@ -78,6 +78,7 @@ function buildInitialFormState(initialData, isEditing) {
   return {
     slug: initialData?.slug || "",
     status: initialData?.status || "published",
+    noindex: Boolean(initialData?.noindex),
     metaTitle: initialData?.metaTitle || "",
     metaDescription: initialData?.metaDescription || "",
     keywords: initialData?.keywords || "",
@@ -1492,6 +1493,34 @@ export default function SeoPageForm({ initialData = null, doctorsList = [], allP
                   onChange={(e) => setForm((prev) => ({ ...prev, canonicalUrl: e.target.value }))}
                 />
               </div>
+
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 9,
+                  padding: "12px 14px",
+                  border: "1px solid #e2e8f0",
+                  borderRadius: 8,
+                  background: "#f8fafc",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.noindex)}
+                  onChange={(e) => setForm((prev) => ({ ...prev, noindex: e.target.checked }))}
+                  style={{ marginTop: 3 }}
+                />
+                <span>
+                  <strong style={{ display: "block", fontSize: 13, color: "#334155" }}>
+                    Exclude this page from search indexing
+                  </strong>
+                  <small style={{ display: "block", marginTop: 3, color: "#64748b", lineHeight: 1.5 }}>
+                    Noindex pages are excluded as internal-link destinations and emit a noindex robots directive.
+                  </small>
+                </span>
+              </label>
 
               {/* Open Graph Image */}
               <div className="adt-field">

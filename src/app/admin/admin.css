@@ -9,6 +9,24 @@
 
 /* Hard reset */
 .ad-root a { color: inherit; text-decoration: none; }
+.ad-root .seo-link-preview a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+  background-color: rgba(37, 99, 235, 0.12);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-weight: 600;
+}
+.ad-root .seo-link-preview a:hover {
+  color: #1d4ed8;
+  background-color: rgba(37, 99, 235, 0.2);
+}
+.ad-root .seo-link-preview--before a {
+  color: #475569;
+  background-color: rgba(148, 163, 184, 0.16);
+}
 .ad-root button { font: inherit; cursor: pointer; }
 .ad-root ul, .ad-root li { list-style: none; margin: 0; padding: 0; }
 .ad-root * { box-sizing: border-box; }

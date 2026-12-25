@@ -92,7 +92,7 @@ export async function GET() {
       getExcludedSitemapUrls(),
       getCustomSitemapEntries(),
       prisma.seoPage.findMany({
-        where: { status: "published" },
+        where: { status: "published", noindex: false },
         select: {
           slug: true,
           canonicalUrl: true,

@@ -19,6 +19,7 @@ export default async function EditSeoPage({ params }) {
         id: true,
         slug: true,
         status: true,
+        noindex: true,
         metaTitle: true,
         metaDescription: true,
         keywords: true,

@@ -131,7 +131,7 @@ export async function GET() {
     let dbSeoPages = [];
     try {
       const allDbPages = await prisma.seoPage.findMany({
-        where: { status: "published" },
+        where: { status: "published", noindex: false },
         select: {
           id: true,
           slug: true,

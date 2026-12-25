@@ -883,6 +883,23 @@
   margin-bottom: 12px;
 }
 
+.seo-article-p a,
+.seo-article-list a,
+.seo-article-callout a,
+.seo-faq-body a {
+  color: #0f766e;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 600;
+}
+
+.seo-article-p a:hover,
+.seo-article-list a:hover,
+.seo-article-callout a:hover,
+.seo-faq-body a:hover {
+  color: #115e59;
+}
+
 .seo-article-p h2 {
   font-size: clamp(20px, 2.1vw, 24px);
   font-weight: 800;

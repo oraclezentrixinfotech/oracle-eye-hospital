@@ -6,8 +6,12 @@ import { revalidatePath } from "next/cache";
 import { sanitizeSeoFaqs, sanitizeSeoSections } from "@/lib/sanitizeSeoPage";
 import { validateSchemaJson } from "@/lib/validateSchema";
 import { SITE_URL, normalizeCanonicalUrl } from "@/lib/siteUrl";
-import { syncPageToSitemapFile } from "@/lib/sitemapSync";
-import { removeExcludedSitemapUrl } from "@/lib/sitemapDb";
+import { removePageFromSitemapFile, syncPageToSitemapFile } from "@/lib/sitemapSync";
+import { addExcludedSitemapUrl, removeExcludedSitemapUrl } from "@/lib/sitemapDb";
+import {
+  queueAutomaticInternalLinkScan,
+  scanSeoPageForInternalLinks,
+} from "@/lib/internalLinkingService";
 
 export const dynamic = "force-dynamic";
 
@@ -52,6 +56,7 @@ export async function POST(req) {
     }
 
     const status = body.status === "published" ? "published" : "draft";
+    const noindex = Boolean(body.noindex);
     const metaTitle = clean(body.metaTitle || body.meta_title, 255) || h1Title;
     const metaDescription = cleanMultiline(body.metaDescription || body.meta_description, 1000);
     const keywords = cleanMultiline(body.keywords, 1000);
@@ -101,6 +106,7 @@ export async function POST(req) {
       data: {
         slug,
         status,
+        noindex,
         metaTitle,
         metaDescription,
         keywords,
@@ -126,8 +132,21 @@ export async function POST(req) {
       },
     });
 
+    if (status === "published" && !noindex) {
+      try {
+        await scanSeoPageForInternalLinks(page.id);
+      } catch (scanErr) {
+        console.error("Automatic internal-link scan failed for new SEO page:", scanErr?.message || scanErr);
+      }
+      try {
+        await queueAutomaticInternalLinkScan();
+      } catch (scanErr) {
+        console.error("Could not queue automatic internal-link scan:", scanErr?.message || scanErr);
+      }
+    }
+
     try {
-      if (status === "published") {
+      if (status === "published" && !noindex) {
         await removeExcludedSitemapUrl(page.canonicalUrl);
         await removeExcludedSitemapUrl(page.slug);
         syncPageToSitemapFile({
@@ -135,6 +154,11 @@ export async function POST(req) {
           canonicalUrl: page.canonicalUrl,
           updatedAt: page.updatedAt,
         });
+      } else {
+        await addExcludedSitemapUrl(page.canonicalUrl);
+        await addExcludedSitemapUrl(page.slug);
+        removePageFromSitemapFile(page.canonicalUrl);
+        removePageFromSitemapFile(page.slug);
       }
       revalidatePath("/" + slug);
       revalidatePath("/services/" + slug);
