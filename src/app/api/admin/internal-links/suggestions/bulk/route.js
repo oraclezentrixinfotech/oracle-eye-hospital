@@ -3,6 +3,7 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { applyInternalLinkSuggestions } from "@/lib/internalLinkingService";
+import { handleInternalLinkApiError, sanitizeErrorMessage } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -49,7 +50,10 @@ export async function POST(request) {
     return NextResponse.json({ error: "Choose approve, reject, or remove." }, { status: 400 });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
-    console.error("POST /api/admin/internal-links/suggestions/bulk error:", error?.message || error);
-    return NextResponse.json({ error: error?.message || "Bulk action failed." }, { status: 500 });
+    return handleInternalLinkApiError(
+      "POST /api/admin/internal-links/suggestions/bulk",
+      error,
+      sanitizeErrorMessage(error?.message || "Bulk action failed.")
+    );
   }
 }

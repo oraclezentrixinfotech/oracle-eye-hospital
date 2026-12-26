@@ -7,6 +7,7 @@ import {
   getInternalLinkPreview,
 } from "@/lib/internalLinkingService";
 import { resolveRuleDestinationInput } from "@/lib/internalLinkingDestinations";
+import { handleInternalLinkApiError, sanitizeErrorMessage } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -29,8 +30,7 @@ export async function GET(request, { params }) {
     const preview = await getInternalLinkPreview(suggestion);
     return NextResponse.json({ suggestion, preview });
   } catch (error) {
-    console.error(`GET /api/admin/internal-links/suggestions/${id} error:`, error?.message || error);
-    return NextResponse.json({ error: "Failed to load suggestion preview." }, { status: 500 });
+    return handleInternalLinkApiError(`GET /api/admin/internal-links/suggestions/${id}`, error, "Failed to load suggestion preview.");
   }
 }
 
@@ -109,8 +109,7 @@ export async function PATCH(request, { params }) {
     return NextResponse.json({ ...updated, suggestion: updated, preview: freshPreview });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
-    console.error(`PATCH /api/admin/internal-links/suggestions/${id} error:`, error?.message || error);
-    return NextResponse.json({ error: "Failed to update suggestion." }, { status: 500 });
+    return handleInternalLinkApiError(`PATCH /api/admin/internal-links/suggestions/${id}`, error, "Failed to update suggestion.");
   }
 }
 
@@ -175,8 +174,11 @@ export async function POST(request, { params }) {
     }
     return NextResponse.json(result);
   } catch (error) {
-    console.error(`POST /api/admin/internal-links/suggestions/${id} error:`, error?.message || error);
-    return NextResponse.json({ error: error?.message || "Failed to approve suggestion." }, { status: 500 });
+    return handleInternalLinkApiError(
+      `POST /api/admin/internal-links/suggestions/${id}`,
+      error,
+      sanitizeErrorMessage(error?.message || "Failed to approve suggestion.")
+    );
   }
 }
 
@@ -193,7 +195,6 @@ export async function DELETE(request, { params }) {
     await prisma.internalLinkSuggestion.delete({ where: { id } });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    console.error(`DELETE /api/admin/internal-links/suggestions/${id} error:`, error?.message || error);
-    return NextResponse.json({ error: "Failed to remove suggestion." }, { status: 500 });
+    return handleInternalLinkApiError(`DELETE /api/admin/internal-links/suggestions/${id}`, error, "Failed to remove suggestion.");
   }
 }

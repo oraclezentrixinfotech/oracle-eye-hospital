@@ -734,27 +734,75 @@ export default function InternalLinksManager() {
 
   async function bulkSuggestionAction(action) {
     if (!selectedSuggestions.length || busy) return;
-    if (action === "approve") {
-      const notReviewed = selectedSuggestions.find((id) => !previewedSuggestions.includes(id));
-      if (notReviewed) {
-        await openPreview(notReviewed);
-        notify("Review every selected suggestion before bulk approval.");
-        return;
-      }
-    }
+    const idsToProcess = [...new Set(selectedSuggestions)];
+    const batchSize = action === "approve" ? 20 : 50;
     setBusy(true);
+    setError("");
+    const processedIds = new Set();
+    let appliedCount = 0;
+    let skippedCount = 0;
+    let firstSkipReason = "";
+    let updatedCount = 0;
+    let removedCount = 0;
     try {
-      const result = await request(`${API}/suggestions/bulk`, {
-        method: "POST",
-        body: JSON.stringify({ action, ids: selectedSuggestions }),
-      });
-      setSelectedSuggestions([]);
-      setPreviewedSuggestions((current) => current.filter((id) => !selectedSuggestions.includes(id)));
-      notify(action === "approve"
-        ? `${result.results.filter((item) => item.status === "applied").length} links applied.`
-        : action === "reject" ? `${result.updated} suggestions rejected.` : `${result.removed} suggestions removed.`);
+      for (let index = 0; index < idsToProcess.length; index += batchSize) {
+        const chunk = idsToProcess.slice(index, index + batchSize);
+        if (idsToProcess.length > batchSize) {
+          const actionLabel = action === "approve" ? "Approving" : action === "reject" ? "Rejecting" : "Removing";
+          setMessage(`${actionLabel} ${Math.min(index + chunk.length, idsToProcess.length)} of ${idsToProcess.length} selected suggestions…`);
+        } else if (action === "approve") {
+          setMessage(`Approving ${chunk.length} selected suggestion(s)…`);
+        }
+        const result = await request(`${API}/suggestions/bulk`, {
+          method: "POST",
+          body: JSON.stringify({ action, ids: chunk }),
+        });
+        for (const id of chunk) processedIds.add(id);
+        if (action === "approve") {
+          const results = Array.isArray(result.results) ? result.results : [];
+          const chunkApplied = results.filter((item) => item.status === "applied").length;
+          const chunkSkipped = results.filter((item) => item.status !== "applied");
+          appliedCount += chunkApplied;
+          skippedCount += chunkSkipped.length;
+          if (!firstSkipReason && chunkSkipped[0]?.reason) {
+            firstSkipReason = chunkSkipped[0].reason;
+          }
+        } else if (action === "reject") {
+          updatedCount += Number(result.updated || 0);
+        } else {
+          removedCount += Number(result.removed || 0);
+        }
+      }
+      setSelectedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
+      setPreviewedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
+      setPreview((current) => (current?.suggestion?.id && processedIds.has(current.suggestion.id) ? null : current));
+      setEditingSuggestion((current) => (current?.id && processedIds.has(current.id) ? null : current));
+
+      if (action === "approve") {
+        if (appliedCount === 0 && skippedCount > 0) {
+          notify(
+            `0 links applied (${skippedCount} skipped${firstSkipReason ? `: ${firstSkipReason}` : ""}).`,
+            true
+          );
+        } else if (skippedCount > 0) {
+          notify(
+            `${appliedCount} link(s) applied, ${skippedCount} skipped${firstSkipReason ? ` (${firstSkipReason})` : ""}.`
+          );
+        } else {
+          notify(`${appliedCount} link(s) applied.`);
+        }
+      } else if (action === "reject") {
+        notify(`${updatedCount} suggestion(s) rejected.`);
+      } else {
+        notify(`${removedCount} suggestion(s) removed.`);
+      }
       await reloadDashboardAndSuggestions();
     } catch (reason) {
+      if (processedIds.size > 0) {
+        setSelectedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
+        setPreviewedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
+        await reloadDashboardAndSuggestions().catch(() => {});
+      }
       notify(reason.message, true);
     } finally {
       setBusy(false);
@@ -1211,7 +1259,7 @@ export default function InternalLinksManager() {
               <Search size={15} style={{ position: "absolute", left: 10, top: 12, color: "#94a3b8" }} />
               <input value={suggestionSearch} onChange={(event) => { setSuggestionSearch(event.target.value); setSuggestionPage(1); }} placeholder="Search phrase, source, or destination" style={{ ...inputStyle, paddingLeft: 32 }} />
             </div>
-            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
+            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); setSelectedSuggestions([]); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
               {["pending", "applied", "rejected", "stale", "rolled_back", "all"].map((value) => <option key={value} value={value}>{value === "all" ? "All statuses" : value.replace("_", " ")}</option>)}
             </select>
           </div>
@@ -1223,7 +1271,8 @@ export default function InternalLinksManager() {
               </label>
               {selectedSuggestions.length > 0 && <>
                 <span style={{ color: "#64748b", fontSize: 12 }}>{selectedSuggestions.length} selected</span>
-                <button type="button" style={primaryButton} disabled={busy} onClick={() => bulkSuggestionAction("approve")}><CheckCheck size={14} />Approve selected</button>
+                <button type="button" style={{ border: 0, background: "transparent", color: "#0f766e", fontSize: 12, fontWeight: 650, cursor: "pointer", padding: "2px 4px" }} disabled={busy} onClick={() => setSelectedSuggestions([])}>Clear</button>
+                <button type="button" style={primaryButton} disabled={busy} onClick={() => bulkSuggestionAction("approve")}>{busy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}{busy ? "Approving…" : "Approve selected"}</button>
                 <button type="button" style={subtleButton} disabled={busy} onClick={() => bulkSuggestionAction("reject")}><X size={14} />Reject</button>
                 <button type="button" style={subtleButton} disabled={busy} onClick={() => bulkSuggestionAction("remove")}><Trash2 size={14} />Remove</button>
               </>}

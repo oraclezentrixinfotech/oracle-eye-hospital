@@ -34,6 +34,7 @@ const SOURCE_SELECT = {
   ...TARGET_SELECT,
   sections: true,
   faqs: true,
+  updatedAt: true,
 };
 
 function digest(value) {
@@ -555,7 +556,7 @@ export async function processInternalLinkScanBatch(scanId) {
   }
 }
 
-async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft = {}) {
+async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft = {}, options = {}) {
   const sourcePathLower = `/${String(source.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase()}`;
   const hasDraftDestId = draft.destinationId !== undefined && draft.destinationId !== null && draft.destinationId !== "";
   const hasDraftDestUrl = typeof draft.destinationUrl === "string" && draft.destinationUrl.trim() !== "";
@@ -580,18 +581,22 @@ async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft 
     }
     dest = resolved.destination;
   } else if (suggestion.destinationId) {
-    dest = await db.internalDestination.findUnique({
-      where: { id: suggestion.destinationId },
-      select: DESTINATION_SELECT,
-    });
+    dest =
+      options.destinationById?.get(suggestion.destinationId) ||
+      (await db.internalDestination.findUnique({
+        where: { id: suggestion.destinationId },
+        select: DESTINATION_SELECT,
+      }));
     if (!dest) {
       return { ok: false, error: "Destination record no longer exists.", isSelfLink: false, alreadyLinked: false };
     }
   } else if (suggestion.targetPageId) {
-    seoTarget = await db.seoPage.findUnique({
-      where: { id: suggestion.targetPageId },
-      select: TARGET_SELECT,
-    });
+    seoTarget =
+      options.pageById?.get(suggestion.targetPageId) ||
+      (await db.seoPage.findUnique({
+        where: { id: suggestion.targetPageId },
+        select: TARGET_SELECT,
+      }));
     if (!seoTarget) {
       return { ok: false, error: "Target SEO page no longer exists.", isSelfLink: false, alreadyLinked: false };
     }
@@ -706,7 +711,7 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
   const anchorText =
     draft.anchorText !== undefined ? String(draft.anchorText || "").trim() : String(suggestion.anchorText || "").trim();
 
-  const target = await resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft);
+  const target = await resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft, options);
 
   const anchors = getAnchorLocations(source);
   const alreadyLinked = Boolean(
@@ -786,28 +791,37 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
       where: { id: { in: ids }, status: { in: ["pending", "approved"] } },
       orderBy: [{ relevance: "desc" }, { id: "asc" }],
     });
-    const [allPages, allDestinations] = await Promise.all([
+    if (!suggestions.length) {
+      return { results: [], changedPages: [] };
+    }
+    const sourcePageIds = [...new Set(suggestions.map((item) => item.sourcePageId))];
+    const [sourcePages, allPages, allDestinations] = await Promise.all([
+      tx.seoPage.findMany({ where: { id: { in: sourcePageIds } }, select: SOURCE_SELECT }),
       tx.seoPage.findMany({ select: TARGET_SELECT }),
       tx.internalDestination.findMany({ select: DESTINATION_SELECT }),
     ]);
+    const sourcePageById = new Map(sourcePages.map((page) => [page.id, page]));
+    const pageById = new Map(allPages.map((page) => [page.id, page]));
+    const destinationById = new Map(allDestinations.map((dest) => [dest.id, dest]));
+
     const bySource = new Map();
     for (const suggestion of suggestions) {
       if (!bySource.has(suggestion.sourcePageId)) bySource.set(suggestion.sourcePageId, []);
       bySource.get(suggestion.sourcePageId).push(suggestion);
     }
+
     const results = [];
     const changedPages = [];
+    const changedSources = [];
+    const staleIds = [];
+    const appliedIdsByAnchor = new Map();
+    const auditRecords = [];
+
     for (const [sourcePageId, sourceSuggestions] of bySource) {
-      let source = await tx.seoPage.findUnique({
-        where: { id: sourcePageId },
-        select: SOURCE_SELECT,
-      });
+      let source = sourcePageById.get(sourcePageId) || null;
       if (!source || source.status !== "published" || source.noindex || !canonicalTarget(source, SITE_URL)) {
         for (const suggestion of sourceSuggestions) {
-          await tx.internalLinkSuggestion.update({
-            where: { id: suggestion.id },
-            data: { status: "stale" },
-          });
+          staleIds.push(suggestion.id);
           results.push({ id: suggestion.id, status: "stale", reason: "Source page is not published and indexable." });
         }
         continue;
@@ -817,41 +831,33 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
       const sourceAppliedIds = [];
       for (const suggestion of sourceSuggestions) {
         if (suggestion.relevance < settings.relevanceThreshold) {
-          await tx.internalLinkSuggestion.update({
-            where: { id: suggestion.id },
-            data: { status: "stale" },
-          });
+          staleIds.push(suggestion.id);
           results.push({ id: suggestion.id, status: "stale", reason: "The suggestion is below the configured relevance threshold." });
           continue;
         }
-        const evaluation = await evaluateAndTransformSuggestion(tx, suggestion, {}, { settings, existingSource: source });
+        const evaluation = await evaluateAndTransformSuggestion(
+          tx,
+          suggestion,
+          {},
+          { settings, existingSource: source, pageById, destinationById }
+        );
         if (!evaluation.valid || !evaluation.rawAfterHtml) {
-          await tx.internalLinkSuggestion.update({
-            where: { id: suggestion.id },
-            data: { status: "stale" },
-          });
+          staleIds.push(suggestion.id);
           results.push({ id: suggestion.id, status: "stale", reason: evaluation.blockingReason || "Suggestion is no longer valid." });
           continue;
         }
         const updatedSource = setHtmlAtLocation(source, suggestion.location, evaluation.rawAfterHtml);
         if (!updatedSource) {
-          await tx.internalLinkSuggestion.update({
-            where: { id: suggestion.id },
-            data: { status: "stale" },
-          });
+          staleIds.push(suggestion.id);
           results.push({ id: suggestion.id, status: "stale", reason: "Could not apply updated HTML at target location." });
           continue;
         }
         source = updatedSource;
         appliedCount += 1;
         sourceAppliedIds.push(suggestion.id);
-        await tx.internalLinkSuggestion.update({
-          where: { id: suggestion.id },
-          data: {
-            status: "applied",
-            anchorText: evaluation.appliedAnchorText || suggestion.anchorText,
-          },
-        });
+        const appliedAnchor = evaluation.appliedAnchorText || suggestion.anchorText;
+        if (!appliedIdsByAnchor.has(appliedAnchor)) appliedIdsByAnchor.set(appliedAnchor, []);
+        appliedIdsByAnchor.get(appliedAnchor).push(suggestion.id);
         results.push({ id: suggestion.id, status: "applied" });
       }
 
@@ -868,19 +874,45 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
         if (pageWrite.count !== 1) {
           throw new Error(`SEO page ${sourcePageId} changed while links were being applied. No changes were saved.`);
         }
-        await tx.internalLinkAudit.create({
-          data: {
-            sourcePageId,
-            suggestionIds: sourceAppliedIds,
-            beforeContent,
-            afterContent,
-          },
+        auditRecords.push({
+          sourcePageId,
+          suggestionIds: sourceAppliedIds,
+          beforeContent,
+          afterContent,
         });
-        await syncPageGraph(tx, source, allPages, null, allDestinations);
+        changedSources.push(source);
         changedPages.push({ id: source.id, slug: source.slug });
       }
     }
-    await refreshMetricsIfFullScanExists(tx);
+
+    if (staleIds.length) {
+      await tx.internalLinkSuggestion.updateMany({
+        where: { id: { in: staleIds } },
+        data: { status: "stale" },
+      });
+    }
+    for (const [anchorText, appliedIds] of appliedIdsByAnchor) {
+      await tx.internalLinkSuggestion.updateMany({
+        where: { id: { in: appliedIds } },
+        data: { status: "applied", anchorText },
+      });
+    }
+    if (auditRecords.length) {
+      await tx.internalLinkAudit.createMany({ data: auditRecords });
+    }
+    if (changedSources.length) {
+      const analyses = analyzeSourcesOutsideTransaction(
+        changedSources,
+        allPages,
+        allDestinations,
+        [],
+        settings,
+        null,
+        { includeSuggestions: false }
+      );
+      await persistAnalyzedBatchInTransaction(tx, analyses, null, { includeSuggestions: false });
+      await refreshMetricsIfFullScanExists(tx);
+    }
     return { results, changedPages };
   }, TX_OPTIONS);
 }
