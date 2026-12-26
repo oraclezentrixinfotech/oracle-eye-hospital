@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -49,7 +50,6 @@ export async function GET(request) {
       pagination: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) },
     });
   } catch (error) {
-    console.error("GET /api/admin/internal-links/pages error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load SEO pages." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/pages", error, "Failed to load SEO pages.");
   }
 }

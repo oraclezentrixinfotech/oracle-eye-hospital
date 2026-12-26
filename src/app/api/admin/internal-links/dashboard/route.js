@@ -6,13 +6,9 @@ import { ensureDestinationsBootstrapped } from "@/lib/internalLinkingDestination
 import { SITE_URL } from "@/lib/siteUrl";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
 
-export const dynamic = "force-dynamic";
+import { sanitizeErrorMessage, handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
-function sanitizeErrorMessage(message) {
-  return String(message || "Unknown error")
-    .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "[REDACTED_DATABASE_URL]")
-    .slice(0, 600);
-}
+export const dynamic = "force-dynamic";
 
 export async function GET() {
   if (!isAdmin()) return unauthorized();
@@ -26,7 +22,7 @@ export async function GET() {
       console.warn("GET /api/admin/internal-links/dashboard bootstrap warning:", {
         code: bootstrapError?.code || null,
         message: sanitizeErrorMessage(bootstrapError?.message),
-      });
+      }); 
     }
 
     const [
@@ -94,22 +90,10 @@ export async function GET() {
       scans: latestScans,
     });
   } catch (error) {
-    console.error("GET /api/admin/internal-links/dashboard error:", {
-      name: error?.name || null,
-      code: error?.code || null,
-      meta: error?.meta || null,
-      message: sanitizeErrorMessage(error?.message),
-    });
-    if (error?.code === "P2021" || error?.code === "P2022") {
-      return NextResponse.json(
-        {
-          error:
-            "Internal linking database tables or columns are missing in this environment. Run `npx prisma migrate deploy` against the production database.",
-          code: error.code,
-        },
-        { status: 503 }
-      );
-    }
-    return NextResponse.json({ error: "Failed to load internal linking dashboard." }, { status: 500 });
+    return handleInternalLinkApiError(
+      "GET /api/admin/internal-links/dashboard",
+      error,
+      "Failed to load internal linking dashboard."
+    );
   }
 }

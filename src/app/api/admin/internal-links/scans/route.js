@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { createInternalLinkScan } from "@/lib/internalLinkingService";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -14,8 +15,7 @@ export async function GET() {
     });
     return NextResponse.json(scans);
   } catch (error) {
-    console.error("GET /api/admin/internal-links/scans error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load scan history." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/scans", error, "Failed to load scan history.");
   }
 }
 
@@ -39,7 +39,6 @@ export async function POST(request) {
     if (error?.message?.includes("already running")) {
       return NextResponse.json({ error: error.message }, { status: 409 });
     }
-    console.error("POST /api/admin/internal-links/scans error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to start internal link scan." }, { status: 500 });
+    return handleInternalLinkApiError("POST /api/admin/internal-links/scans", error, "Failed to start internal link scan.");
   }
 }

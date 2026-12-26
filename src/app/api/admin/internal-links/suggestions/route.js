@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 const STATUSES = new Set(["pending", "applied", "rejected", "stale", "rolled_back", "all"]);
@@ -79,7 +80,6 @@ export async function GET(request) {
       pagination: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) },
     });
   } catch (error) {
-    console.error("GET /api/admin/internal-links/suggestions error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load linking opportunities." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/suggestions", error, "Failed to load linking opportunities.");
   }
 }

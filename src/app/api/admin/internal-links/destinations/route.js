@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { queryDestinations } from "@/lib/internalLinkingDestinations";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -32,7 +33,10 @@ export async function GET(request) {
 
     return NextResponse.json(data);
   } catch (error) {
-    console.error("GET /api/admin/internal-links/destinations error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load unified destination registry." }, { status: 500 });
+    return handleInternalLinkApiError(
+      "GET /api/admin/internal-links/destinations",
+      error,
+      "Failed to load unified destination registry."
+    );
   }
 }

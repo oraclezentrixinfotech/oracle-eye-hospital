@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 import { SITE_URL } from "@/lib/siteUrl";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
 import {
@@ -70,8 +71,7 @@ export async function GET() {
       pages: pages.filter((page) => canonicalTarget(page, SITE_URL)),
     });
   } catch (error) {
-    console.error("GET /api/admin/internal-links/rules error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load keyword mappings." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/rules", error, "Failed to load keyword mappings.");
   }
 }
 
@@ -108,7 +108,6 @@ export async function POST(request) {
     }
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
     if (error instanceof RuleValidationError) return NextResponse.json({ error: error.message }, { status: 400 });
-    console.error("POST /api/admin/internal-links/rules error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to create keyword mapping." }, { status: 500 });
+    return handleInternalLinkApiError("POST /api/admin/internal-links/rules", error, "Failed to create keyword mapping.");
   }
 }

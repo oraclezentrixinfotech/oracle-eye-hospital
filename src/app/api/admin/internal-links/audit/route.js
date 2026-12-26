@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
@@ -27,7 +28,6 @@ export async function GET() {
       suggestionCount: Array.isArray(record.suggestionIds) ? record.suggestionIds.length : 0,
     })));
   } catch (error) {
-    console.error("GET /api/admin/internal-links/audit error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load change history." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/audit", error, "Failed to load change history.");
   }
 }
