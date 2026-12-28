@@ -47,7 +47,5 @@ export const prisma = cachedClientMatchesUrl
       datasources: dbUrl ? { db: { url: dbUrl } } : undefined,
     });
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = prisma;
-  globalForPrisma.prismaDatabaseUrl = dbUrl || null;
-}
+globalForPrisma.prisma = prisma;
+globalForPrisma.prismaDatabaseUrl = dbUrl || null;

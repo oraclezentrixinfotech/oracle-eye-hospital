@@ -28,6 +28,7 @@ import {
 
 export const ORPHAN_THRESHOLDS_SETTING_KEY = "internal_linking_orphan_thresholds";
 export const PUBLIC_CRAWL_CACHE_SETTING_KEY = "internal_linking_public_crawl_cache";
+export const BLOG_LINKS_CACHE_SETTING_KEY = "internal_linking_blog_links_cache";
 export const DEFAULT_ORPHAN_THRESHOLDS = {
   lowIncomingMax: 2,
   moderateIncomingMax: 5,
@@ -620,15 +621,33 @@ function getBlogLocations(post) {
   return locations;
 }
 
-async function getPublishedBlogLinkData() {
+async function getPublishedBlogLinkData(cachedSettingRow = null) {
+  if (blogLinksCache && Date.now() < (blogLinksCache.expiresAt || 0)) {
+    return blogLinksCache;
+  }
+
   const agg = await prisma.post.aggregate({
     where: { type: "BLOG", published: true },
     _count: { id: true },
     _max: { updatedAt: true },
   });
   const cacheSig = `${agg._count.id}:${agg._max.updatedAt ? new Date(agg._max.updatedAt).getTime() : 0}`;
-  if (blogLinksCache && blogLinksCache.cacheSig === cacheSig) {
-    return blogLinksCache;
+
+  if (cachedSettingRow?.value) {
+    try {
+      const persisted = JSON.parse(cachedSettingRow.value);
+      if (persisted?.cacheSig === cacheSig && Array.isArray(persisted.blogEdges)) {
+        blogLinksCache = {
+          cacheSig,
+          totalBlogs: persisted.totalBlogs ?? agg._count.id,
+          blogEdges: persisted.blogEdges,
+          expiresAt: Date.now() + 2 * 60 * 1000,
+        };
+        return blogLinksCache;
+      }
+    } catch {
+      // ignore corrupted cache row
+    }
   }
 
   const posts = await prisma.post.findMany({
@@ -637,12 +656,9 @@ async function getPublishedBlogLinkData() {
       id: true,
       slug: true,
       title: true,
-      category: true,
-      tags: true,
       body: true,
       fullContent: true,
       faqs: true,
-      updatedAt: true,
     },
   });
 
@@ -652,7 +668,9 @@ async function getPublishedBlogLinkData() {
     const sourceUrl = `${SITE_URL}${sourcePath}`;
     const locations = getBlogLocations(post);
     for (const loc of locations) {
-      const $ = load(String(loc.html || ""), null, false);
+      const htmlStr = String(loc.html || "");
+      if (!htmlStr.toLowerCase().includes("<a")) continue;
+      const $ = load(htmlStr, null, false);
       $("a").each((_, el) => {
         const href = String($(el).attr("href") || "").trim();
         if (!href || href.startsWith("#") || /^(mailto:|tel:|sms:|javascript:)/i.test(href)) return;
@@ -676,7 +694,16 @@ async function getPublishedBlogLinkData() {
     }
   }
 
-  blogLinksCache = { cacheSig, totalBlogs: posts.length, blogEdges };
+  const payload = { cacheSig, totalBlogs: posts.length, blogEdges };
+  prisma.setting
+    .upsert({
+      where: { key: BLOG_LINKS_CACHE_SETTING_KEY },
+      update: { value: JSON.stringify(payload) },
+      create: { key: BLOG_LINKS_CACHE_SETTING_KEY, value: JSON.stringify(payload) },
+    })
+    .catch(() => {});
+
+  blogLinksCache = { ...payload, expiresAt: Date.now() + 2 * 60 * 1000 };
   return blogLinksCache;
 }
 
@@ -711,21 +738,33 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     return directoryCache;
   }
 
-  await ensureDestinationsBootstrapped();
+  const destSelect = {
+    id: true,
+    canonicalUrl: true,
+    path: true,
+    slug: true,
+    title: true,
+    keywords: true,
+    category: true,
+    sourceType: true,
+    seoPageId: true,
+    postId: true,
+    doctorId: true,
+    inSitemap: true,
+    isPublished: true,
+    isIndexable: true,
+    isEligible: true,
+    validationStatus: true,
+    httpStatus: true,
+    needsReview: true,
+    reviewReason: true,
+    lastSyncedAt: true,
+    updatedAt: true,
+  };
 
-  const [
-    destinations,
-    seoPages,
-    dbEdges,
-    openIssues,
-    suggestions,
-    doctors,
-    completedFullScan,
-    blogData,
-    thresholds,
-    crawlCache,
-  ] = await Promise.all([
-    prisma.internalDestination.findMany(),
+  // Run in two compact waves to minimize round-trips without exhausting DB pool
+  let [destinations, seoPages, edgeGroups, suggestionGroups] = await Promise.all([
+    prisma.internalDestination.findMany({ select: destSelect }),
     prisma.seoPage.findMany({
       select: {
         id: true,
@@ -736,41 +775,27 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
         canonicalUrl: true,
         keywords: true,
         updatedAt: true,
-        sections: false,
-        faqs: false,
         internalLinkMetric: { select: { inboundLinks: true, outboundLinks: true, lastScannedAt: true } },
       },
-      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     }),
-    prisma.internalLinkEdge.findMany({
-      select: {
-        id: true,
-        sourcePageId: true,
-        targetPageId: true,
-        destinationId: true,
-        href: true,
-        anchorText: true,
-        location: true,
-        lastScannedAt: true,
-      },
+    prisma.internalLinkEdge.groupBy({
+      by: ["sourcePageId", "targetPageId", "destinationId"],
+      _count: { id: true },
     }),
-    prisma.internalLinkIssue.findMany({
-      where: { status: "open" },
-      select: { sourcePageId: true, href: true, anchorText: true, location: true, reason: true },
-    }),
-    prisma.internalLinkSuggestion.findMany({
+    prisma.internalLinkSuggestion.groupBy({
+      by: ["destinationId", "targetPageId", "sourcePageId", "status"],
       where: { status: { in: ["pending", "applied"] } },
-      select: {
-        id: true,
-        sourcePageId: true,
-        targetPageId: true,
-        destinationId: true,
-        status: true,
-        relevance: true,
-        anchorText: true,
-        sourcePage: { select: { id: true, slug: true, h1Title: true, status: true, noindex: true } },
-      },
+      _count: { id: true },
     }),
+  ]);
+
+  if (destinations.length === 0) {
+    await ensureDestinationsBootstrapped();
+    destinations = await prisma.internalDestination.findMany({ select: destSelect });
+  }
+
+  const [openIssuesCount, doctors, completedFullScan, settingRows] = await Promise.all([
+    prisma.internalLinkIssue.count({ where: { status: "open" } }),
     prisma.doctor.findMany({
       where: { active: true },
       select: { id: true, name: true, profileHref: true },
@@ -778,11 +803,58 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     prisma.internalLinkScan.findFirst({
       where: { status: "completed", isFull: true },
       orderBy: { createdAt: "desc" },
+      select: { id: true },
     }),
-    getPublishedBlogLinkData(),
-    getOrphanThresholdSettings(),
-    getPublicCrawlCache(),
+    prisma.setting.findMany({
+      where: {
+        key: {
+          in: [
+            ORPHAN_THRESHOLDS_SETTING_KEY,
+            PUBLIC_CRAWL_CACHE_SETTING_KEY,
+            BLOG_LINKS_CACHE_SETTING_KEY,
+          ],
+        },
+      },
+    }),
   ]);
+
+  const settingsByKey = new Map(settingRows.map((r) => [r.key, r]));
+
+  let thresholds = { ...DEFAULT_ORPHAN_THRESHOLDS };
+  try {
+    const tRow = settingsByKey.get(ORPHAN_THRESHOLDS_SETTING_KEY);
+    if (tRow?.value) {
+      const parsed = JSON.parse(tRow.value);
+      const low = Number(parsed?.lowIncomingMax);
+      const mod = Number(parsed?.moderateIncomingMax);
+      const lowIncomingMax = Number.isInteger(low) && low >= 1 && low <= 10 ? low : DEFAULT_ORPHAN_THRESHOLDS.lowIncomingMax;
+      const moderateIncomingMax =
+        Number.isInteger(mod) && mod > lowIncomingMax && mod <= 30
+          ? mod
+          : Math.max(lowIncomingMax + 1, DEFAULT_ORPHAN_THRESHOLDS.moderateIncomingMax);
+      thresholds = { lowIncomingMax, moderateIncomingMax };
+    }
+  } catch {
+    thresholds = { ...DEFAULT_ORPHAN_THRESHOLDS };
+  }
+
+  let crawlCache = { updatedAt: null, lastCrawlStats: null, crawledPages: {} };
+  try {
+    const cRow = settingsByKey.get(PUBLIC_CRAWL_CACHE_SETTING_KEY);
+    if (cRow?.value) {
+      const parsed = JSON.parse(cRow.value);
+      crawlCache = {
+        updatedAt: parsed?.updatedAt || null,
+        lastCrawlStats: parsed?.lastCrawlStats || null,
+        crawledPages: parsed?.crawledPages && typeof parsed.crawledPages === "object" ? parsed.crawledPages : {},
+      };
+      publicCrawlCacheMemory = crawlCache;
+    }
+  } catch {
+    // keep empty crawlCache
+  }
+
+  const blogData = await getPublishedBlogLinkData(settingsByKey.get(BLOG_LINKS_CACHE_SETTING_KEY) || null);
 
   const staticData = getStaticAndNavLinks();
   const crawledPagesMap = crawlCache?.crawledPages || {};
@@ -950,33 +1022,40 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     return clean;
   };
 
-  // Track which applied source->target pairs came from InternalLinkSuggestion
+  // Track pending & applied suggestion counts per destination using compact groupBy rows
   const pendingSuggestionsByTargetPath = new Map();
-  for (const sug of suggestions) {
+  let pendingSuggestionsCount = 0;
+  for (const sug of suggestionGroups) {
+    const count = sug._count?.id || 0;
+    if (sug.status === "pending") pendingSuggestionsCount += count;
+
     const dest = sug.destinationId ? pageByDestId.get(sug.destinationId) : sug.targetPageId ? pageBySeoId.get(sug.targetPageId) : null;
     if (!dest) continue;
     const targetPath = dest.path;
     const srcPage = sug.sourcePageId ? pageBySeoId.get(sug.sourcePageId) : null;
+    if (!srcPage) continue;
+
     if (sug.status === "pending") {
-      if (sug.sourcePage?.status !== "published" || sug.sourcePage?.noindex) continue;
+      if (!srcPage.isPublished || !srcPage.isIndexable) continue;
       if (!pendingSuggestionsByTargetPath.has(targetPath)) pendingSuggestionsByTargetPath.set(targetPath, []);
       pendingSuggestionsByTargetPath.get(targetPath).push({
-        id: sug.id,
         sourcePageId: sug.sourcePageId,
-        sourceTitle: sug.sourcePage?.h1Title || srcPage?.title || `SEO #${sug.sourcePageId}`,
-        sourcePath: srcPage?.path || `/${sug.sourcePage?.slug || ""}`,
-        anchorText: sug.anchorText,
-        relevance: sug.relevance,
+        sourceTitle: srcPage.title,
+        sourcePath: srcPage.path,
+        count,
       });
-    } else if (sug.status === "applied" && srcPage) {
+    } else if (sug.status === "applied") {
       if (!appliedSourcesByTarget.has(targetPath)) appliedSourcesByTarget.set(targetPath, new Set());
       appliedSourcesByTarget.get(targetPath).add(srcPage.path);
     }
   }
 
-  // 1. Add DB SeoPage edges (contextual)
-  const seenDbEdgePairs = new Set();
-  for (const edge of dbEdges) {
+  // 1. Add DB SeoPage edges from compact groupBy (zero location JSON downloads)
+  let internalLinksCount = 0;
+  const rawDbEdgeCountsByTarget = new Map();
+  for (const edge of edgeGroups) {
+    const edgeCount = edge._count?.id || 0;
+    internalLinksCount += edgeCount;
     const src = pageBySeoId.get(edge.sourcePageId);
     if (!src) continue;
     const rawTarget = edge.destinationId
@@ -984,91 +1063,17 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
       : edge.targetPageId
       ? pageBySeoId.get(edge.targetPageId)
       : null;
-    const normHref = normalizeInternalPath(edge.href, SITE_URL);
-    const targetPath = rawTarget?.path || (normHref ? resolveKnownPath(normHref) : null);
-    if (!targetPath || targetPath === src.path) continue; // exclude self-links
-
-    const destPage = pageByPath.get(targetPath);
-    const isValidTarget = Boolean(!destPage || destPage.isEligible);
-    const pairKey = `${src.path}->${targetPath}`;
-    const isDuplicateEdge = seenDbEdgePairs.has(pairKey);
-    seenDbEdgePairs.add(pairKey);
-
-    const seoRow = seoMetaLookup.get(edge.sourcePageId);
-    const locDesc = describeContentLocation(seoRow || src, edge.location);
-    const sectionLabel = `${locDesc.sectionName} · ${locDesc.paragraphLabel}`;
-
-    const linkStatus = !destPage
-      ? "Valid internal link"
-      : !destPage.isPublished
-      ? "Unpublished target"
-      : !destPage.isIndexable
-      ? "Noindex target"
-      : !destPage.isEligible
-      ? `Excluded (${destPage.validationStatus})`
-      : isDuplicateEdge
-      ? "Duplicate edge (same source)"
-      : "Active / Canonical";
-
-    pushOutbound(
-      src.path,
-      {
-        targetPath,
-        destinationTitle: destPage?.title || slugToTitle(targetPath),
-        destinationUrl: destPage?.canonicalUrl || `${SITE_URL}${targetPath}`,
-        destinationCategory: destPage?.pageType || "other",
-        anchorText: edge.anchorText || targetPath,
-        contentSection: sectionLabel,
-        httpStatus: destPage?.httpStatus ?? null,
-        validationStatus: destPage?.validationStatus || "verified",
-        linkStatus,
-        isDuplicateEdge,
-      },
-      isValidTarget
-    );
+    if (!rawTarget || rawTarget.path === src.path) continue;
+    const targetPath = rawTarget.path;
+    const isValidTarget = Boolean(rawTarget.isEligible);
 
     if (isValidTarget) {
-      pushInbound(
-        targetPath,
-        {
-          sourcePath: src.path,
-          sourceTitle: src.title,
-          sourceUrl: src.canonicalUrl,
-          sourceType: src.pageType,
-          linkContext: "contextual",
-          anchorText: edge.anchorText || targetPath,
-          contentSection: sectionLabel,
-          linkStatus: isDuplicateEdge ? "Duplicate edge (same source)" : "Active / Canonical",
-          isDuplicateEdge,
-        },
-        true
-      );
+      if (!uniqueContextSourcesByTarget.has(targetPath)) uniqueContextSourcesByTarget.set(targetPath, new Set());
+      uniqueContextSourcesByTarget.get(targetPath).add(src.path);
+      if (!uniqueContextTargetsBySource.has(src.path)) uniqueContextTargetsBySource.set(src.path, new Set());
+      uniqueContextTargetsBySource.get(src.path).add(targetPath);
+      rawDbEdgeCountsByTarget.set(targetPath, (rawDbEdgeCountsByTarget.get(targetPath) || 0) + edgeCount);
     }
-  }
-
-  // Record open issues on outbound links too (broken / non-canonical / redirected)
-  for (const issue of openIssues) {
-    const src = pageBySeoId.get(issue.sourcePageId);
-    if (!src) continue;
-    const seoRow = seoMetaLookup.get(issue.sourcePageId);
-    const locDesc = describeContentLocation(seoRow || src, issue.location);
-    const targetPath = normalizeInternalPath(issue.href, SITE_URL) || issue.href;
-    pushOutbound(
-      src.path,
-      {
-        targetPath,
-        destinationTitle: slugToTitle(targetPath),
-        destinationUrl: issue.href,
-        destinationCategory: "issue",
-        anchorText: issue.anchorText || "(empty)",
-        contentSection: `${locDesc.sectionName} · ${locDesc.paragraphLabel}`,
-        httpStatus: issue.reason === "redirected" ? 301 : issue.reason === "missing_target" ? 404 : null,
-        validationStatus: issue.reason,
-        linkStatus: `Issue: ${issue.reason.replaceAll("_", " ")}`,
-        isDuplicateEdge: false,
-      },
-      false
-    );
   }
 
   // 2. Add Published Blog contextual edges
@@ -1368,8 +1373,9 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
 
     const inboundLinks = contextSources ? contextSources.size : 0;
     const outboundLinks = contextTargets ? contextTargets.size : 0;
-    const rawInboundEdges = (contextualInByPath.get(page.path) || []).length;
+    const rawInboundEdges = (contextualInByPath.get(page.path) || []).length + (rawDbEdgeCountsByTarget.get(page.path) || 0);
     const pendingList = pendingSuggestionsByTargetPath.get(page.path) || [];
+    const availableOpportunities = pendingList.reduce((acc, item) => acc + (item.count || 1), 0);
     const appliedSources = appliedSourcesByTarget.get(page.path) || new Set();
 
     const orphan = classifyOrphanStatus({
@@ -1431,7 +1437,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
       orphanStatus: orphan,
       priority: orphan.priority,
       priorityRank: priorityOrder[orphan.priority] ?? 3,
-      availableOpportunities: pendingList.length,
+      availableOpportunities,
       suggestedSourcePages: uniqueSuggestedSources.slice(0, 6),
       isResolvedOrphan,
       hasNavLink: navItems.some((n) => n.linkContext === "navigation"),
@@ -1458,6 +1464,22 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     resolvedOrphanPages,
   };
 
+  const publishedSeoPages = seoPages.filter((p) => p.status === "published").length;
+  const indexableSeoPages = seoPages.filter((p) => p.status === "published" && !p.noindex && canonicalTarget(p, SITE_URL)).length;
+
+  const dashboardSummary = {
+    publishedSeoPages,
+    indexableSeoPages,
+    eligibleDestinations: destinations.filter((d) => d.isEligible).length,
+    totalDestinations: destinations.length,
+    reviewFlaggedDestinations: destinations.filter((d) => d.needsReview).length,
+    invalidDestinations: destinations.filter((d) => !d.isEligible).length,
+    internalLinksCount,
+    pendingSuggestionsCount,
+    openIssuesCount,
+    completedFullScan: Boolean(completedFullScan),
+  };
+
   const result = {
     entries: allEntries,
     pageByKey: new Map(allEntries.map((e) => [e.key, e])),
@@ -1468,6 +1490,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     contextualOutByPath,
     navInByPath,
     stats,
+    dashboardSummary,
     thresholds,
     scanCoverage,
   };
@@ -1581,9 +1604,131 @@ export async function getPageLinkDetails(keyOrId) {
   }
   if (!target) return null;
 
-  const contextualIn = dir.contextualInByPath.get(target.path) || [];
+  // Fetch detailed DB SeoPage edges & open issues on-demand only for this inspected page
+  const edgeOrConditions = [];
+  if (target.seoPageId) {
+    edgeOrConditions.push({ sourcePageId: target.seoPageId });
+    edgeOrConditions.push({ targetPageId: target.seoPageId });
+  }
+  if (target.destinationId) {
+    edgeOrConditions.push({ destinationId: target.destinationId });
+  }
+
+  const [dbEdgesForPage, openIssuesForPage] = await Promise.all([
+    edgeOrConditions.length
+      ? prisma.internalLinkEdge.findMany({
+          where: { OR: edgeOrConditions },
+          select: { sourcePageId: true, targetPageId: true, destinationId: true, href: true, anchorText: true, location: true },
+        })
+      : [],
+    target.seoPageId
+      ? prisma.internalLinkIssue.findMany({
+          where: { status: "open", sourcePageId: target.seoPageId },
+          select: { sourcePageId: true, href: true, anchorText: true, location: true, reason: true },
+        })
+      : [],
+  ]);
+
+  const relatedSeoIds = new Set(dbEdgesForPage.map((e) => e.sourcePageId).filter(Boolean));
+  if (target.seoPageId && openIssuesForPage.length) relatedSeoIds.add(target.seoPageId);
+  const relatedSeoPages = relatedSeoIds.size
+    ? await prisma.seoPage.findMany({
+        where: { id: { in: [...relatedSeoIds] } },
+        select: { id: true, slug: true, h1Title: true, sections: true, faqs: true },
+      })
+    : [];
+  const seoWithSectionsMap = new Map(relatedSeoPages.map((p) => [p.id, p]));
+
+  const dbContextualIn = [];
+  const dbContextualOut = [];
+  const seenDbInPairs = new Set();
+  const seenDbOutPairs = new Set();
+
+  for (const edge of dbEdgesForPage) {
+    const src = dir.pageBySeoId.get(edge.sourcePageId);
+    if (!src) continue;
+    const rawTarget = edge.destinationId
+      ? dir.pageByDestId.get(edge.destinationId)
+      : edge.targetPageId
+      ? dir.pageBySeoId.get(edge.targetPageId)
+      : null;
+    const normHref = normalizeInternalPath(edge.href, SITE_URL);
+    const targetPath = rawTarget?.path || (normHref ? stripTrailingSlashes(normHref) : null);
+    if (!targetPath || targetPath === src.path) continue;
+
+    const destPage = dir.pageByPath.get(targetPath);
+    const seoRow = seoWithSectionsMap.get(edge.sourcePageId);
+    const locDesc = describeContentLocation(seoRow || src, edge.location);
+    const sectionLabel = `${locDesc.sectionName} · ${locDesc.paragraphLabel}`;
+
+    if (targetPath === target.path && (!destPage || destPage.isEligible)) {
+      const pairKey = `${src.path}->${targetPath}`;
+      const isDuplicateEdge = seenDbInPairs.has(pairKey);
+      seenDbInPairs.add(pairKey);
+      dbContextualIn.push({
+        sourcePath: src.path,
+        sourceTitle: src.title,
+        sourceUrl: src.canonicalUrl,
+        sourceType: src.pageType,
+        linkContext: "contextual",
+        anchorText: edge.anchorText || targetPath,
+        contentSection: sectionLabel,
+        linkStatus: isDuplicateEdge ? "Duplicate edge (same source)" : "Active / Canonical",
+        isDuplicateEdge,
+      });
+    }
+
+    if (src.path === target.path) {
+      const pairKey = `${src.path}->${targetPath}`;
+      const isDuplicateEdge = seenDbOutPairs.has(pairKey);
+      seenDbOutPairs.add(pairKey);
+      const linkStatus = !destPage
+        ? "Valid internal link"
+        : !destPage.isPublished
+        ? "Unpublished target"
+        : !destPage.isIndexable
+        ? "Noindex target"
+        : !destPage.isEligible
+        ? `Excluded (${destPage.validationStatus})`
+        : isDuplicateEdge
+        ? "Duplicate edge (same source)"
+        : "Active / Canonical";
+      dbContextualOut.push({
+        targetPath,
+        destinationTitle: destPage?.title || slugToTitle(targetPath),
+        destinationUrl: destPage?.canonicalUrl || `${SITE_URL}${targetPath}`,
+        destinationCategory: destPage?.pageType || "other",
+        anchorText: edge.anchorText || targetPath,
+        contentSection: sectionLabel,
+        httpStatus: destPage?.httpStatus ?? null,
+        validationStatus: destPage?.validationStatus || "verified",
+        linkStatus,
+        isDuplicateEdge,
+      });
+    }
+  }
+
+  for (const issue of openIssuesForPage) {
+    const seoRow = seoWithSectionsMap.get(issue.sourcePageId);
+    const locDesc = describeContentLocation(seoRow || target, issue.location);
+    const issueTargetPath = normalizeInternalPath(issue.href, SITE_URL) || issue.href;
+    dbContextualOut.push({
+      targetPath: issueTargetPath,
+      destinationTitle: slugToTitle(issueTargetPath),
+      destinationUrl: issue.href,
+      destinationCategory: "issue",
+      anchorText: issue.anchorText || "(empty)",
+      contentSection: `${locDesc.sectionName} · ${locDesc.paragraphLabel}`,
+      httpStatus: issue.reason === "redirected" ? 301 : issue.reason === "missing_target" ? 404 : null,
+      validationStatus: issue.reason,
+      linkStatus: `Issue: ${issue.reason.replaceAll("_", " ")}`,
+      isDuplicateEdge: false,
+    });
+  }
+
+  const contextualIn = [...dbContextualIn, ...(dir.contextualInByPath.get(target.path) || [])];
   const navIn = dir.navInByPath.get(target.path) || [];
-  const outgoing = dir.contextualOutByPath.get(target.path) || [];
+  const outgoing = [...dbContextualOut, ...(dir.contextualOutByPath.get(target.path) || [])];
 
   return {
     page: target,
