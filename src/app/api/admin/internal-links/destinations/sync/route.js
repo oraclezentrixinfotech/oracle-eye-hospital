@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { DEFAULT_SITEMAP_URL, syncUnifiedDestinations } from "@/lib/internalLinkingDestinations";
+import { invalidateOrphanDirectoryCache } from "@/lib/internalLinkingOrphans";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,7 @@ export async function POST(request) {
       validateLive,
       revalidateAll,
     });
+    invalidateOrphanDirectoryCache();
 
     return NextResponse.json({ ok: true, stats });
   } catch (error) {

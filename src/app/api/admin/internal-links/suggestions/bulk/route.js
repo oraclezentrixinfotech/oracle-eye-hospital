@@ -3,6 +3,7 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { applyInternalLinkSuggestions } from "@/lib/internalLinkingService";
+import { invalidateOrphanDirectoryCache } from "@/lib/internalLinkingOrphans";
 import { handleInternalLinkApiError, sanitizeErrorMessage } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
@@ -33,6 +34,7 @@ export async function POST(request) {
         where: { id: { in: ids }, status: "pending" },
         data: { status: "rejected" },
       });
+      invalidateOrphanDirectoryCache();
       return NextResponse.json({ updated: result.count });
     }
     if (body.action === "remove") {
@@ -45,6 +47,7 @@ export async function POST(request) {
       const result = await prisma.internalLinkSuggestion.deleteMany({
         where: { id: { in: ids }, status: { not: "applied" } },
       });
+      invalidateOrphanDirectoryCache();
       return NextResponse.json({ removed: result.count });
     }
     return NextResponse.json({ error: "Choose approve, reject, or remove." }, { status: 400 });

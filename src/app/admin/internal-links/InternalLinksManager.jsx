@@ -109,6 +109,7 @@ function Pill({ children, color = "teal" }) {
     green: { background: "#dcfce7", color: "#15803d" },
     amber: { background: "#fef3c7", color: "#92400e" },
     red: { background: "#fee2e2", color: "#b91c1c" },
+    blue: { background: "#dbeafe", color: "#1d4ed8" },
     gray: { background: "#f1f5f9", color: "#475569" },
   };
   return (
@@ -519,8 +520,20 @@ export default function InternalLinksManager() {
   const [pagePagination, setPagePagination] = useState(null);
   const [pageSearch, setPageSearch] = useState("");
   const [pageStatus, setPageStatus] = useState("published");
+  const [pageLinkHealth, setPageLinkHealth] = useState("all");
+  const [pageTypeFilter, setPageTypeFilter] = useState("all");
+  const [pageSort, setPageSort] = useState("priority");
   const [pageNumber, setPageNumber] = useState(1);
   const [selectedPages, setSelectedPages] = useState([]);
+  const [selectedPageMeta, setSelectedPageMeta] = useState({});
+  const [pageOrphanStats, setPageOrphanStats] = useState(null);
+  const [pageThresholds, setPageThresholds] = useState({ lowIncomingMax: 2, moderateIncomingMax: 5 });
+  const [pageScanCoverage, setPageScanCoverage] = useState(null);
+  const [linkDetailsModal, setLinkDetailsModal] = useState(null);
+  const [orphanOppsProgress, setOrphanOppsProgress] = useState(null);
+  const [orphanOppsModal, setOrphanOppsModal] = useState(null);
+  const [crawlProgress, setCrawlProgress] = useState(null);
+  const [exportBusy, setExportBusy] = useState(false);
 
   const [suggestions, setSuggestions] = useState([]);
   const [suggestionPagination, setSuggestionPagination] = useState(null);
@@ -549,7 +562,13 @@ export default function InternalLinksManager() {
   const [issuePagination, setIssuePagination] = useState(null);
   const [issuePage, setIssuePage] = useState(1);
   const [audit, setAudit] = useState([]);
-  const [settingsForm, setSettingsForm] = useState({ maxLinksPerPage: 5, relevanceThreshold: 0.55, batchSize: 10 });
+  const [settingsForm, setSettingsForm] = useState({
+    maxLinksPerPage: 5,
+    relevanceThreshold: 0.55,
+    batchSize: 10,
+    lowIncomingMax: 2,
+    moderateIncomingMax: 5,
+  });
 
   const loadDashboard = useCallback(async () => {
     const data = await request(`${API}/dashboard`);
@@ -558,7 +577,12 @@ export default function InternalLinksManager() {
       maxLinksPerPage: data.settings.maxLinksPerPage,
       relevanceThreshold: data.settings.relevanceThreshold,
       batchSize: data.settings.batchSize,
+      lowIncomingMax: data.orphanThresholds?.lowIncomingMax ?? 2,
+      moderateIncomingMax: data.orphanThresholds?.moderateIncomingMax ?? 5,
     });
+    if (data.orphanStats) setPageOrphanStats(data.orphanStats);
+    if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
+    if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
     setActiveScan((current) => current ||
       data.scans?.find((scan) => scan.status === "running") ||
       data.scans?.find((scan) => scan.status === "queued") ||
@@ -568,11 +592,22 @@ export default function InternalLinksManager() {
   }, []);
 
   const loadPages = useCallback(async () => {
-    const params = new URLSearchParams({ q: pageSearch, status: pageStatus, page: String(pageNumber), pageSize: "20" });
+    const params = new URLSearchParams({
+      q: pageSearch,
+      status: pageStatus,
+      linkHealth: pageLinkHealth,
+      pageType: pageTypeFilter,
+      sort: pageSort,
+      page: String(pageNumber),
+      pageSize: "20",
+    });
     const data = await request(`${API}/pages?${params}`);
     setPageRows(data.rows);
     setPagePagination(data.pagination);
-  }, [pageSearch, pageStatus, pageNumber]);
+    if (data.stats) setPageOrphanStats(data.stats);
+    if (data.thresholds) setPageThresholds(data.thresholds);
+    if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
+  }, [pageSearch, pageStatus, pageLinkHealth, pageTypeFilter, pageSort, pageNumber]);
 
   const loadSuggestions = useCallback(async () => {
     const params = new URLSearchParams({
@@ -687,20 +722,196 @@ export default function InternalLinksManager() {
   }
   runScanRef.current = runScan;
 
+  const selectedSeoPageIds = useMemo(() => {
+    const ids = [];
+    for (const key of selectedPages) {
+      const meta = selectedPageMeta[key] || pageRows.find((r) => r.key === key);
+      if (meta?.seoPageId) ids.push(meta.seoPageId);
+    }
+    return [...new Set(ids)];
+  }, [selectedPages, selectedPageMeta, pageRows]);
+
   async function startScan() {
     if (busy) return;
+    if (selectedPages.length > 0 && selectedSeoPageIds.length === 0) {
+      notify("None of the selected pages are editable DB SEO pages. Leave selection empty to scan all SEO pages or use Find Opportunities.", true);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const body = selectedPages.length ? { pageIds: selectedPages } : {};
+      const body = selectedSeoPageIds.length ? { pageIds: selectedSeoPageIds } : {};
       const scan = await request(`${API}/scans`, { method: "POST", body: JSON.stringify(body) });
       setActiveScan(scan);
       setSelectedPages([]);
+      setSelectedPageMeta({});
       setMessage("Scan started.");
       await runScan(scan);
     } catch (reason) {
       setBusy(false);
       notify(reason.message, true);
+    }
+  }
+
+  async function openPageLinkDetails(row, initialTab = "incoming") {
+    setLinkDetailsModal({ loading: true, data: null, activeTab: initialTab, title: row.title, path: row.path });
+    try {
+      const data = await request(`${API}/pages/${encodeURIComponent(row.key)}/links`);
+      setLinkDetailsModal({ loading: false, data, activeTab: initialTab, title: row.title, path: row.path });
+    } catch (reason) {
+      setLinkDetailsModal(null);
+      notify(reason.message, true);
+    }
+  }
+
+  async function runOrphanOpportunityDiscovery({ destinationKeys = [], allOrphans = false, title = "Incoming Link Opportunities" } = {}) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    let offset = 0;
+    let done = false;
+    let totalCreated = 0;
+    const allSummaries = [];
+    const allSuggestions = [];
+    const allBlogMatches = [];
+    const seenSugIds = new Set();
+    const seenBlogKeys = new Set();
+
+    try {
+      while (!done) {
+        const batch = await request(`${API}/orphans/opportunities`, {
+          method: "POST",
+          body: JSON.stringify({
+            destinationKeys,
+            allOrphans,
+            offset,
+            batchSize: allOrphans || destinationKeys.length > 5 ? 5 : Math.max(1, destinationKeys.length),
+            includeBlogs: true,
+          }),
+        });
+        totalCreated += Number(batch.createdSuggestionsCount || 0);
+        for (const s of batch.destinationSummaries || []) allSummaries.push(s);
+        for (const sug of batch.suggestions || []) {
+          if (!seenSugIds.has(sug.id)) {
+            seenSugIds.add(sug.id);
+            allSuggestions.push(sug);
+          }
+        }
+        for (const bm of batch.blogMatches || []) {
+          const bk = `${bm.postId}:${bm.destinationUrl}`;
+          if (!seenBlogKeys.has(bk)) {
+            seenBlogKeys.add(bk);
+            allBlogMatches.push(bm);
+          }
+        }
+        setOrphanOppsProgress({
+          processed: batch.nextOffset,
+          total: batch.totalTargets,
+          created: totalCreated,
+        });
+        offset = batch.nextOffset;
+        done = Boolean(batch.done);
+      }
+
+      setOrphanOppsModal({
+        title,
+        totalCreated,
+        destinationSummaries: allSummaries,
+        suggestions: allSuggestions,
+        blogMatches: allBlogMatches,
+      });
+      notify(
+        totalCreated > 0
+          ? `Discovered ${totalCreated} new incoming link opportunity suggestion(s).`
+          : `Analyzed ${allSummaries.length} page(s): ${allSuggestions.length} pending suggestion(s), ${allBlogMatches.length} blog match(es).`
+      );
+      await Promise.all([loadDashboard(), loadPages(), loadSuggestions()]);
+    } catch (reason) {
+      notify(reason.message || "Failed to generate incoming link opportunities.", true);
+    } finally {
+      setOrphanOppsProgress(null);
+      setBusy(false);
+    }
+  }
+
+  async function runPublicHtmlCrawl(forceRecrawl = false) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    let offset = 0;
+    let done = false;
+    let lastBatch = null;
+
+    try {
+      while (!done) {
+        const batch = await request(`${API}/crawl`, {
+          method: "POST",
+          body: JSON.stringify({
+            offset,
+            batchSize: 15,
+            forceRecrawl,
+          }),
+        });
+        lastBatch = batch;
+        setCrawlProgress({
+          processed: batch.nextOffset,
+          total: batch.totalTargets,
+          succeeded: batch.successfulPages ?? 0,
+          failed: batch.failedPages ?? 0,
+          skipped: batch.skippedPages ?? 0,
+          coveragePercent: batch.scanCoverage?.coveragePercent ?? 0,
+        });
+        offset = batch.nextOffset;
+        done = Boolean(batch.done);
+      }
+
+      const cov = lastBatch?.scanCoverage?.coveragePercent ?? 0;
+      notify(
+        `Public HTML crawl complete (${cov}% sitewide coverage): ${lastBatch?.successfulPages ?? 0} succeeded, ${lastBatch?.failedPages ?? 0} failed, ${lastBatch?.skippedPages ?? 0} skipped.`
+      );
+      await Promise.all([loadDashboard(), loadPages()]);
+    } catch (reason) {
+      notify(reason.message || "Public HTML crawl failed.", true);
+    } finally {
+      setCrawlProgress(null);
+      setBusy(false);
+    }
+  }
+
+  async function exportOrphanPages() {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const params = new URLSearchParams({
+        q: pageSearch,
+        status: pageStatus,
+        linkHealth: pageLinkHealth === "all" ? "orphan" : pageLinkHealth,
+        pageType: pageTypeFilter,
+        sort: pageSort,
+        format: "xlsx",
+      });
+      const response = await fetch(`${API}/pages/export?${params}`);
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.error || `Export failed (${response.status}).`);
+      }
+      const count = response.headers.get("X-Export-Count");
+      const exportedAt = response.headers.get("X-Export-Timestamp");
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `oracle-orphan-pages-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      const tsText = exportedAt ? new Date(exportedAt).toLocaleString() : new Date().toLocaleString();
+      notify(`Exported ${count ?? "all matching"} record(s) to Excel at ${tsText}.`);
+    } catch (reason) {
+      notify(reason.message || "Failed to export Excel report.", true);
+    } finally {
+      setExportBusy(false);
     }
   }
 
@@ -725,6 +936,19 @@ export default function InternalLinksManager() {
       setPreview((current) => current?.suggestion?.id === id ? null : current);
       setPreviewedSuggestions((current) => current.filter((itemId) => itemId !== id));
       await reloadDashboardAndSuggestions();
+      if (tab === "pages" || linkDetailsModal || orphanOppsModal) {
+        await loadPages().catch(() => {});
+      }
+      if (orphanOppsModal) {
+        setOrphanOppsModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                suggestions: prev.suggestions.filter((item) => item.id !== id),
+              }
+            : null
+        );
+      }
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -797,6 +1021,19 @@ export default function InternalLinksManager() {
         notify(`${removedCount} suggestion(s) removed.`);
       }
       await reloadDashboardAndSuggestions();
+      if (tab === "pages" || orphanOppsModal) {
+        await loadPages().catch(() => {});
+      }
+      if (orphanOppsModal) {
+        setOrphanOppsModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                suggestions: prev.suggestions.filter((item) => !processedIds.has(item.id)),
+              }
+            : null
+        );
+      }
     } catch (reason) {
       if (processedIds.size > 0) {
         setSelectedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
@@ -1089,15 +1326,20 @@ export default function InternalLinksManager() {
           maxLinksPerPage: Number(settingsForm.maxLinksPerPage),
           relevanceThreshold: Number(settingsForm.relevanceThreshold),
           batchSize: Number(settingsForm.batchSize),
+          lowIncomingMax: Number(settingsForm.lowIncomingMax),
+          moderateIncomingMax: Number(settingsForm.moderateIncomingMax),
         }),
       });
       setSettingsForm({
         maxLinksPerPage: saved.maxLinksPerPage,
         relevanceThreshold: saved.relevanceThreshold,
         batchSize: saved.batchSize,
+        lowIncomingMax: saved.lowIncomingMax ?? 2,
+        moderateIncomingMax: saved.moderateIncomingMax ?? 5,
       });
       notify("Linking settings saved.");
       await loadDashboard();
+      if (tab === "pages") await loadPages();
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1111,7 +1353,7 @@ export default function InternalLinksManager() {
     try {
       await request(`${API}/audit/${auditId}/rollback`, { method: "POST" });
       notify("Linking change rolled back.");
-      await Promise.all([loadAudit(), reloadDashboardAndSuggestions()]);
+      await Promise.all([loadAudit(), reloadDashboardAndSuggestions(), loadPages()]);
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1119,7 +1361,7 @@ export default function InternalLinksManager() {
     }
   }
 
-  const allVisiblePagesSelected = pageRows.length > 0 && pageRows.every((row) => selectedPages.includes(row.id));
+  const allVisiblePagesSelected = pageRows.length > 0 && pageRows.every((row) => selectedPages.includes(row.key));
   const allVisibleSuggestionsSelected = suggestions.length > 0 && suggestions.every((row) => selectedSuggestions.includes(row.id));
   const progress = activeScan?.totalPages
     ? Math.min(100, Math.round((activeScan.processedPages / activeScan.totalPages) * 100))
@@ -1195,6 +1437,45 @@ export default function InternalLinksManager() {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12, marginBottom: 18 }}>
             {statCards.map((item) => <StatCard key={item.label} {...item} />)}
           </div>
+          {dashboard?.orphanStats && (
+            <section style={{ ...cardStyle, padding: 16, marginBottom: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#0f172a" }}>Orphan Page &amp; Link Health Overview</h2>
+                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Sitewide metrics across {dashboard.scanCoverage?.seoPagesScanned ?? 0}/{dashboard.scanCoverage?.seoPagesTotal ?? 0} DB SEO pages, {dashboard.scanCoverage?.blogsScanned ?? 0} blogs, {dashboard.scanCoverage?.staticPagesScanned ?? 0} static templates &amp; global Nav/Footer.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  onClick={() => {
+                    setPageLinkHealth("orphan");
+                    setPageNumber(1);
+                    setTab("pages");
+                  }}
+                >
+                  Manage Orphan Pages <ArrowRight size={13} />
+                </button>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(135px,1fr))", gap: 10 }}>
+                {[
+                  ["Published pages", dashboard.orphanStats.totalPublishedPages, "#0f172a"],
+                  ["Orphan pages (0)", `${dashboard.orphanStats.totalOrphanPages} (${dashboard.orphanStats.orphanPercentage}%)`, "#b91c1c"],
+                  [`Low links (1–${dashboard.orphanThresholds?.lowIncomingMax ?? 2})`, dashboard.orphanStats.lowIncomingPages, "#b45309"],
+                  [`Well-linked (${(dashboard.orphanThresholds?.moderateIncomingMax ?? 5) + 1}+)`, dashboard.orphanStats.wellLinkedPages, "#15803d"],
+                  ["Incoming links", dashboard.orphanStats.totalIncomingLinks, "#1d4ed8"],
+                  ["Outgoing links", dashboard.orphanStats.totalOutgoingLinks, "#0f766e"],
+                  ["Resolved orphans", dashboard.orphanStats.resolvedOrphanPages, "#0d9488"],
+                ].map(([label, val, color]) => (
+                  <div key={label} style={{ padding: "10px 12px", borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+                    <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{label}</div>
+                    <div style={{ marginTop: 4, fontSize: 18, fontWeight: 850, color }}>{val ?? 0}</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.3fr) minmax(260px,.7fr)", gap: 14 }}>
             <section style={{ ...cardStyle, padding: 20 }}>
               <PanelTitle title="Build a stronger page network" description="Scanning analyzes saved SEO content and records opportunities without changing page content." />
@@ -1542,43 +1823,362 @@ export default function InternalLinksManager() {
       {tab === "pages" && (
         <section style={{ ...cardStyle, padding: 18 }}>
           <PanelTitle
-            title="SEO pages & batch scanning"
-            description="Select specific pages or leave the selection empty to scan the entire SEO page library."
-            action={<button type="button" style={primaryButton} onClick={startScan} disabled={busy}><Play size={14} />{selectedPages.length ? `Scan ${selectedPages.length} selected` : "Scan all pages"}</button>}
+            title="Pages, Orphan Management &amp; Batch Scanning"
+            description="Inspect incoming/outgoing links across SEO pages, blogs, services, doctors &amp; navigation, detect orphans accurately, and generate contextual opportunities."
+            action={
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  disabled={exportBusy || busy}
+                  onClick={exportOrphanPages}
+                >
+                  {exportBusy ? <Loader2 size={14} className="adt-spin" /> : <Download size={14} />}
+                  {exportBusy ? "Exporting…" : "Export Orphan Pages"}
+                </button>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  disabled={busy}
+                  onClick={() => runPublicHtmlCrawl(false)}
+                  title="Safely crawl rendered HTML of unscanned public sitemap URLs to measure sitewide incoming and outgoing links"
+                >
+                  {crawlProgress ? <Loader2 size={14} className="adt-spin" /> : <Globe size={14} />}
+                  {crawlProgress ? "Crawling HTML…" : "Crawl Production HTML"}
+                </button>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  disabled={busy}
+                  onClick={() =>
+                    runOrphanOpportunityDiscovery({
+                      allOrphans: true,
+                      title: "Opportunities for All Eligible Orphan Pages",
+                    })
+                  }
+                >
+                  <Sparkles size={14} />Find Opportunities for All Orphan Pages
+                </button>
+                {selectedPages.length > 0 && (
+                  <button
+                    type="button"
+                    style={subtleButton}
+                    disabled={busy}
+                    onClick={() =>
+                      runOrphanOpportunityDiscovery({
+                        destinationKeys: selectedPages,
+                        title: `Incoming Opportunities for ${selectedPages.length} Selected Page(s)`,
+                      })
+                    }
+                  >
+                    <Sparkles size={14} />Find Opportunities ({selectedPages.length})
+                  </button>
+                )}
+                <button type="button" style={primaryButton} onClick={startScan} disabled={busy}>
+                  <Play size={14} />
+                  {selectedPages.length
+                    ? `Scan ${selectedSeoPageIds.length} selected SEO`
+                    : "Scan all SEO pages"}
+                </button>
+              </div>
+            }
           />
-          <div style={{ display: "flex", gap: 9, flexWrap: "wrap", marginBottom: 13 }}>
-            <div style={{ position: "relative", flex: "1 1 260px" }}>
-              <Search size={15} style={{ position: "absolute", left: 10, top: 12, color: "#94a3b8" }} />
-              <input value={pageSearch} onChange={(event) => { setPageSearch(event.target.value); setPageNumber(1); }} placeholder="Search title, URL, or keyword" style={{ ...inputStyle, paddingLeft: 32 }} />
+
+          {crawlProgress && (
+            <div style={{ marginBottom: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", display: "flex", alignItems: "center", gap: 10 }}>
+              <Loader2 size={16} className="adt-spin" style={{ color: "#0f766e" }} />
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
+                  Crawling public HTML: {crawlProgress.processed} / {crawlProgress.total} URLs · Succeeded: <strong style={{ color: "#15803d" }}>{crawlProgress.succeeded}</strong> · Failed: <strong style={{ color: "#b91c1c" }}>{crawlProgress.failed}</strong> · Skipped: <strong>{crawlProgress.skipped}</strong> · Coverage: <strong>{crawlProgress.coveragePercent}%</strong>
+                </div>
+                <div style={{ height: 5, marginTop: 6, borderRadius: 9, background: "#ccfbf1", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      width: `${crawlProgress.total ? Math.min(100, Math.round((crawlProgress.processed / crawlProgress.total) * 100)) : 0}%`,
+                      height: "100%",
+                      background: "#0d9488",
+                    }}
+                  />
+                </div>
+              </div>
             </div>
-            <select value={pageStatus} onChange={(event) => { setPageStatus(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 130 }}>
-              <option value="published">Published</option><option value="draft">Draft</option><option value="all">All statuses</option>
+          )}
+
+          {orphanOppsProgress && (
+            <div style={{ marginBottom: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", display: "flex", alignItems: "center", gap: 10 }}>
+              <Loader2 size={16} className="adt-spin" style={{ color: "#0f766e" }} />
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
+                  Finding incoming link opportunities: {orphanOppsProgress.processed} / {orphanOppsProgress.total} orphan page(s) processed (+{orphanOppsProgress.created} new suggestions)…
+                </div>
+                <div style={{ height: 5, marginTop: 6, borderRadius: 9, background: "#ccfbf1", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      width: `${orphanOppsProgress.total ? Math.min(100, Math.round((orphanOppsProgress.processed / orphanOppsProgress.total) * 100)) : 0}%`,
+                      height: "100%",
+                      background: "#0d9488",
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {pageOrphanStats && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))", gap: 9, marginBottom: 14 }}>
+              {[
+                { label: "Total published", val: pageOrphanStats.totalPublishedPages, health: "all", color: "#0f172a" },
+                { label: `Orphan pages (${pageOrphanStats.orphanPercentage}%)`, val: pageOrphanStats.totalOrphanPages, health: "orphan", color: "#b91c1c" },
+                { label: `Low incoming (1–${pageThresholds.lowIncomingMax})`, val: pageOrphanStats.lowIncomingPages, health: "low", color: "#b45309" },
+                { label: `Moderate (${pageThresholds.lowIncomingMax + 1}–${pageThresholds.moderateIncomingMax})`, val: pageOrphanStats.moderatelyLinkedPages, health: "moderate", color: "#1d4ed8" },
+                { label: `Well-linked (${pageThresholds.moderateIncomingMax + 1}+)`, val: pageOrphanStats.wellLinkedPages, health: "well", color: "#15803d" },
+                { label: "Zero outgoing (scanned)", val: pageOrphanStats.zeroOutgoingPages, health: "zero_outbound", color: "#64748b" },
+                { label: "Total in / out", val: `${pageOrphanStats.totalIncomingLinks} / ${pageOrphanStats.totalOutgoingLinks}`, health: null, color: "#0f766e" },
+                { label: "Resolved orphans", val: pageOrphanStats.resolvedOrphanPages, health: null, color: "#0d9488" },
+              ].map((stat) => (
+                <button
+                  key={stat.label}
+                  type="button"
+                  onClick={() => {
+                    if (!stat.health) return;
+                    setPageLinkHealth(stat.health);
+                    setPageNumber(1);
+                  }}
+                  style={{
+                    textAlign: "left",
+                    padding: "9px 11px",
+                    borderRadius: 8,
+                    border: `1px solid ${pageLinkHealth === stat.health ? "#0d9488" : "#e2e8f0"}`,
+                    background: pageLinkHealth === stat.health ? "#f0fdfa" : "#f8fafc",
+                    cursor: stat.health ? "pointer" : "default",
+                  }}
+                >
+                  <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{stat.label}</div>
+                  <div style={{ marginTop: 3, fontSize: 17, fontWeight: 850, color: stat.color }}>{stat.val ?? 0}</div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {pageScanCoverage && (
+            <div
+              style={{
+                marginBottom: 14,
+                padding: "10px 13px",
+                borderRadius: 8,
+                border: `1px solid ${pageScanCoverage.fullCoverage ? "#99f6e4" : "#fde68a"}`,
+                background: pageScanCoverage.fullCoverage ? "#f0fdfa" : "#fffbeb",
+                color: "#334155",
+                fontSize: 12,
+                lineHeight: 1.5,
+              }}
+            >
+              <div style={{ fontWeight: 750, color: pageScanCoverage.fullCoverage ? "#0f766e" : "#92400e", marginBottom: 3 }}>
+                Coverage: <strong>{pageScanCoverage.coveragePercent ?? 0}%</strong> ({pageScanCoverage.totalScannedPublished ?? 0}/{pageScanCoverage.totalEligiblePublished ?? 0} published sources) · DB SEO ({pageScanCoverage.seoPagesScanned}/{pageScanCoverage.seoPagesTotal}) · Blogs ({pageScanCoverage.blogsScanned}) · Static Templates ({pageScanCoverage.staticPagesScanned}) · Crawled Public HTML ({pageScanCoverage.crawledPublicPages ?? 0} ok{pageScanCoverage.crawlFailedPages ? `, ${pageScanCoverage.crawlFailedPages} failed` : ""}{pageScanCoverage.crawlSkippedPages ? `, ${pageScanCoverage.crawlSkippedPages} skipped` : ""}) · Nav/Footer ({pageScanCoverage.navLinksCount}/{pageScanCoverage.footerLinksCount})
+              </div>
+              {pageScanCoverage.limitations?.length > 0 && (
+                <div style={{ color: "#92400e", fontSize: 11.5 }}>
+                  Note: {pageScanCoverage.limitations.join(" ")} Unscanned pages show “Not scanned” for outgoing links (not zero).
+                </div>
+              )}
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 13 }}>
+            <div style={{ position: "relative", flex: "1 1 220px" }}>
+              <Search size={15} style={{ position: "absolute", left: 10, top: 12, color: "#94a3b8" }} />
+              <input value={pageSearch} onChange={(event) => { setPageSearch(event.target.value); setPageNumber(1); }} placeholder="Search title, URL, slug, or keyword" style={{ ...inputStyle, paddingLeft: 32 }} />
+            </div>
+            <select value={pageLinkHealth} onChange={(event) => { setPageLinkHealth(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 165 }}>
+              <option value="all">All link levels</option>
+              <option value="orphan">Orphan pages (0 in)</option>
+              <option value="low">Low incoming (1–{pageThresholds.lowIncomingMax})</option>
+              <option value="moderate">Moderately linked ({pageThresholds.lowIncomingMax + 1}–{pageThresholds.moderateIncomingMax})</option>
+              <option value="well">Well-linked ({pageThresholds.moderateIncomingMax + 1}+)</option>
+              <option value="zero_outbound">Zero outgoing links</option>
+            </select>
+            <select value={pageTypeFilter} onChange={(event) => { setPageTypeFilter(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
+              <option value="all">All page types</option>
+              <option value="seo_page">SEO pages</option>
+              <option value="blog">Blog posts</option>
+              <option value="service">Service pages</option>
+              <option value="doctor">Doctor profiles</option>
+              <option value="location">Location pages</option>
+              <option value="homepage">Homepage</option>
+              <option value="info">About &amp; Info</option>
+              <option value="other">Other</option>
+            </select>
+            <select value={pageStatus} onChange={(event) => { setPageStatus(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 125 }}>
+              <option value="published">Published</option>
+              <option value="draft">Draft</option>
+              <option value="all">All statuses</option>
+            </select>
+            <select value={pageSort} onChange={(event) => { setPageSort(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
+              <option value="priority">Sort: Priority</option>
+              <option value="inbound_asc">Least incoming first</option>
+              <option value="inbound_desc">Most incoming first</option>
+              <option value="outbound_asc">Least outgoing first</option>
+              <option value="updated_desc">Recently updated</option>
             </select>
           </div>
+
+          {selectedPages.length > 0 && (
+            <div style={{ marginBottom: 10, display: "flex", alignItems: "center", gap: 10, fontSize: 12, color: "#475569" }}>
+              <span><strong>{selectedPages.length}</strong> page(s) selected ({selectedSeoPageIds.length} editable DB SEO)</span>
+              <button type="button" style={{ border: 0, background: "transparent", color: "#0f766e", fontWeight: 700, cursor: "pointer" }} onClick={() => { setSelectedPages([]); setSelectedPageMeta({}); }}>
+                Clear selection
+              </button>
+            </div>
+          )}
+
           <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 700 }}>
-              <thead><tr style={{ color: "#64748b", textAlign: "left", fontSize: 11.5, background: "#f8fafc" }}>
-                <th style={{ padding: 10, width: 40 }}><input type="checkbox" checked={allVisiblePagesSelected} onChange={(event) => setSelectedPages(event.target.checked ? [...new Set([...selectedPages, ...pageRows.map((row) => row.id)])] : selectedPages.filter((id) => !pageRows.some((row) => row.id === id)))} aria-label="Select visible pages" /></th>
-                <th style={{ padding: 10 }}>SEO page</th><th style={{ padding: 10 }}>Canonical URL</th><th style={{ padding: 10 }}>In / out links</th><th style={{ padding: 10 }}>Status</th>
-              </tr></thead>
+            <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 920 }}>
+              <thead>
+                <tr style={{ color: "#64748b", textAlign: "left", fontSize: 11.5, background: "#f8fafc" }}>
+                  <th style={{ padding: 10, width: 38 }}>
+                    <input
+                      type="checkbox"
+                      checked={allVisiblePagesSelected}
+                      onChange={(event) => {
+                        if (event.target.checked) {
+                          setSelectedPages((curr) => [...new Set([...curr, ...pageRows.map((row) => row.key)])]);
+                          setSelectedPageMeta((curr) => {
+                            const next = { ...curr };
+                            for (const r of pageRows) next[r.key] = { key: r.key, seoPageId: r.seoPageId, destinationId: r.destinationId, title: r.title };
+                            return next;
+                          });
+                        } else {
+                          const visibleKeys = new Set(pageRows.map((r) => r.key));
+                          setSelectedPages((curr) => curr.filter((k) => !visibleKeys.has(k)));
+                        }
+                      }}
+                      aria-label="Select visible pages"
+                    />
+                  </th>
+                  <th style={{ padding: 10 }}>Page &amp; Type</th>
+                  <th style={{ padding: 10 }}>Orphan &amp; Status</th>
+                  <th style={{ padding: 10 }}>In / Out Links</th>
+                  <th style={{ padding: 10 }}>Opportunities &amp; Priority</th>
+                  <th style={{ padding: 10, textAlign: "right" }}>Actions</th>
+                </tr>
+              </thead>
               <tbody>
                 {pageRows.map((row) => (
-                  <tr key={row.id} style={{ borderTop: "1px solid #e2e8f0" }}>
-                    <td style={{ padding: 10 }}><input type="checkbox" checked={selectedPages.includes(row.id)} onChange={(event) => setSelectedPages((current) => event.target.checked ? [...current, row.id] : current.filter((id) => id !== row.id))} aria-label={`Select ${row.h1Title}`} /></td>
-                    <td style={{ padding: 10 }}><div style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 700 }}>{row.h1Title}</div><code style={{ color: "#64748b", fontSize: 11 }}>/{row.slug}</code></td>
-                    <td style={{ padding: 10, color: "#64748b", fontSize: 11.5, overflowWrap: "anywhere" }}>{row.canonicalUrl || "—"}</td>
-                    <td style={{ padding: 10, color: "#475569", fontSize: 12 }}>
-                      {row.internalLinkMetric ? (
-                        <span>
-                          {row.internalLinkMetric.inboundLinks} / {row.internalLinkMetric.outboundLinks}
-                          {row.status === "published" && !row.noindex && row.internalLinkMetric.inboundLinks === 0 && <span style={{ marginLeft: 6, color: "#b45309", fontWeight: 700 }}>Orphan</span>}
-                        </span>
-                      ) : "Not scanned"}
+                  <tr key={row.key} style={{ borderTop: "1px solid #e2e8f0" }}>
+                    <td style={{ padding: 10 }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedPages.includes(row.key)}
+                        onChange={(event) => {
+                          if (event.target.checked) {
+                            setSelectedPages((current) => [...current, row.key]);
+                            setSelectedPageMeta((curr) => ({ ...curr, [row.key]: { key: row.key, seoPageId: row.seoPageId, destinationId: row.destinationId, title: row.title } }));
+                          } else {
+                            setSelectedPages((current) => current.filter((k) => k !== row.key));
+                          }
+                        }}
+                        aria-label={`Select ${row.title}`}
+                      />
                     </td>
-                    <td style={{ padding: 10, display: "flex", gap: 5 }}><Pill color={row.status === "published" ? "green" : "gray"}>{row.status}</Pill>{row.noindex && <Pill color="amber">noindex</Pill>}</td>
+                    <td style={{ padding: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <Link href={row.path || "/"} target="_blank" style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 700, textDecoration: "none" }}>
+                          {row.title}
+                        </Link>
+                        <Pill color="gray">{row.pageType.replace("_", " ")}</Pill>
+                        {row.editableSource && <Pill color="teal">editable</Pill>}
+                      </div>
+                      <code style={{ display: "block", marginTop: 2, color: "#64748b", fontSize: 11 }}>{row.path}</code>
+                      {row.conflictWarning && (
+                        <div style={{ marginTop: 4, color: "#b45309", fontSize: 11, fontWeight: 600 }}>
+                          ⚠ {row.conflictWarning}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: 10 }}>
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        <Pill color={row.orphanStatus?.tone || "gray"}>{row.orphanStatus?.label || "Unknown"}</Pill>
+                        <Pill color={row.isPublished ? "green" : "gray"}>{row.status}</Pill>
+                        {!row.isIndexable && <Pill color="amber">noindex</Pill>}
+                        {row.isResolvedOrphan && <Pill color="teal">Resolved</Pill>}
+                      </div>
+                    </td>
+                    <td style={{ padding: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          onClick={() => openPageLinkDetails(row, "incoming")}
+                          title="View incoming link details"
+                          style={{
+                            border: "1px solid #cbd5e1",
+                            borderRadius: 6,
+                            padding: "4px 8px",
+                            background: row.inboundLinks === 0 ? "#fef2f2" : "#f8fafc",
+                            color: row.inboundLinks === 0 ? "#b91c1c" : "#0f766e",
+                            fontSize: 11.5,
+                            fontWeight: 750,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {row.inboundLinks} in
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPageLinkDetails(row, "outgoing")}
+                          title={row.sourceWasScanned ? "View outgoing link details" : "Page outgoing HTML has not been scanned yet"}
+                          style={{
+                            border: "1px solid #cbd5e1",
+                            borderRadius: 6,
+                            padding: "4px 8px",
+                            background: row.sourceWasScanned ? "#f8fafc" : "#fffbeb",
+                            color: row.sourceWasScanned ? "#334155" : "#92400e",
+                            fontSize: 11.5,
+                            fontWeight: 750,
+                            cursor: "pointer",
+                          }}
+                        >
+                          {row.sourceWasScanned ? `${row.outboundLinks ?? 0} out` : "Not scanned"}
+                        </button>
+                      </div>
+                      {row.navFooterLinks > 0 && (
+                        <div style={{ marginTop: 3, fontSize: 10.5, color: "#64748b" }}>
+                          +{row.navFooterLinks} {row.hasNavLink ? "Nav" : ""}{row.hasNavLink && row.hasFooterLink ? " & " : ""}{row.hasFooterLink ? "Footer" : ""}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <Pill color={row.priority === "Critical" ? "red" : row.priority === "High" ? "amber" : row.priority === "Medium" ? "blue" : "gray"}>
+                          {row.priority}
+                        </Pill>
+                        <span style={{ fontSize: 11.5, color: "#334155", fontWeight: 650 }}>
+                          {row.availableOpportunities} queued
+                        </span>
+                      </div>
+                      {row.suggestedSourcePages?.length > 0 && (
+                        <div style={{ marginTop: 3, fontSize: 11, color: "#64748b", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          From: {row.suggestedSourcePages.map((s) => s.sourceTitle).join(", ")}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: 10, textAlign: "right" }}>
+                      <button
+                        type="button"
+                        style={{ ...subtleButton, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
+                        disabled={busy || !row.isPublished || !row.isIndexable}
+                        onClick={() =>
+                          runOrphanOpportunityDiscovery({
+                            destinationKeys: [row.key],
+                            title: `Incoming Opportunities → ${row.title}`,
+                          })
+                        }
+                      >
+                        <Sparkles size={13} />Find Incoming Link Opportunities
+                      </button>
+                    </td>
                   </tr>
                 ))}
-                {!pageRows.length && <tr><td colSpan={5} style={{ padding: 25, textAlign: "center", color: "#64748b", fontSize: 13 }}>No pages match these filters.</td></tr>}
+                {!pageRows.length && <tr><td colSpan={6} style={{ padding: 25, textAlign: "center", color: "#64748b", fontSize: 13 }}>No pages match these filters.</td></tr>}
               </tbody>
             </table>
           </div>
@@ -1642,9 +2242,254 @@ export default function InternalLinksManager() {
               <input type="number" min="1" max="100" required value={settingsForm.batchSize} onChange={(event) => setSettingsForm({ ...settingsForm, batchSize: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
               <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Progress is persisted after each batch and can be resumed.</small>
             </label>
+            <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>Low incoming links upper limit
+              <input type="number" min="1" max="10" required value={settingsForm.lowIncomingMax} onChange={(event) => setSettingsForm({ ...settingsForm, lowIncomingMax: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
+              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 2 (pages with 1–{settingsForm.lowIncomingMax} incoming links are Low).</small>
+            </label>
+            <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>Moderately linked upper limit
+              <input type="number" min={Number(settingsForm.lowIncomingMax || 2) + 1} max="30" required value={settingsForm.moderateIncomingMax} onChange={(event) => setSettingsForm({ ...settingsForm, moderateIncomingMax: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
+              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 5 (above {settingsForm.moderateIncomingMax} incoming links is Well-linked).</small>
+            </label>
           </div>
           <button type="submit" style={{ ...primaryButton, marginTop: 18 }} disabled={busy}><Check size={14} />Save settings</button>
         </form>
+      )}
+
+      {linkDetailsModal && (
+        <div role="dialog" aria-modal="true" aria-label="Page incoming and outgoing link details" onClick={() => setLinkDetailsModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1020px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{linkDetailsModal.title}</h2>
+                <code style={{ fontSize: 12, color: "#64748b" }}>{linkDetailsModal.path}</code>
+                {linkDetailsModal.data?.page?.conflictWarning && (
+                  <div style={{ marginTop: 6, color: "#b45309", fontSize: 12, fontWeight: 650 }}>
+                    ⚠ Conflict detected: {linkDetailsModal.data.page.conflictWarning}
+                  </div>
+                )}
+              </div>
+              <button type="button" onClick={() => setLinkDetailsModal(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close link details"><X size={16} /></button>
+            </div>
+
+            {linkDetailsModal.loading ? (
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                <Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Loading link details…
+              </div>
+            ) : (
+              <>
+                <div style={{ display: "flex", gap: 8, marginTop: 14, marginBottom: 14 }}>
+                  <button
+                    type="button"
+                    style={linkDetailsModal.activeTab === "incoming" ? primaryButton : subtleButton}
+                    onClick={() => setLinkDetailsModal((prev) => ({ ...prev, activeTab: "incoming" }))}
+                  >
+                    Incoming Links ({linkDetailsModal.data?.incomingLinks?.length ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    style={linkDetailsModal.activeTab === "outgoing" ? primaryButton : subtleButton}
+                    onClick={() => setLinkDetailsModal((prev) => ({ ...prev, activeTab: "outgoing" }))}
+                  >
+                    Outgoing Links ({linkDetailsModal.data?.outgoingLinks?.length ?? 0})
+                  </button>
+                </div>
+
+                {linkDetailsModal.activeTab === "incoming" && (
+                  <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 8 }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 680 }}>
+                      <thead>
+                        <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
+                          <th style={{ padding: 9 }}>Source page title</th>
+                          <th style={{ padding: 9 }}>Source URL</th>
+                          <th style={{ padding: 9 }}>Anchor text</th>
+                          <th style={{ padding: 9 }}>Content section</th>
+                          <th style={{ padding: 9 }}>Link status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(linkDetailsModal.data?.incomingLinks || []).map((item, idx) => (
+                          <tr key={idx} style={{ borderTop: "1px solid #e2e8f0" }}>
+                            <td style={{ padding: 9, fontWeight: 700, color: "#0f172a" }}>
+                              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                                <span>{item.sourceTitle}</span>
+                                <Pill color={item.linkContext === "contextual" ? "teal" : "amber"}>
+                                  {item.linkContext === "contextual" ? "Contextual" : item.linkContext}
+                                </Pill>
+                              </div>
+                            </td>
+                            <td style={{ padding: 9, color: "#64748b", wordBreak: "break-all" }}>
+                              <a href={item.sourceUrl} target="_blank" rel="noreferrer" style={{ color: "#0f766e" }}>{item.sourceUrl}</a>
+                            </td>
+                            <td style={{ padding: 9, color: "#0f172a" }}>“{item.anchorText}”</td>
+                            <td style={{ padding: 9, color: "#475569" }}>{item.contentSection}</td>
+                            <td style={{ padding: 9 }}>
+                              <Pill color={item.isDuplicateEdge ? "amber" : "green"}>{item.linkStatus}</Pill>
+                            </td>
+                          </tr>
+                        ))}
+                        {!(linkDetailsModal.data?.incomingLinks || []).length && (
+                          <tr><td colSpan={5} style={{ padding: 22, textAlign: "center", color: "#64748b" }}>No incoming links found across scanned sources.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {linkDetailsModal.activeTab === "outgoing" && (
+                  <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 8 }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 680 }}>
+                      <thead>
+                        <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
+                          <th style={{ padding: 9 }}>Destination page title</th>
+                          <th style={{ padding: 9 }}>Destination URL</th>
+                          <th style={{ padding: 9 }}>Anchor text</th>
+                          <th style={{ padding: 9 }}>Content section</th>
+                          <th style={{ padding: 9 }}>Destination HTTP status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(linkDetailsModal.data?.outgoingLinks || []).map((item, idx) => (
+                          <tr key={idx} style={{ borderTop: "1px solid #e2e8f0" }}>
+                            <td style={{ padding: 9, fontWeight: 700, color: "#0f172a" }}>{item.destinationTitle}</td>
+                            <td style={{ padding: 9, color: "#64748b", wordBreak: "break-all" }}>
+                              <a href={item.destinationUrl} target="_blank" rel="noreferrer" style={{ color: "#0f766e" }}>{item.destinationUrl}</a>
+                            </td>
+                            <td style={{ padding: 9, color: "#0f172a" }}>“{item.anchorText}”</td>
+                            <td style={{ padding: 9, color: "#475569" }}>{item.contentSection}</td>
+                            <td style={{ padding: 9 }}>
+                              <Pill color={item.httpStatus && item.httpStatus >= 400 ? "red" : item.validationStatus === "verified" ? "green" : "amber"}>
+                                {item.httpStatus ? `HTTP ${item.httpStatus}` : item.linkStatus}
+                              </Pill>
+                            </td>
+                          </tr>
+                        ))}
+                        {!(linkDetailsModal.data?.outgoingLinks || []).length && (
+                          <tr><td colSpan={5} style={{ padding: 22, textAlign: "center", color: "#64748b" }}>No outgoing links recorded for this page.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {orphanOppsModal && (
+        <div role="dialog" aria-modal="true" aria-label="Incoming link opportunities" onClick={() => !busy && setOrphanOppsModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1150, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1060px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{orphanOppsModal.title}</h2>
+                <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: 12 }}>
+                  Newly created: <strong>{orphanOppsModal.totalCreated}</strong> · Pending editable SEO opportunities: <strong>{orphanOppsModal.suggestions.length}</strong> · Blog paragraph matches: <strong>{orphanOppsModal.blogMatches.length}</strong>
+                </p>
+              </div>
+              <button type="button" onClick={() => !busy && setOrphanOppsModal(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close incoming opportunities"><X size={16} /></button>
+            </div>
+
+            {orphanOppsModal.destinationSummaries?.some((s) => s.conflictWarning || s.skippedReason) && (
+              <div style={{ marginTop: 12, padding: 11, borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", fontSize: 12, color: "#92400e", display: "grid", gap: 4 }}>
+                {orphanOppsModal.destinationSummaries
+                  .filter((s) => s.conflictWarning || s.skippedReason)
+                  .slice(0, 8)
+                  .map((s) => (
+                    <div key={s.key}>
+                      <strong>{s.title}</strong> ({s.path}): {s.conflictWarning || s.skippedReason}
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {orphanOppsModal.suggestions.length > 0 && (
+              <div style={{ marginTop: 16 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                  <h3 style={{ margin: 0, fontSize: 14, color: "#0f172a" }}>Actionable SEO Page Suggestions (Preview &amp; Approve)</h3>
+                  <button
+                    type="button"
+                    style={primaryButton}
+                    disabled={busy}
+                    onClick={async () => {
+                      const ids = orphanOppsModal.suggestions.map((s) => s.id);
+                      if (!ids.length) return;
+                      setBusy(true);
+                      try {
+                        for (let i = 0; i < ids.length; i += 20) {
+                          await request(`${API}/suggestions/bulk`, {
+                            method: "POST",
+                            body: JSON.stringify({ action: "approve", ids: ids.slice(i, i + 20) }),
+                          });
+                        }
+                        notify(`Approved incoming suggestions for selected opportunities.`);
+                        setOrphanOppsModal(null);
+                        await Promise.all([loadDashboard(), loadPages(), loadSuggestions()]);
+                      } catch (reason) {
+                        notify(reason.message, true);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <CheckCheck size={14} />Approve All ({orphanOppsModal.suggestions.length})
+                  </button>
+                </div>
+                <div style={{ display: "grid", gap: 9 }}>
+                  {orphanOppsModal.suggestions.map((sug) => (
+                    <div key={sug.id} style={{ padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <Pill>{Math.round((sug.relevance || 0) * 100)}% relevance</Pill>
+                          <span style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>{sug.sourcePage?.h1Title} → {sug.destination?.title || sug.targetPage?.h1Title}</span>
+                        </div>
+                        <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>
+                          Anchor: “<strong>{sug.anchorText}</strong>” · Matched phrase: <code>{sug.matchedPhrase}</code>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button type="button" style={subtleButton} onClick={() => openPreview(sug.id)}><FileText size={13} />Preview</button>
+                        <button type="button" style={primaryButton} disabled={busy} onClick={() => suggestionAction(sug.id, "approve")}><Check size={13} />Approve</button>
+                        <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(sug.id, "reject")}><X size={13} />Reject</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {orphanOppsModal.blogMatches.length > 0 && (
+              <div style={{ marginTop: 18 }}>
+                <h3 style={{ margin: "0 0 8px", fontSize: 14, color: "#0f172a" }}>Published Blog Paragraph Opportunities (Review &amp; Edit Blog)</h3>
+                <div style={{ display: "grid", gap: 8 }}>
+                  {orphanOppsModal.blogMatches.map((bm, i) => (
+                    <div key={`${bm.postId}-${i}`} style={{ padding: 12, border: "1px solid #cbd5e1", borderRadius: 8, background: "#f8fafc" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
+                          Blog: {bm.blogTitle} → {bm.destinationTitle}
+                        </div>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <Pill>{Math.round((bm.relevance || 0) * 100)}% relevance</Pill>
+                          <Link href={`/admin/blog/${bm.postId}/edit`} target="_blank" style={{ ...subtleButton, textDecoration: "none" }}>
+                            Edit Blog Post
+                          </Link>
+                        </div>
+                      </div>
+                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#475569" }}>
+                        Section: <strong>{bm.sectionName}</strong> · Suggested anchor: “<strong>{bm.anchorText}</strong>”
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {!orphanOppsModal.suggestions.length && !orphanOppsModal.blogMatches.length && (
+              <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                No new matching paragraphs were found in currently scanned published SEO pages or blogs (or matching sources already link to this page). Add keyword mappings in the Keyword Mappings tab to widen anchor variations.
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {preview && (

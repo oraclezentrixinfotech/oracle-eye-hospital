@@ -7,6 +7,7 @@ import {
   getInternalLinkPreview,
 } from "@/lib/internalLinkingService";
 import { resolveRuleDestinationInput } from "@/lib/internalLinkingDestinations";
+import { invalidateOrphanDirectoryCache } from "@/lib/internalLinkingOrphans";
 import { handleInternalLinkApiError, sanitizeErrorMessage } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
@@ -50,7 +51,9 @@ export async function PATCH(request, { params }) {
     if (!current) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
     if (current.status !== "pending") return NextResponse.json({ error: "Only pending suggestions can be edited or rejected." }, { status: 409 });
     if (body.status === "rejected") {
-      return NextResponse.json(await prisma.internalLinkSuggestion.update({ where: { id }, data: { status: "rejected" }, include: SUGGESTION_INCLUDE }));
+      const updatedRejected = await prisma.internalLinkSuggestion.update({ where: { id }, data: { status: "rejected" }, include: SUGGESTION_INCLUDE });
+      invalidateOrphanDirectoryCache();
+      return NextResponse.json(updatedRejected);
     }
 
     const matchedPhrase = body.matchedPhrase === undefined ? current.matchedPhrase : String(body.matchedPhrase || "").trim();
@@ -193,6 +196,7 @@ export async function DELETE(request, { params }) {
       return NextResponse.json({ error: "Applied links must be removed from the page editor or rolled back from history." }, { status: 409 });
     }
     await prisma.internalLinkSuggestion.delete({ where: { id } });
+    invalidateOrphanDirectoryCache();
     return NextResponse.json({ ok: true });
   } catch (error) {
     return handleInternalLinkApiError(`DELETE /api/admin/internal-links/suggestions/${id}`, error, "Failed to remove suggestion.");

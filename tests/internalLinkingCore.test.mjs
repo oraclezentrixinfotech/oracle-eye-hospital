@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { load } from "cheerio";
 import {
   canonicalTarget,
+  classifyOrphanStatus,
+  cleanTitleForMatching,
+  extractPageScanSnapshot,
+  extractRenderedHtmlLinks,
+  findBestReverseMatchInSnapshot,
   findPhraseInHtml,
   generateSuggestions,
   getAnchorLocations,
@@ -11,6 +16,8 @@ import {
   isKnownRedirect,
   isKnownStaticPath,
   normalizeInternalPath,
+  phrasesForDestination,
+  scoreContentRelevance,
   setHtmlAtLocation,
 } from "../src/lib/internalLinkingCore.mjs";
 
@@ -94,4 +101,96 @@ test("content locations can be previewed and updated without replacing other sec
   assert.equal(updated.sections[0].content, "<p>First section.</p>");
   assert.equal(updated.sections[1].content, "<p>Linked second section.</p>");
   assert.equal(getAnchorLocations(updated).length, 0);
+});
+
+test("orphan classification distinguishes contextual orphans, coverage levels, nav-only, low, moderate, and well-linked pages", () => {
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 0, navFooterLinks: 0, scanCoverageComplete: true, coveragePercent: 100, category: "service" }).label,
+    "Confirmed Orphan"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 0, navFooterLinks: 0, scanCoverageComplete: false, coveragePercent: 50, category: "service" }).label,
+    "Potential Orphan (Partial scan)"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 0, navFooterLinks: 0, scanCoverageComplete: false, coveragePercent: 15, category: "service" }).label,
+    "Insufficient scan coverage"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 0, navFooterLinks: 1, scanCoverageComplete: true, coveragePercent: 100 }).label,
+    "0 contextual (Nav/Footer only)"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 2, lowIncomingMax: 2, moderateIncomingMax: 5 }).code,
+    "low"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 4, lowIncomingMax: 2, moderateIncomingMax: 5 }).code,
+    "moderate"
+  );
+  assert.equal(
+    classifyOrphanStatus({ inboundLinks: 6, lowIncomingMax: 2, moderateIncomingMax: 5 }).code,
+    "well_linked"
+  );
+  assert.equal(classifyOrphanStatus({ isPublished: false, inboundLinks: 0 }).code, "unpublished");
+});
+
+test("rendered HTML link extractor separates nav/footer from contextual links and normalizes/deduplicates targets", () => {
+  const html = `
+    <html>
+      <head>
+        <title>Cataract Surgery | Oracle Eye Hospital</title>
+        <link rel="canonical" href="https://www.oracleeyehospital.com/cataract-service/" />
+      </head>
+      <body>
+        <header><nav><a href="/overview">About</a><a href="/blog">Blog</a></nav></header>
+        <main>
+          <section>
+            <h2>Modern Eye Care</h2>
+            <p>
+              Learn about <a href="/glaucoma-service/">glaucoma service</a>,
+              duplicate <a href="https://oracleeyehospital.com/glaucoma-service">glaucoma care</a>,
+              relative <a href="dry-eyes-clinic">dry eyes</a>,
+              self <a href="/cataract-service">cataract</a>,
+              and external <a href="https://example.com/other">external</a>.
+            </p>
+          </section>
+        </main>
+        <footer class="site-footer"><a href="/contact-us">Contact</a></footer>
+      </body>
+    </html>
+  `;
+  const extracted = extractRenderedHtmlLinks(html, "https://www.oracleeyehospital.com/cataract-service", origin);
+  assert.equal(extracted.resolvedCanonical, "https://www.oracleeyehospital.com/cataract-service");
+  assert.deepEqual(extracted.navOutPaths, ["/overview", "/blog"]);
+  assert.deepEqual(extracted.footerOutPaths, ["/contact-us"]);
+  assert.equal(extracted.rawContextualCount, 3); // self-link and external excluded
+  assert.deepEqual(
+    extracted.contextualOut.map((c) => c.targetPath),
+    ["/glaucoma-service", "/dry-eyes-clinic"]
+  );
+  assert.equal(extracted.contextualOut[0].section, "Modern Eye Care");
+});
+
+test("reverse opportunity phrases and relevance matching find contextual paragraph opportunities", () => {
+  const dest = {
+    title: "Cataract Surgery in Moradabad | Oracle Eye Hospital",
+    slug: "cataract-surgery-in-moradabad",
+    keywords: "phaco surgery, blade-free cataract",
+  };
+  assert.equal(cleanTitleForMatching(dest.title), "Cataract Surgery in Moradabad");
+  const phrases = phrasesForDestination(dest, [{ id: 12, active: true, keyword: "cataract surgery", anchorVariations: [] }]);
+  const source = seoPage({
+    id: 99,
+    slug: "eye-care-guide",
+    h1Title: "Complete Eye Care & Phaco Guide",
+    keywords: "cataract, vision care",
+    sections: [{ id: "intro", content: "<p>Patients benefit from modern cataract surgery in Moradabad with quick recovery.</p>" }],
+  });
+  const snap = extractPageScanSnapshot(source, origin);
+  const match = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrases);
+  assert.ok(match);
+  assert.equal(match.matchedPhrase.toLowerCase(), "cataract surgery in moradabad");
+  const score = scoreContentRelevance(dest, source, match.matchedPhrase, { baseRelevance: match.relevance });
+  assert.ok(score >= 0.85 && score <= 0.99);
 });

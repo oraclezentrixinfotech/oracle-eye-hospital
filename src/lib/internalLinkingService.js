@@ -17,6 +17,7 @@ import {
   transformHtmlWithLink,
 } from "./internalLinkingCore.mjs";
 import { resolveRuleDestinationInput } from "./internalLinkingDestinations.js";
+import { invalidateOrphanDirectoryCache } from "./internalLinkingOrphans.js";
 
 const TX_OPTIONS = { maxWait: 10000, timeout: 30000 };
 
@@ -378,8 +379,8 @@ async function refreshPageMetrics(tx) {
   await tx.$executeRaw`
     INSERT INTO internal_link_page_metrics (page_id, inbound_links, outbound_links, last_scanned_at)
     SELECT p.id,
-      (SELECT COUNT(*)::INTEGER FROM internal_link_edges e WHERE e.target_page_id = p.id),
-      (SELECT COUNT(*)::INTEGER FROM internal_link_edges e WHERE e.source_page_id = p.id),
+      (SELECT COUNT(DISTINCT e.source_page_id)::INTEGER FROM internal_link_edges e WHERE e.target_page_id = p.id AND e.source_page_id <> p.id),
+      (SELECT COUNT(DISTINCT COALESCE(e.destination_id::text, e.target_page_id::text, e.href))::INTEGER FROM internal_link_edges e WHERE e.source_page_id = p.id AND (e.target_page_id IS NULL OR e.target_page_id <> p.id)),
       CURRENT_TIMESTAMP
     FROM seo_pages p
     WHERE p.status = 'published' AND p.noindex = false
@@ -424,11 +425,13 @@ export async function scanSeoPageForInternalLinks(sourcePageId) {
   // Run HTML parsing & keyword matching completely outside database transaction
   const analyses = analyzeSourcesOutsideTransaction([source], pages, destinations, rules, settings, null);
 
-  return prisma.$transaction(async (tx) => {
+  const txResult = await prisma.$transaction(async (tx) => {
     const result = await persistAnalyzedBatchInTransaction(tx, analyses, null);
     await refreshMetricsIfFullScanExists(tx);
     return result;
   }, TX_OPTIONS);
+  invalidateOrphanDirectoryCache();
+  return txResult;
 }
 
 export async function createInternalLinkScan({ pageIds = null, automatic = false, queued = false } = {}) {
@@ -526,7 +529,7 @@ export async function processInternalLinkScanBatch(scanId) {
     // Run CPU-intensive HTML parsing, keyword matching & edge checks completely outside the DB transaction
     const pageAnalyses = analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, settings, scan.id);
 
-    return await prisma.$transaction(async (tx) => {
+    const txResult = await prisma.$transaction(async (tx) => {
       const batch = await persistAnalyzedBatchInTransaction(tx, pageAnalyses, scan.id);
       if (isComplete && scan.isFull) await refreshPageMetrics(tx);
       const updated = await tx.internalLinkScan.update({
@@ -543,6 +546,8 @@ export async function processInternalLinkScanBatch(scanId) {
         batch,
       };
     }, TX_OPTIONS);
+    invalidateOrphanDirectoryCache();
+    return txResult;
   } catch (error) {
     console.error(`processInternalLinkScanBatch(${scanId}) error:`, {
       code: error?.code || null,
@@ -786,7 +791,7 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
   if (!ids.length || ids.length > 100) throw new Error("Select between 1 and 100 suggestions.");
   const settings = await getInternalLinkSettings();
 
-  return prisma.$transaction(async (tx) => {
+  const txResult = await prisma.$transaction(async (tx) => {
     const suggestions = await tx.internalLinkSuggestion.findMany({
       where: { id: { in: ids }, status: { in: ["pending", "approved"] } },
       orderBy: [{ relevance: "desc" }, { id: "asc" }],
@@ -915,10 +920,12 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
     }
     return { results, changedPages };
   }, TX_OPTIONS);
+  invalidateOrphanDirectoryCache();
+  return txResult;
 }
 
 export async function rollbackInternalLinkAudit(auditId) {
-  return prisma.$transaction(async (tx) => {
+  const rollbackResult = await prisma.$transaction(async (tx) => {
     const audit = await tx.internalLinkAudit.findUnique({ where: { id: auditId } });
     if (!audit) throw new Error("Audit record not found.");
     if (audit.rolledBackAt) throw new Error("This change has already been rolled back.");
@@ -961,4 +968,6 @@ export async function rollbackInternalLinkAudit(auditId) {
     await refreshMetricsIfFullScanExists(tx);
     return { id: audit.id, pageId: page.id, slug: page.slug };
   }, TX_OPTIONS);
+  invalidateOrphanDirectoryCache();
+  return rollbackResult;
 }

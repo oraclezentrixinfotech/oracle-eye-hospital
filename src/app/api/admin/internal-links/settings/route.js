@@ -2,16 +2,24 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { getInternalLinkSettings } from "@/lib/internalLinkingService";
+import { getOrphanThresholdSettings, saveOrphanThresholdSettings } from "@/lib/internalLinkingOrphans";
+import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   if (!isAdmin()) return unauthorized();
   try {
-    return NextResponse.json(await getInternalLinkSettings());
+    const [settings, thresholds] = await Promise.all([
+      getInternalLinkSettings(),
+      getOrphanThresholdSettings(),
+    ]);
+    return NextResponse.json({
+      ...settings,
+      ...thresholds,
+    });
   } catch (error) {
-    console.error("GET /api/admin/internal-links/settings error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to load linking settings." }, { status: 500 });
+    return handleInternalLinkApiError("GET /api/admin/internal-links/settings", error, "Failed to load linking settings.");
   }
 }
 
@@ -25,6 +33,9 @@ export async function PUT(request) {
     const maxLinksPerPage = Number(body.maxLinksPerPage);
     const relevanceThreshold = Number(body.relevanceThreshold);
     const batchSize = Number(body.batchSize);
+    const lowIncomingMax = body.lowIncomingMax === undefined ? 2 : Number(body.lowIncomingMax);
+    const moderateIncomingMax = body.moderateIncomingMax === undefined ? 5 : Number(body.moderateIncomingMax);
+
     if (!Number.isInteger(maxLinksPerPage) || maxLinksPerPage < 1 || maxLinksPerPage > 30) {
       return NextResponse.json({ error: "Maximum links per page must be from 1 to 30." }, { status: 400 });
     }
@@ -34,15 +45,28 @@ export async function PUT(request) {
     if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100) {
       return NextResponse.json({ error: "Scan batch size must be from 1 to 100." }, { status: 400 });
     }
-    const settings = await prisma.internalLinkSettings.upsert({
-      where: { id: 1 },
-      update: { maxLinksPerPage, relevanceThreshold, batchSize },
-      create: { id: 1, maxLinksPerPage, relevanceThreshold, batchSize },
+    if (!Number.isInteger(lowIncomingMax) || lowIncomingMax < 1 || lowIncomingMax > 10) {
+      return NextResponse.json({ error: "Low incoming link max must be between 1 and 10." }, { status: 400 });
+    }
+    if (!Number.isInteger(moderateIncomingMax) || moderateIncomingMax <= lowIncomingMax || moderateIncomingMax > 30) {
+      return NextResponse.json({ error: "Moderately linked max must be greater than low limit and at most 30." }, { status: 400 });
+    }
+
+    const [settings, thresholds] = await Promise.all([
+      prisma.internalLinkSettings.upsert({
+        where: { id: 1 },
+        update: { maxLinksPerPage, relevanceThreshold, batchSize },
+        create: { id: 1, maxLinksPerPage, relevanceThreshold, batchSize },
+      }),
+      saveOrphanThresholdSettings({ lowIncomingMax, moderateIncomingMax }),
+    ]);
+
+    return NextResponse.json({
+      ...settings,
+      ...thresholds,
     });
-    return NextResponse.json(settings);
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
-    console.error("PUT /api/admin/internal-links/settings error:", error?.message || error);
-    return NextResponse.json({ error: "Failed to save linking settings." }, { status: 500 });
+    return handleInternalLinkApiError("PUT /api/admin/internal-links/settings", error, "Failed to save linking settings.");
   }
 }

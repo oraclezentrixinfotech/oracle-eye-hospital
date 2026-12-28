@@ -666,3 +666,316 @@ export function generateSuggestions(source, targets, rules, options = {}) {
   return accepted;
 }
 
+const OPHTHALMOLOGY_SYNONYM_GROUPS = [
+  {
+    trigger: /\bcataract\b|\bphaco\b/i,
+    phrases: ["cataract surgery", "phacoemulsification", "cataract operation", "blade-free cataract surgery"],
+  },
+  {
+    trigger: /\bglaucoma\b/i,
+    phrases: ["glaucoma treatment", "glaucoma care", "optic nerve care", "eye pressure treatment"],
+  },
+  {
+    trigger: /\bdry[\s-]*eyes?\b/i,
+    phrases: ["dry eye treatment", "dry eyes clinic", "dry eye syndrome", "dry eyes"],
+  },
+  {
+    trigger: /\blasik\b|\bcornea\b|\brefractive\b/i,
+    phrases: ["LASIK eye surgery", "cornea treatment", "refractive surgery", "laser vision correction"],
+  },
+  {
+    trigger: /\bretina\b|\bvitreoretinal\b|\bdiabetic\b/i,
+    phrases: ["retina specialist", "retinal treatment", "vitreoretinal service", "diabetic retinopathy"],
+  },
+  {
+    trigger: /\bpediatric\b|\bsquint\b|\bchild\b/i,
+    phrases: ["pediatric eye care", "child eye specialist", "squint surgery", "squint treatment"],
+  },
+  {
+    trigger: /\bmyopia\b/i,
+    phrases: ["myopia clinic", "myopia control", "nearsightedness treatment"],
+  },
+  {
+    trigger: /\borthoptics\b/i,
+    phrases: ["orthoptics service", "binocular vision care", "vision therapy"],
+  },
+  {
+    trigger: /\bcontact[\s-]*lens\b/i,
+    phrases: ["contact lens service", "contact lenses"],
+  },
+  {
+    trigger: /\bcomputer[\s-]*vision\b/i,
+    phrases: ["computer vision syndrome", "digital eye strain"],
+  },
+];
+
+const STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "that", "this", "your", "best", "near", "hospital", "oracle", "eye", "care",
+]);
+
+export function cleanTitleForMatching(rawTitle) {
+  return String(rawTitle || "")
+    .replace(/\s*[|\-–—]\s*Oracle Eye Hospital.*$/i, "")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function tokenizeKeywords(text) {
+  return String(text || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/i)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+}
+
+export function phrasesForDestination(destination, rules = [], { includeSynonyms = true } = {}) {
+  const phrases = [];
+  for (const rule of rules || []) {
+    if (!rule?.active) continue;
+    const values = [rule.keyword, ...(Array.isArray(rule.anchorVariations) ? rule.anchorVariations : [])];
+    for (const phrase of values) {
+      const cleaned = String(phrase || "").trim().replace(/\s+/g, " ");
+      if (cleaned.length >= 3) {
+        phrases.push({ phrase: cleaned, baseRelevance: 0.96, ruleId: rule.id, isRuleMatch: true });
+      }
+    }
+  }
+
+  const cleanTitle = cleanTitleForMatching(destination?.title || destination?.h1Title || "");
+  if (cleanTitle && cleanTitle.split(/\s+/).length >= 2) {
+    phrases.push({ phrase: cleanTitle, baseRelevance: 0.92, ruleId: null, isRuleMatch: false });
+    const withoutCity = cleanTitle.replace(/\s+in\s+[a-z\s]+$/i, "").trim();
+    if (withoutCity && withoutCity !== cleanTitle && withoutCity.split(/\s+/).length >= 2) {
+      phrases.push({ phrase: withoutCity, baseRelevance: 0.84, ruleId: null, isRuleMatch: false });
+    }
+  }
+
+  const keywords = String(destination?.keywords || "")
+    .split(/[,;\n]+/)
+    .map((p) => p.trim().replace(/\s+/g, " "))
+    .filter((p) => p.length >= 4 && p.split(/\s+/).length <= 8);
+  for (const phrase of keywords) {
+    phrases.push({ phrase, baseRelevance: 0.8, ruleId: null, isRuleMatch: false });
+  }
+
+  if (includeSynonyms) {
+    const contextText = `${cleanTitle} ${destination?.slug || ""} ${destination?.keywords || ""}`;
+    for (const group of OPHTHALMOLOGY_SYNONYM_GROUPS) {
+      if (group.trigger.test(contextText)) {
+        for (const syn of group.phrases) {
+          phrases.push({ phrase: syn, baseRelevance: 0.72, ruleId: null, isRuleMatch: false });
+        }
+      }
+    }
+  }
+
+  const seen = new Set();
+  return phrases
+    .sort((a, b) => b.phrase.length - a.phrase.length || b.baseRelevance - a.baseRelevance)
+    .filter((entry) => {
+      const key = entry.phrase.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+export function scoreContentRelevance(destination, source, matchedPhrase, { baseRelevance = 0.78, isRuleMatch = false } = {}) {
+  const destTokens = new Set(tokenizeKeywords(`${destination?.title || ""} ${destination?.keywords || ""}`));
+  const sourceTokens = new Set(tokenizeKeywords(`${source?.h1Title || source?.title || ""} ${source?.keywords || ""}`));
+  let overlapCount = 0;
+  for (const token of destTokens) {
+    if (sourceTokens.has(token)) overlapCount += 1;
+  }
+  const overlapBoost = Math.min(0.06, overlapCount * 0.02);
+  const lengthBoost = matchedPhrase.split(/\s+/).length >= 3 ? 0.02 : 0;
+  const raw = (isRuleMatch ? Math.max(0.9, baseRelevance) : baseRelevance) + overlapBoost + lengthBoost;
+  return Number(Math.min(0.99, Math.max(0.55, raw)).toFixed(2));
+}
+
+export function classifyOrphanStatus({
+  inboundLinks = 0,
+  navFooterLinks = 0,
+  isPublished = true,
+  isIndexable = true,
+  isEligible = true,
+  scanCoverageComplete = false,
+  coveragePercent = null,
+  lowIncomingMax = 2,
+  moderateIncomingMax = 5,
+  category = "other",
+} = {}) {
+  if (!isPublished) {
+    return {
+      code: "unpublished",
+      label: "Draft / Unpublished",
+      tone: "gray",
+      priority: "Low",
+    };
+  }
+  if (!isIndexable || !isEligible) {
+    return {
+      code: "ineligible",
+      label: !isIndexable ? "Noindex" : "Excluded",
+      tone: "gray",
+      priority: "Low",
+    };
+  }
+  const pct = typeof coveragePercent === "number" ? coveragePercent : (scanCoverageComplete ? 100 : 0);
+  const isConfirmed = Boolean(scanCoverageComplete || pct >= 95);
+  const isInsufficient = pct < 25;
+
+  const count = Math.max(0, Number(inboundLinks) || 0);
+  if (count === 0) {
+    const highValue = ["service", "seo_page", "location", "homepage"].includes(category);
+    if (navFooterLinks > 0) {
+      return {
+        code: "nav_only",
+        label: isConfirmed
+          ? "0 contextual (Nav/Footer only)"
+          : isInsufficient
+          ? "Insufficient coverage (Nav/Footer)"
+          : "0 contextual (Partial scan + Nav)",
+        tone: "amber",
+        priority: highValue ? "High" : "Medium",
+      };
+    }
+    return {
+      code: "orphan",
+      label: isConfirmed
+        ? "Confirmed Orphan"
+        : isInsufficient
+        ? "Insufficient scan coverage"
+        : "Potential Orphan (Partial scan)",
+      tone: isInsufficient ? "amber" : "red",
+      priority: highValue ? "Critical" : "High",
+    };
+  }
+  if (count <= lowIncomingMax) {
+    return {
+      code: "low",
+      label: "Low incoming links",
+      tone: "amber",
+      priority: "Medium",
+    };
+  }
+  if (count <= moderateIncomingMax) {
+    return {
+      code: "moderate",
+      label: "Moderately linked",
+      tone: "blue",
+      priority: "Low",
+    };
+  }
+  return {
+    code: "well_linked",
+    label: "Well-linked",
+    tone: "green",
+    priority: "Low",
+  };
+}
+
+export function extractRenderedHtmlLinks(html, pageUrl, siteOrigin = "https://www.oracleeyehospital.com") {
+  const $ = load(String(html || ""));
+  const title = $("title").first().text().trim().slice(0, 390);
+  const robotsContent = $('meta[name="robots"]').attr("content") || "";
+  const isNoindex = /\bnoindex\b/i.test(robotsContent);
+
+  let sourcePath = normalizeInternalPath(pageUrl, siteOrigin) || "/";
+  let resolvedCanonical = null;
+  const canonicalAttr = $('link[rel="canonical"]').attr("href");
+  if (canonicalAttr) {
+    try {
+      const absCanon = new URL(canonicalAttr.trim(), pageUrl).toString();
+      const canonPath = normalizeInternalPath(absCanon, siteOrigin);
+      if (canonPath) {
+        resolvedCanonical = canonPath === "/" ? siteOrigin : `${siteOrigin}${canonPath}`;
+      }
+    } catch {
+      // ignore invalid canonical tag
+    }
+  }
+
+  // Remove executable / non-link containers
+  $("script, style, noscript, template").remove();
+
+  const contextualMap = new Map();
+  const navSet = new Set();
+  const footerSet = new Set();
+  let rawContextualCount = 0;
+
+  $("a[href]").each((_, element) => {
+    const $el = $(element);
+    const rawHref = String($el.attr("href") || "").trim();
+    if (!rawHref || rawHref.startsWith("#") || /^(mailto:|tel:|sms:|javascript:|data:)/i.test(rawHref)) {
+      return;
+    }
+
+    let resolvedUrl;
+    try {
+      resolvedUrl = new URL(rawHref, pageUrl).toString();
+    } catch {
+      return;
+    }
+    const targetPath = normalizeInternalPath(resolvedUrl, siteOrigin);
+    if (!targetPath || targetPath === sourcePath) return; // exclude external links & self-links
+    if (/\.(?:avif|bmp|css|docx?|eot|gif|ico|jpe?g|js|json|map|mp3|mp4|otf|pdf|png|svg|tiff?|ttf|txt|webm|webp|woff2?|xlsx?|xml|zip)$/i.test(targetPath)) {
+      return;
+    }
+
+    const isFooter =
+      $el.closest('footer, .site-footer, .footer-top, .footer-bottom, [role="contentinfo"]').length > 0;
+    const isNav =
+      !isFooter &&
+      $el.closest('header, nav, .site-header, .main-bar, [role="navigation"], [role="banner"], .breadcrumb, [aria-label*="breadcrumb" i]').length > 0;
+
+    if (isFooter) {
+      footerSet.add(targetPath);
+      return;
+    }
+    if (isNav) {
+      navSet.add(targetPath);
+      return;
+    }
+
+    rawContextualCount += 1;
+    if (!contextualMap.has(targetPath)) {
+      const anchorText = $el.text().replace(/\s+/g, " ").trim().slice(0, 160) || targetPath;
+      const sectionHeading = $el
+        .closest("section, article, .seo-section, .card, div")
+        .find("h1, h2, h3, h4")
+        .first()
+        .text()
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 100);
+      const isRelatedWidget = $el.closest('[aria-label="Related eye care pages"]').length > 0;
+      contextualMap.set(targetPath, {
+        targetPath,
+        anchorText,
+        section: isRelatedWidget ? "Related Links Widget" : sectionHeading || "Page Body Content",
+      });
+    }
+  });
+
+  return {
+    title,
+    isNoindex,
+    resolvedCanonical,
+    contextualOut: Array.from(contextualMap.values()),
+    rawContextualCount,
+    navOutPaths: Array.from(navSet),
+    footerOutPaths: Array.from(footerSet),
+  };
+}
+
+export function findBestReverseMatchInSnapshot(blockSnapshots, phrases) {
+  return findBestPhraseInSnapshot(blockSnapshots, phrases.map((p) => ({
+    phrase: p.phrase,
+    relevance: p.baseRelevance,
+    ruleId: p.ruleId ?? null,
+    isRuleMatch: Boolean(p.isRuleMatch),
+  })));
+}
+
+

@@ -7,6 +7,7 @@ import { SITE_URL } from "@/lib/siteUrl";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
 
 import { sanitizeErrorMessage, handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
+import { buildSitewideLinkDirectory } from "@/lib/internalLinkingOrphans";
 
 export const dynamic = "force-dynamic";
 
@@ -40,6 +41,7 @@ export async function GET() {
       latestScans,
       settings,
       activeRules,
+      orphanDir,
     ] = await Promise.all([
       prisma.seoPage.count({ where: { status: "published" } }),
       prisma.seoPage.findMany({
@@ -68,6 +70,7 @@ export async function GET() {
       }),
       getInternalLinkSettings(),
       prisma.internalLinkRule.count({ where: { active: true } }),
+      buildSitewideLinkDirectory(),
     ]);
     const indexablePages = indexablePageRows.filter((page) => canonicalTarget(page, SITE_URL)).length;
     return NextResponse.json({
@@ -80,12 +83,15 @@ export async function GET() {
         invalidDestinations,
         sitemapDiscovered: settings?.lastSyncStats?.totalDiscovered ?? totalDestinations,
         internalLinks,
-        orphanPages: completedFullScan ? Math.max(0, indexablePages - inboundTargets.length) : 0,
-        scannedPages: completedFullScan ? indexablePages : 0,
+        orphanPages: completedFullScan ? Math.max(0, indexablePages - inboundTargets.length) : orphanDir.stats.totalOrphanPages,
+        scannedPages: completedFullScan ? indexablePages : orphanDir.scanCoverage.seoPagesScanned,
         brokenLinks,
         opportunities: pendingSuggestions,
         activeRules,
       },
+      orphanStats: orphanDir.stats,
+      orphanThresholds: orphanDir.thresholds,
+      scanCoverage: orphanDir.scanCoverage,
       settings,
       scans: latestScans,
     });
