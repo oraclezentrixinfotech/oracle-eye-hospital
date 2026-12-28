@@ -88,6 +88,7 @@ export async function GET() {
     ] = await Promise.all([
       prisma.internalLinkEdge.count(),
       prisma.internalLinkSuggestion.count({ where: { status: "pending" } }),
+      prisma.internalLinkSuggestion.count({ where: { status: "needs_review" } }),
       prisma.internalLinkIssue.count({ where: { status: "open" } }),
       prisma.internalLinkRule.count({ where: { active: true } }),
       prisma.internalLinkScan.findFirst({
