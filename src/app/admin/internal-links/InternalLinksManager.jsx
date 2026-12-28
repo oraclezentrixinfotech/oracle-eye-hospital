@@ -509,6 +509,7 @@ function DestinationSelector({
 export default function InternalLinksManager() {
   const [tab, setTab] = useState("overview");
   const [dashboard, setDashboard] = useState(null);
+  const [dashboardError, setDashboardError] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -571,24 +572,30 @@ export default function InternalLinksManager() {
   });
 
   const loadDashboard = useCallback(async () => {
-    const data = await request(`${API}/dashboard`);
-    setDashboard(data);
-    setSettingsForm({
-      maxLinksPerPage: data.settings.maxLinksPerPage,
-      relevanceThreshold: data.settings.relevanceThreshold,
-      batchSize: data.settings.batchSize,
-      lowIncomingMax: data.orphanThresholds?.lowIncomingMax ?? 2,
-      moderateIncomingMax: data.orphanThresholds?.moderateIncomingMax ?? 5,
-    });
-    if (data.orphanStats) setPageOrphanStats(data.orphanStats);
-    if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
-    if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
-    setActiveScan((current) => current ||
-      data.scans?.find((scan) => scan.status === "running") ||
-      data.scans?.find((scan) => scan.status === "queued") ||
-      null
-    );
-    return data;
+    try {
+      const data = await request(`${API}/dashboard`);
+      setDashboard(data);
+      setDashboardError("");
+      setSettingsForm({
+        maxLinksPerPage: data.settings.maxLinksPerPage,
+        relevanceThreshold: data.settings.relevanceThreshold,
+        batchSize: data.settings.batchSize,
+        lowIncomingMax: data.orphanThresholds?.lowIncomingMax ?? 2,
+        moderateIncomingMax: data.orphanThresholds?.moderateIncomingMax ?? 5,
+      });
+      if (data.orphanStats) setPageOrphanStats(data.orphanStats);
+      if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
+      if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
+      setActiveScan((current) => current ||
+        data.scans?.find((scan) => scan.status === "running") ||
+        data.scans?.find((scan) => scan.status === "queued") ||
+        null
+      );
+      return data;
+    } catch (err) {
+      setDashboardError(err?.message || "Failed to load dashboard statistics.");
+      throw err;
+    }
   }, []);
 
   const loadPages = useCallback(async () => {
@@ -1368,21 +1375,26 @@ export default function InternalLinksManager() {
     : 0;
 
   const statCards = useMemo(() => {
+    const hasData = Boolean(dashboard?.stats);
     const stats = dashboard?.stats || {};
     return [
       {
         label: "Verified destinations",
-        value: stats.eligibleDestinations ?? stats.publishedPages,
-        detail: `${stats.publishedPages ?? 0} editable DB SEO pages · ${stats.indexablePages ?? 0} indexable`,
+        value: hasData ? (stats.eligibleDestinations ?? stats.publishedPages) : "—",
+        detail: hasData
+          ? `${stats.publishedPages ?? 0} editable DB SEO pages · ${stats.indexablePages ?? 0} indexable`
+          : dashboardError
+          ? "Statistics unavailable"
+          : "Loading registry stats…",
         icon: Globe,
         tone: "teal",
       },
-      { label: "Internal links", value: stats.internalLinks, detail: "Canonical links found in scans", icon: Link2, tone: "blue" },
-      { label: "Orphan pages", value: stats.scannedPages ? stats.orphanPages : "—", detail: stats.scannedPages ? `${stats.scannedPages} pages analyzed` : "Run a scan to calculate", icon: MapPin, tone: "amber" },
-      { label: "Broken links", value: stats.brokenLinks, detail: "Open SEO destination issues", icon: AlertTriangle, tone: "red" },
-      { label: "Opportunities", value: stats.opportunities, detail: "Pending linking suggestions", icon: Sparkles, tone: "violet" },
+      { label: "Internal links", value: hasData ? stats.internalLinks : "—", detail: hasData ? "Canonical links found in scans" : "Statistics unavailable", icon: Link2, tone: "blue" },
+      { label: "Orphan pages", value: hasData && stats.scannedPages ? stats.orphanPages : "—", detail: hasData && stats.scannedPages ? `${stats.scannedPages} pages analyzed` : hasData ? "Run a scan to calculate" : "Statistics unavailable", icon: MapPin, tone: "amber" },
+      { label: "Broken links", value: hasData ? stats.brokenLinks : "—", detail: hasData ? "Open SEO destination issues" : "Statistics unavailable", icon: AlertTriangle, tone: "red" },
+      { label: "Opportunities", value: hasData ? stats.opportunities : "—", detail: hasData ? "Pending linking suggestions" : "Statistics unavailable", icon: Sparkles, tone: "violet" },
     ];
-  }, [dashboard]);
+  }, [dashboard, dashboardError]);
 
   return (
     <main style={{ maxWidth: 1440, margin: "0 auto", padding: "18px 20px 44px" }}>
@@ -1434,6 +1446,17 @@ export default function InternalLinksManager() {
 
       {tab === "overview" && (
         <>
+          {dashboardError && !dashboard && (
+            <div style={{ ...cardStyle, padding: 16, marginBottom: 16, borderColor: "#fecaca", background: "#fef2f2", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 750, color: "#991b1b", fontSize: 13.5 }}>Could not load dashboard statistics</div>
+                <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 2 }}>{dashboardError}</div>
+              </div>
+              <button type="button" style={subtleButton} onClick={() => loadDashboard().catch((reason) => setError(reason.message))}>
+                <RefreshCw size={13} /> Retry loading
+              </button>
+            </div>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12, marginBottom: 18 }}>
             {statCards.map((item) => <StatCard key={item.label} {...item} />)}
           </div>

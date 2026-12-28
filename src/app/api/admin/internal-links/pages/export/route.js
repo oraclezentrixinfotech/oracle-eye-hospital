@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
-import { buildOrphanPagesWorkbookBuffer } from "@/lib/internalLinkingOrphans";
+import { buildOrphanPagesWorkbookBuffer } from "@/lib/internalLinkingOrphanExport";
 
 export const dynamic = "force-dynamic";
 

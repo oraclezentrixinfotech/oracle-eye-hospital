@@ -2,10 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { load } from "cheerio";
-import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma";
 import { SITE_URL } from "@/lib/siteUrl";
 import { parseBlogBody } from "@/lib/parseBlogBody";
+import {
+  getOrphanCacheStore,
+  invalidateOrphanDirectoryCache,
+} from "@/lib/internalLinkingCache";
 import {
   canonicalTarget,
   classifyOrphanStatus,
@@ -26,30 +29,21 @@ import {
   slugToTitle,
 } from "@/lib/internalLinkingDestinations";
 
+export { invalidateOrphanDirectoryCache };
+
 export const ORPHAN_THRESHOLDS_SETTING_KEY = "internal_linking_orphan_thresholds";
 export const PUBLIC_CRAWL_CACHE_SETTING_KEY = "internal_linking_public_crawl_cache";
 export const BLOG_LINKS_CACHE_SETTING_KEY = "internal_linking_blog_links_cache";
+export const ORPHAN_SNAPSHOT_SETTING_KEY = "internal_linking_orphan_snapshot";
 export const DEFAULT_ORPHAN_THRESHOLDS = {
   lowIncomingMax: 2,
   moderateIncomingMax: 5,
 };
 
-let directoryCache = null;
-let directoryCacheExpiresAt = 0;
-let staticLinksCache = null;
-let staticLinksCacheExpiresAt = 0;
-let blogLinksCache = null;
-let publicCrawlCacheMemory = null;
-
-export function invalidateOrphanDirectoryCache() {
-  directoryCache = null;
-  directoryCacheExpiresAt = 0;
-  blogLinksCache = null;
-  publicCrawlCacheMemory = null;
-}
+const cacheStore = getOrphanCacheStore();
 
 export async function getPublicCrawlCache(db = prisma) {
-  if (publicCrawlCacheMemory) return publicCrawlCacheMemory;
+  if (cacheStore.publicCrawlCacheMemory) return cacheStore.publicCrawlCacheMemory;
   try {
     const row = await db.setting.findUnique({ where: { key: PUBLIC_CRAWL_CACHE_SETTING_KEY } });
     if (!row?.value) {
@@ -61,7 +55,7 @@ export async function getPublicCrawlCache(db = prisma) {
       lastCrawlStats: parsed?.lastCrawlStats || null,
       crawledPages: parsed?.crawledPages && typeof parsed.crawledPages === "object" ? parsed.crawledPages : {},
     };
-    publicCrawlCacheMemory = cache;
+    cacheStore.publicCrawlCacheMemory = cache;
     return cache;
   } catch {
     return { updatedAt: null, lastCrawlStats: null, crawledPages: {} };
@@ -79,9 +73,9 @@ async function savePublicCrawlCache(cache, db = prisma) {
     update: { value: JSON.stringify(payload) },
     create: { key: PUBLIC_CRAWL_CACHE_SETTING_KEY, value: JSON.stringify(payload) },
   });
-  publicCrawlCacheMemory = payload;
-  directoryCache = null;
-  directoryCacheExpiresAt = 0;
+  cacheStore.publicCrawlCacheMemory = payload;
+  cacheStore.directoryCache = null;
+  cacheStore.directoryCacheExpiresAt = 0;
   return payload;
 }
 
@@ -370,22 +364,20 @@ export async function saveOrphanThresholdSettings({ lowIncomingMax, moderateInco
 }
 
 function extractHrefsFromSourceCode(sourceText) {
+  const text = String(sourceText || "");
+  if (!text) return [];
   const found = [];
-  const patterns = [
-    /<(?:Link|a)\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/(?:Link|a)>/gi,
-    /\bhref\s*:\s*["']([^"']+)["']/gi,
-    /\bslug\s*:\s*["'](\/[^"']+)["']/gi,
-  ];
 
-  let m;
-  while ((m = patterns[0].exec(sourceText)) !== null) {
+  for (const m of text.matchAll(
+    new RegExp("<(?:Link|a)\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)<\\/(?:Link|a)>", "gi")
+  )) {
     const anchor = String(m[2] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     found.push({ href: m[1], anchorText: anchor.slice(0, 140) || m[1] });
   }
-  while ((m = patterns[1].exec(sourceText)) !== null) {
+  for (const m of text.matchAll(new RegExp("\\bhref\\s*:\\s*[\"']([^\"']+)[\"']", "gi"))) {
     found.push({ href: m[1], anchorText: m[1] });
   }
-  while ((m = patterns[2].exec(sourceText)) !== null) {
+  for (const m of text.matchAll(new RegExp("\\bslug\\s*:\\s*[\"'](\\/[^\"']+)[\"']", "gi"))) {
     found.push({ href: m[1], anchorText: m[1] });
   }
   return found;
@@ -405,8 +397,8 @@ function mapFileToRoutePath(absFile, appRoot) {
 
 function getStaticAndNavLinks() {
   const now = Date.now();
-  if (staticLinksCache && now < staticLinksCacheExpiresAt) {
-    return staticLinksCache;
+  if (cacheStore.staticLinksCache && now < cacheStore.staticLinksCacheExpiresAt) {
+    return cacheStore.staticLinksCache;
   }
 
   const navLinks = [];
@@ -533,14 +525,14 @@ function getStaticAndNavLinks() {
     walk(appRoot);
   }
 
-  staticLinksCache = {
+  cacheStore.staticLinksCache = {
     navLinks,
     footerLinks,
     contextualStaticEdges,
     scannedStaticRoutes,
   };
-  staticLinksCacheExpiresAt = now + 5 * 60 * 1000;
-  return staticLinksCache;
+  cacheStore.staticLinksCacheExpiresAt = now + 5 * 60 * 1000;
+  return cacheStore.staticLinksCache;
 }
 
 function getBlogLocations(post) {
@@ -622,8 +614,8 @@ function getBlogLocations(post) {
 }
 
 async function getPublishedBlogLinkData(cachedSettingRow = null) {
-  if (blogLinksCache && Date.now() < (blogLinksCache.expiresAt || 0)) {
-    return blogLinksCache;
+  if (cacheStore.blogLinksCache && Date.now() < (cacheStore.blogLinksCache.expiresAt || 0)) {
+    return cacheStore.blogLinksCache;
   }
 
   const agg = await prisma.post.aggregate({
@@ -637,13 +629,13 @@ async function getPublishedBlogLinkData(cachedSettingRow = null) {
     try {
       const persisted = JSON.parse(cachedSettingRow.value);
       if (persisted?.cacheSig === cacheSig && Array.isArray(persisted.blogEdges)) {
-        blogLinksCache = {
+        cacheStore.blogLinksCache = {
           cacheSig,
           totalBlogs: persisted.totalBlogs ?? agg._count.id,
           blogEdges: persisted.blogEdges,
           expiresAt: Date.now() + 2 * 60 * 1000,
         };
-        return blogLinksCache;
+        return cacheStore.blogLinksCache;
       }
     } catch {
       // ignore corrupted cache row
@@ -695,7 +687,7 @@ async function getPublishedBlogLinkData(cachedSettingRow = null) {
   }
 
   const payload = { cacheSig, totalBlogs: posts.length, blogEdges };
-  prisma.setting
+  await prisma.setting
     .upsert({
       where: { key: BLOG_LINKS_CACHE_SETTING_KEY },
       update: { value: JSON.stringify(payload) },
@@ -703,8 +695,8 @@ async function getPublishedBlogLinkData(cachedSettingRow = null) {
     })
     .catch(() => {});
 
-  blogLinksCache = { ...payload, expiresAt: Date.now() + 2 * 60 * 1000 };
-  return blogLinksCache;
+  cacheStore.blogLinksCache = { ...payload, expiresAt: Date.now() + 2 * 60 * 1000 };
+  return cacheStore.blogLinksCache;
 }
 
 const KNOWN_ALIAS_GROUPS = [
@@ -734,8 +726,8 @@ for (const group of KNOWN_ALIAS_GROUPS) {
 
 export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) {
   const now = Date.now();
-  if (!forceRefresh && directoryCache && now < directoryCacheExpiresAt) {
-    return directoryCache;
+  if (!forceRefresh && cacheStore.directoryCache && now < cacheStore.directoryCacheExpiresAt) {
+    return cacheStore.directoryCache;
   }
 
   const destSelect = {
@@ -848,7 +840,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
         lastCrawlStats: parsed?.lastCrawlStats || null,
         crawledPages: parsed?.crawledPages && typeof parsed.crawledPages === "object" ? parsed.crawledPages : {},
       };
-      publicCrawlCacheMemory = crawlCache;
+      cacheStore.publicCrawlCacheMemory = crawlCache;
     }
   } catch {
     // keep empty crawlCache
@@ -1495,8 +1487,20 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     scanCoverage,
   };
 
-  directoryCache = result;
-  directoryCacheExpiresAt = Date.now() + 60 * 1000;
+  // Persist compact summary snapshot (<1 KB) for lightweight dashboard reads
+  await prisma.setting
+    .upsert({
+      where: { key: ORPHAN_SNAPSHOT_SETTING_KEY },
+      update: { value: JSON.stringify({ stats, scanCoverage, updatedAt: new Date().toISOString() }) },
+      create: {
+        key: ORPHAN_SNAPSHOT_SETTING_KEY,
+        value: JSON.stringify({ stats, scanCoverage, updatedAt: new Date().toISOString() }),
+      },
+    })
+    .catch(() => {});
+
+  cacheStore.directoryCache = result;
+  cacheStore.directoryCacheExpiresAt = Date.now() + 60 * 1000;
   return result;
 }
 
@@ -2078,115 +2082,5 @@ export async function findIncomingOpportunitiesForDestinations({
     destinationSummaries,
     suggestions: savedSuggestions,
     blogMatches: blogMatches.slice(0, 30),
-  };
-}
-
-export async function buildOrphanPagesWorkbookBuffer(filters = {}, format = "xlsx") {
-  const exportedAt = new Date().toISOString();
-  const result = await queryOrphanDirectory({
-    ...filters,
-    page: 1,
-    exportAll: true,
-  });
-
-  const exportRows = result.rows.map((row) => ({
-    "Page title": row.title,
-    "Page URL": row.canonicalUrl,
-    "Page type": row.pageType.replace(/_/g, " "),
-    "Publication status": `${row.status}${row.isIndexable ? "" : " (noindex)"}`,
-    "Incoming links": row.inboundLinks,
-    "Outgoing links": row.sourceWasScanned ? row.outboundLinks : "Not scanned",
-    "Orphan status": row.orphanStatus?.label || "Unknown",
-    "Suggested source pages": row.suggestedSourcePages?.length
-      ? row.suggestedSourcePages.map((s) => `${s.sourceTitle} (${s.sourcePath})`).join("; ")
-      : "None queued (run Find Opportunities)",
-    "Available opportunities": row.availableOpportunities,
-    Priority: row.priority,
-    "Last scanned date": row.sourceWasScanned && row.lastScannedAt
-      ? new Date(row.lastScannedAt).toISOString().slice(0, 10)
-      : "Not scanned",
-  }));
-
-  const worksheet = XLSX.utils.json_to_sheet(
-    exportRows.length
-      ? exportRows
-      : [
-          {
-            "Page title": "No matching pages found",
-            "Page URL": "",
-            "Page type": "",
-            "Publication status": "",
-            "Incoming links": 0,
-            "Outgoing links": "Not scanned",
-            "Orphan status": "",
-            "Suggested source pages": "",
-            "Available opportunities": 0,
-            Priority: "",
-            "Last scanned date": "",
-          },
-        ]
-  );
-  worksheet["!cols"] = [
-    { wch: 38 },
-    { wch: 48 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 30 },
-    { wch: 48 },
-    { wch: 22 },
-    { wch: 12 },
-    { wch: 18 },
-  ];
-
-  const summaryRows = [
-    { Metric: "Export timestamp (UTC)", Value: exportedAt },
-    { Metric: "Exported record count", Value: exportRows.length },
-    { Metric: "Filter - Link health", Value: filters.linkHealth || "orphan" },
-    { Metric: "Filter - Publication status", Value: filters.status || "published" },
-    { Metric: "Filter - Page type", Value: filters.pageType || "all" },
-    { Metric: "Filter - Search query", Value: filters.search || "(none)" },
-    { Metric: "Sitewide coverage %", Value: `${result.scanCoverage?.coveragePercent ?? 0}%` },
-    { Metric: "DB SEO pages scanned", Value: `${result.scanCoverage?.seoPagesScanned ?? 0} / ${result.scanCoverage?.seoPagesTotal ?? 0}` },
-    { Metric: "Published blogs scanned", Value: result.scanCoverage?.blogsScanned ?? 0 },
-    { Metric: "Static templates scanned", Value: result.scanCoverage?.staticPagesScanned ?? 0 },
-    { Metric: "Public HTML URLs crawled", Value: result.scanCoverage?.crawledPublicPages ?? 0 },
-    { Metric: "Unscanned eligible URLs", Value: result.scanCoverage?.sitemapOnlyUnscannedCount ?? 0 },
-    { Metric: "Total published pages", Value: result.stats?.totalPublishedPages ?? 0 },
-    { Metric: "Total orphan pages (0 incoming)", Value: result.stats?.totalOrphanPages ?? 0 },
-    { Metric: "Orphan page percentage", Value: `${result.stats?.orphanPercentage ?? 0}%` },
-    { Metric: `Low incoming links (1–${result.thresholds?.lowIncomingMax ?? 2})`, Value: result.stats?.lowIncomingPages ?? 0 },
-    { Metric: `Moderately linked (${(result.thresholds?.lowIncomingMax ?? 2) + 1}–${result.thresholds?.moderateIncomingMax ?? 5})`, Value: result.stats?.moderatelyLinkedPages ?? 0 },
-    { Metric: `Well-linked (${(result.thresholds?.moderateIncomingMax ?? 5) + 1}+)`, Value: result.stats?.wellLinkedPages ?? 0 },
-    { Metric: "Confirmed zero outgoing links (scanned only)", Value: result.stats?.zeroOutgoingPages ?? 0 },
-    { Metric: "Unscanned outgoing pages", Value: result.stats?.unscannedOutgoingPages ?? 0 },
-    { Metric: "Total unique contextual incoming links", Value: result.stats?.totalIncomingLinks ?? 0 },
-    { Metric: "Total unique contextual outgoing links", Value: result.stats?.totalOutgoingLinks ?? 0 },
-    { Metric: "Resolved orphan pages", Value: result.stats?.resolvedOrphanPages ?? 0 },
-  ];
-  const summarySheet = XLSX.utils.json_to_sheet(summaryRows);
-  summarySheet["!cols"] = [{ wch: 42 }, { wch: 42 }];
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "Orphan Pages Report");
-  XLSX.utils.book_append_sheet(workbook, summarySheet, "Export Summary");
-
-  if (format === "csv") {
-    return {
-      buffer: Buffer.from(XLSX.utils.sheet_to_csv(worksheet), "utf8"),
-      contentType: "text/csv; charset=utf-8",
-      ext: "csv",
-      exportedCount: exportRows.length,
-      exportedAt,
-    };
-  }
-
-  return {
-    buffer: Buffer.from(XLSX.write(workbook, { type: "buffer", bookType: "xlsx" })),
-    contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ext: "xlsx",
-    exportedCount: exportRows.length,
-    exportedAt,
   };
 }

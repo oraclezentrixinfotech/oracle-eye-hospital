@@ -17,7 +17,7 @@ import {
   transformHtmlWithLink,
 } from "./internalLinkingCore.mjs";
 import { resolveRuleDestinationInput } from "./internalLinkingDestinations.js";
-import { invalidateOrphanDirectoryCache } from "./internalLinkingOrphans.js";
+import { invalidateOrphanDirectoryCache } from "./internalLinkingCache.js";
 
 const TX_OPTIONS = { maxWait: 10000, timeout: 30000 };
 
