@@ -19,10 +19,12 @@ import {
   phrasesForDestination,
   scoreContentRelevance,
   setHtmlAtLocation,
+  transformHtmlWithLink,
 } from "../src/lib/internalLinkingCore.mjs";
 import {
   buildDestinationTopicProfile,
   buildValidatedDestinationPhrases,
+  classifyConfidenceBucket,
   evaluateSuggestionRelevance,
   rankAndSelectBestCandidates,
 } from "../src/lib/internalLinkingRelevance.mjs";
@@ -379,4 +381,136 @@ test("positive regression: accepts semantically aligned ophthalmology anchors an
   const rankedSuggestions = generateSuggestions(source, [], [], { siteOrigin: origin, destinations: competingDests });
   assert.equal(rankedSuggestions.length, 1);
   assert.equal(rankedSuggestions[0].destinationId, 12);
+});
+
+test("specialized destinations block generic anchors unless supported, while matching specialized anchors accurately", () => {
+  const genericSource = seoPage({
+    slug: "eye-care-moradabad",
+    h1Title: "Comprehensive Vision Care",
+    keywords: "contact lenses, cataract surgery",
+  });
+
+  const dailyDest = { path: "/daily-disposable-contact-lenses", title: "Daily Disposable Contact Lenses in Moradabad", category: "seo_page", keywords: "daily disposable contact lenses, contact lenses" };
+  const monthlyDest = { path: "/monthly-contact-lenses", title: "Monthly Contact Lenses in Moradabad", category: "seo_page", keywords: "monthly contact lenses, contact lenses" };
+  const aphakicDest = { path: "/pediatric-aphakic-contact-lenses", title: "Pediatric Aphakic Contact Lenses", category: "seo_page", keywords: "pediatric aphakic contact lenses, contact lenses" };
+  const mainLensDest = { path: "/contact-lens-service", title: "Contact Lens Service", category: "service", keywords: "contact lenses, contact lens fitting" };
+  const bilateralCataractDest = { path: "/cataract-surgery-for-both-eyes", title: "Cataract Surgery for Both Eyes", category: "seo_page", keywords: "cataract surgery for both eyes, bilateral cataract surgery, cataract surgery" };
+  const mainCataractDest = { path: "/cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad", category: "seo_page", keywords: "cataract surgery, phaco surgery" };
+
+  // Generic anchors must reject specialized pages without specialized context
+  const genericLensPara = "Modern contact lenses provide sharp peripheral focus and comfortable wear after an eye exam.";
+  for (const specDest of [dailyDest, monthlyDest, aphakicDest]) {
+    const rej = evaluateSuggestionRelevance({
+      source: genericSource,
+      destination: { canonicalUrl: `${origin}${specDest.path}`, ...specDest },
+      anchorPhrase: "contact lenses",
+      paragraphText: genericLensPara,
+    });
+    assert.equal(rej.valid, false, `Expected "contact lenses" to reject specialized "${specDest.title}"`);
+  }
+
+  const genericCataractPara = "Stitchless cataract surgery restores clear vision quickly with tiny self-sealing incisions.";
+  const bilatRej = evaluateSuggestionRelevance({
+    source: genericSource,
+    destination: { canonicalUrl: `${origin}${bilateralCataractDest.path}`, ...bilateralCataractDest },
+    anchorPhrase: "cataract surgery",
+    paragraphText: genericCataractPara,
+  });
+  assert.equal(bilatRej.valid, false, `Expected "cataract surgery" to reject "${bilateralCataractDest.title}" without bilateral context`);
+
+  // Specialized anchors match their exact specialized pages with high confidence
+  const specMatches = [
+    ["daily disposable contact lenses", dailyDest, "Hygienic daily disposable contact lenses are ideal for single-use comfort without overnight cleaning solutions."],
+    ["monthly contact lenses", monthlyDest, "Breathable silicone-hydrogel monthly contact lenses provide durable all-day comfort over a 30-day wear schedule."],
+    ["pediatric aphakic contact lenses", aphakicDest, "Custom pediatric aphakic contact lenses help restore optical focusing power after congenital cataract surgery in infants."],
+    ["cataract surgery for both eyes", bilateralCataractDest, "Eligible patients safely complete cataract surgery for both eyes either sequentially or on planned bilateral surgical schedules."],
+  ];
+  for (const [anchor, dest, para] of specMatches) {
+    const ok = evaluateSuggestionRelevance({
+      source: genericSource,
+      destination: { canonicalUrl: `${origin}${dest.path}`, ...dest },
+      anchorPhrase: anchor,
+      paragraphText: para,
+      matchType: "exact_primary",
+    });
+    assert.equal(ok.valid, true, `Expected "${anchor}" -> "${dest.title}" to pass, got ${ok.rejectionReason}`);
+    assert.ok(ok.score >= 90, `Expected >=90 for "${anchor}", got ${ok.score}`);
+  }
+
+  // Competing contact-lens destinations on generic "contact lenses" must choose main Contact Lens Service
+  const lensSource = seoPage({
+    id: 91,
+    slug: "myopia-lens-guide",
+    h1Title: "Optical Vision Correction",
+    keywords: "contact lenses",
+    sections: [{ id: "s1", content: "<p>Breathable daily disposable contact lenses or standard contact lenses fit comfortably after corneal topography.</p>" }],
+  });
+  const lensSuggestions = generateSuggestions(lensSource, [], [], {
+    siteOrigin: origin,
+    destinations: [
+      { id: 201, canonicalUrl: `${origin}${dailyDest.path}`, slug: "daily-disposable-contact-lenses", ...dailyDest, sourceType: "sitemap_only", isEligible: true, isPublished: true, isIndexable: true },
+      { id: 202, canonicalUrl: `${origin}${mainLensDest.path}`, slug: "contact-lens-service", ...mainLensDest, sourceType: "static_page", isEligible: true, isPublished: true, isIndexable: true },
+    ],
+  });
+  assert.ok(lensSuggestions.some((s) => s.destinationId === 202 && s.anchorText.toLowerCase() === "contact lenses"));
+
+  // Main cataract surgery beats bilateral when competing on bare "cataract surgery"
+  const catComp = generateSuggestions(
+    seoPage({
+      id: 92,
+      slug: "cat-options",
+      h1Title: "Lens Care",
+      keywords: "cataract surgery",
+      sections: [{ id: "s1", content: "<p>Safe cataract surgery restores crisp vision for patients.</p>" }],
+    }),
+    [],
+    [],
+    {
+      siteOrigin: origin,
+      destinations: [
+        { id: 301, canonicalUrl: `${origin}${bilateralCataractDest.path}`, slug: "cataract-surgery-for-both-eyes", ...bilateralCataractDest, sourceType: "sitemap_only", isEligible: true, isPublished: true, isIndexable: true },
+        { id: 302, canonicalUrl: `${origin}${mainCataractDest.path}`, slug: "cataract-surgery-in-moradabad", ...mainCataractDest, sourceType: "sitemap_only", isEligible: true, isPublished: true, isIndexable: true },
+      ],
+    }
+  );
+  assert.equal(catComp.length, 1);
+  assert.equal(catComp[0].destinationId, 302);
+});
+
+test("authoritative confidence buckets prevent false high-confidence on invalid/blocked items and explain already-linked occurrences", () => {
+  const blockedZero = classifyConfidenceBucket({ valid: false, hardRejected: true, technicalBlocked: false, score: 0 });
+  assert.equal(blockedZero.classification, "invalid");
+  assert.equal(blockedZero.canApprove, false);
+  assert.notEqual(blockedZero.badgeLabel, "High confidence");
+
+  const techBlockedEvenHighScore = classifyConfidenceBucket({ valid: true, hardRejected: false, technicalBlocked: true, score: 96 });
+  assert.equal(techBlockedEvenHighScore.classification, "invalid");
+  assert.equal(techBlockedEvenHighScore.canApprove, false);
+  assert.equal(techBlockedEvenHighScore.badgeLabel, "Blocked");
+
+  const unverified = classifyConfidenceBucket({ valid: true, notValidated: true, score: 92 });
+  assert.equal(unverified.classification, "not_validated");
+  assert.equal(unverified.canApprove, false);
+
+  const highConf = classifyConfidenceBucket({ valid: true, score: 96, matchType: "exact_primary" });
+  assert.equal(highConf.classification, "high_confidence");
+  assert.equal(highConf.canApprove, true);
+
+  const rec = classifyConfidenceBucket({ valid: true, score: 91, matchType: "secondary_keyword" });
+  assert.equal(rec.classification, "recommended");
+  assert.equal(rec.canApprove, true);
+
+  const manual = classifyConfidenceBucket({ valid: true, score: 85, matchType: "title_topic" });
+  assert.equal(manual.classification, "manual_review");
+  assert.equal(manual.canApprove, true);
+
+  // Already-linked phrase check
+  const res = transformHtmlWithLink(
+    `<p>Visit <a href="${origin}/cataract-service">cataract surgery</a> today.</p>`,
+    "cataract surgery",
+    `${origin}/cataract-surgery-in-moradabad`
+  );
+  assert.equal(res.ok, false);
+  assert.equal(res.alreadyAnchoredText, true);
+  assert.match(res.reason, /already linked/i);
 });

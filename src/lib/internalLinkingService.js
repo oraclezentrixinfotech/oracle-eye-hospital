@@ -17,6 +17,7 @@ import {
   transformHtmlWithLink,
 } from "./internalLinkingCore.mjs";
 import {
+  classifyConfidenceBucket,
   DEFAULT_SCORING_CONFIG,
   evaluateSuggestionRelevance,
   stripHtmlToText,
@@ -769,7 +770,7 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
 
   const target = await resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft, options);
 
-  const anchors = getAnchorLocations(source);
+  const anchors = options.sourceAnchors || getAnchorLocations(source);
   const alreadyLinked = Boolean(
     target.ok &&
       anchors.some(({ href }) => {
@@ -786,7 +787,7 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
   } else if (!contentChanged && !target.href && matchedPhrase) {
     // Still test phrase match visibility even while destination URL is invalid
     const probe = transformHtmlWithLink(currentHtml, matchedPhrase, SITE_URL, anchorText);
-    transform = { ok: false, reason: probe.reason, html: null, matchedText: probe.matchedText };
+    transform = { ok: false, alreadyAnchoredText: probe.alreadyAnchoredText, reason: probe.reason, html: null, matchedText: probe.matchedText };
   }
 
   const matchFound = Boolean(transform.matchedText);
@@ -804,6 +805,12 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
     sourceType: "db_seo_page",
   } : null);
 
+  const computedMatchType = suggestion.ruleId
+    ? "explicit_rule"
+    : Number(suggestion.relevance ?? 0) >= 0.92
+    ? "exact_primary"
+    : "title_topic";
+
   const relevanceAnalysis = destForEval
     ? evaluateSuggestionRelevance({
         source,
@@ -811,35 +818,87 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
         anchorPhrase: matchedPhrase,
         paragraphText: contentChanged ? "" : stripHtmlToText(currentHtml),
         sectionHeading: sectionName,
-        matchType: suggestion.ruleId ? "explicit_rule" : "title_topic",
+        matchType: computedMatchType,
         isRuleMatch: Boolean(suggestion.ruleId),
         scoringConfig,
       })
     : null;
+
+  const technicalBlocked = Boolean(
+    !sourceEligible ||
+      contentChanged ||
+      target.isSelfLink ||
+      !target.ok ||
+      alreadyLinked ||
+      linkLimitReached ||
+      !matchFound ||
+      !transform.ok ||
+      !hyperlinkGenerated
+  );
+
+  const unverifiedDestination = Boolean(
+    target.destination?.validationStatus &&
+      ["pending", "unverified", "unknown"].includes(String(target.destination.validationStatus).toLowerCase())
+  );
+  const notValidated = Boolean(!technicalBlocked && (!relevanceAnalysis || unverifiedDestination));
 
   let blockingReason = null;
   if (!sourceEligible) blockingReason = "Source SEO page must be published, indexable, and canonical.";
   else if (contentChanged) blockingReason = "Source content changed after scanning and this block was not found.";
   else if (target.isSelfLink) blockingReason = target.error;
   else if (!target.ok) blockingReason = target.error;
+  else if (transform.alreadyAnchoredText) blockingReason = transform.reason;
   else if (alreadyLinked) blockingReason = "This destination URL is already linked on the source page.";
   else if (linkLimitReached) blockingReason = `Maximum internal links per page (${settings.maxLinksPerPage}) has been reached.`;
   else if (!transform.ok || !hyperlinkGenerated) blockingReason = transform.reason || "No hyperlink was generated.";
   else if (relevanceAnalysis?.hardRejected) blockingReason = relevanceAnalysis.rejectionReason || "Semantic or search-intent mismatch.";
+  else if (unverifiedDestination) blockingReason = "Destination URL validation status is still pending verification.";
+
+  const effectiveScore = relevanceAnalysis
+    ? relevanceAnalysis.hardRejected
+      ? 0
+      : relevanceAnalysis.score
+    : 0;
+
+  const bucket = classifyConfidenceBucket({
+    valid: Boolean(!technicalBlocked && !notValidated && relevanceAnalysis?.valid),
+    hardRejected: Boolean(relevanceAnalysis?.hardRejected),
+    technicalBlocked,
+    notValidated,
+    score: effectiveScore,
+    highConfidenceMin: scoringConfig.highConfidenceMin,
+    reviewMin: scoringConfig.reviewMin,
+    matchType: relevanceAnalysis?.matchType || computedMatchType,
+  });
+
+  const authoritative = {
+    score: effectiveScore,
+    relevance: Number((effectiveScore / 100).toFixed(2)),
+    valid: bucket.canApprove,
+    canApprove: bucket.canApprove,
+    classification: bucket.classification,
+    confidenceTier: bucket.confidenceTier,
+    badgeLabel: bucket.badgeLabel,
+    badgeColor: bucket.badgeColor,
+    hardRejected: Boolean(relevanceAnalysis?.hardRejected),
+    technicalBlocked,
+    notValidated,
+    alreadyAnchoredText: Boolean(transform.alreadyAnchoredText),
+    blockingReason: blockingReason || (bucket.canApprove ? null : relevanceAnalysis?.rejectionReason || "Validation failed."),
+    explanation: relevanceAnalysis?.explanation || blockingReason || "Pending validation.",
+    rejectionReason: relevanceAnalysis?.rejectionReason || blockingReason || null,
+    matchType: relevanceAnalysis?.matchType || computedMatchType,
+    destinationTopic: relevanceAnalysis?.destinationTopic || null,
+    destinationIntent: relevanceAnalysis?.destinationIntent || null,
+    destinationPrimaryKeyword: relevanceAnalysis?.destinationPrimaryKeyword || null,
+    sourceTopic: relevanceAnalysis?.sourceTopic || null,
+    searchIntentCompatibility: relevanceAnalysis?.searchIntentCompatibility || null,
+    breakdown: relevanceAnalysis?.breakdown || null,
+  };
 
   return {
-    valid: Boolean(
-      sourceEligible &&
-        !contentChanged &&
-        target.ok &&
-        !target.isSelfLink &&
-        !alreadyLinked &&
-        !linkLimitReached &&
-        matchFound &&
-        hyperlinkGenerated &&
-        (!relevanceAnalysis || relevanceAnalysis.valid)
-    ),
-    blockingReason,
+    valid: authoritative.canApprove,
+    blockingReason: authoritative.blockingReason,
     matchFound,
     matchedText: transform.matchedText || null,
     appliedAnchorText: transform.appliedAnchorText || anchorText || transform.matchedText || "",
@@ -849,6 +908,7 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
     resolvedHref: target.href || null,
     hyperlinkGenerated,
     alreadyLinked,
+    alreadyAnchoredText: Boolean(transform.alreadyAnchoredText),
     isSelfLink: Boolean(target.isSelfLink),
     contentChanged,
     sectionName,
@@ -856,7 +916,8 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
     beforeHtml,
     afterHtml,
     rawAfterHtml: transform.ok ? transform.html : null,
-    relevanceAnalysis,
+    relevanceAnalysis: relevanceAnalysis ? { ...relevanceAnalysis, ...bucket } : null,
+    authoritative,
   };
 }
 
@@ -872,13 +933,27 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
 
   const txResult = await prisma.$transaction(async (tx) => {
     const suggestions = await tx.internalLinkSuggestion.findMany({
-      where: { id: { in: ids }, status: { in: ["pending", "needs_review", "approved"] } },
+      where: { id: { in: ids } },
       orderBy: [{ relevance: "desc" }, { id: "asc" }],
     });
     if (!suggestions.length) {
       return { results: [], changedPages: [] };
     }
-    const sourcePageIds = [...new Set(suggestions.map((item) => item.sourcePageId))];
+    const actionable = [];
+    const results = [];
+    for (const s of suggestions) {
+      if (s.status === "invalid") {
+        results.push({ id: s.id, status: "rejected_invalid", reason: "Invalid or blocked suggestions cannot be approved." });
+      } else if (!["pending", "needs_review", "approved"].includes(s.status)) {
+        results.push({ id: s.id, status: "skipped", reason: `Suggestion has status "${s.status}" and cannot be approved.` });
+      } else {
+        actionable.push(s);
+      }
+    }
+    if (!actionable.length) {
+      return { results, changedPages: [] };
+    }
+    const sourcePageIds = [...new Set(actionable.map((item) => item.sourcePageId))];
     const [sourcePages, allPages, allDestinations] = await Promise.all([
       tx.seoPage.findMany({ where: { id: { in: sourcePageIds } }, select: SOURCE_SELECT }),
       tx.seoPage.findMany({ select: TARGET_SELECT }),
@@ -889,15 +964,15 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
     const destinationById = new Map(allDestinations.map((dest) => [dest.id, dest]));
 
     const bySource = new Map();
-    for (const suggestion of suggestions) {
+    for (const suggestion of actionable) {
       if (!bySource.has(suggestion.sourcePageId)) bySource.set(suggestion.sourcePageId, []);
       bySource.get(suggestion.sourcePageId).push(suggestion);
     }
 
-    const results = [];
     const changedPages = [];
     const changedSources = [];
     const staleIds = [];
+    const invalidUpdates = [];
     const appliedIdsByAnchor = new Map();
     const auditRecords = [];
 
@@ -920,14 +995,17 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
           {},
           { settings, scoringConfig, existingSource: source, pageById, destinationById }
         );
-        if (evaluation.relevanceAnalysis && evaluation.relevanceAnalysis.relevance < minApplyRelevance) {
-          staleIds.push(suggestion.id);
-          results.push({ id: suggestion.id, status: "stale", reason: evaluation.relevanceAnalysis.rejectionReason || "The suggestion is below the configured relevance threshold." });
-          continue;
-        }
-        if (!evaluation.valid || !evaluation.rawAfterHtml) {
-          staleIds.push(suggestion.id);
-          results.push({ id: suggestion.id, status: "stale", reason: evaluation.blockingReason || "Suggestion is no longer valid." });
+        if (!evaluation.authoritative?.canApprove || !evaluation.valid || !evaluation.rawAfterHtml) {
+          const reason = evaluation.blockingReason || evaluation.authoritative?.rejectionReason || "Suggestion failed validation.";
+          if (evaluation.relevanceAnalysis?.hardRejected || (evaluation.relevanceAnalysis && evaluation.relevanceAnalysis.relevance < minApplyRelevance)) {
+            invalidUpdates.push({ id: suggestion.id, relevance: evaluation.authoritative?.relevance ?? 0 });
+            results.push({ id: suggestion.id, status: "invalid", reason });
+          } else if (evaluation.contentChanged || evaluation.isSelfLink || !evaluation.destinationValid) {
+            staleIds.push(suggestion.id);
+            results.push({ id: suggestion.id, status: "stale", reason });
+          } else {
+            results.push({ id: suggestion.id, status: "blocked", reason });
+          }
           continue;
         }
         const updatedSource = setHtmlAtLocation(source, suggestion.location, evaluation.rawAfterHtml);
@@ -973,6 +1051,12 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
       await tx.internalLinkSuggestion.updateMany({
         where: { id: { in: staleIds } },
         data: { status: "stale" },
+      });
+    }
+    for (const inv of invalidUpdates) {
+      await tx.internalLinkSuggestion.update({
+        where: { id: inv.id },
+        data: { status: "invalid", relevance: inv.relevance },
       });
     }
     for (const [anchorText, appliedIds] of appliedIdsByAnchor) {
@@ -1051,6 +1135,60 @@ export async function rollbackInternalLinkAudit(auditId) {
   return rollbackResult;
 }
 
+/**
+ * Authoritative evaluator for a batch of existing DB suggestion rows (list views, counters, exports).
+ * Preloads distinct sourcePages & anchors once in memory to guarantee fast O(sources + suggestions) evaluation.
+ */
+export async function evaluateSuggestionRowsAuthoritative(rows, { settings = null, scoringConfig = null, allPages = null, allDestinations = null } = {}) {
+  const [effSettings, effScoring] = await Promise.all([
+    settings || getInternalLinkSettings(),
+    scoringConfig || getScoringConfig(),
+  ]);
+  if (!rows.length) {
+    return { evaluatedRows: [], settings: effSettings, scoringConfig: effScoring };
+  }
+
+  const sourceIds = [...new Set(rows.map((r) => r.sourcePageId).filter(Boolean))];
+  const [sourcePages, pagesFallback, destsFallback] = await Promise.all([
+    prisma.seoPage.findMany({ where: { id: { in: sourceIds } }, select: SOURCE_SELECT }),
+    allPages ? Promise.resolve(allPages) : prisma.seoPage.findMany({ select: TARGET_SELECT }),
+    allDestinations ? Promise.resolve(allDestinations) : prisma.internalDestination.findMany({ select: DESTINATION_SELECT }),
+  ]);
+
+  const sourceById = new Map(sourcePages.map((p) => [p.id, p]));
+  const anchorsBySourceId = new Map(sourcePages.map((p) => [p.id, getAnchorLocations(p)]));
+  const pageById = new Map(pagesFallback.map((p) => [p.id, p]));
+  const destinationById = new Map(destsFallback.map((d) => [d.id, d]));
+
+  const evaluatedRows = [];
+  for (const row of rows) {
+    const fullSource = sourceById.get(row.sourcePageId) || null;
+    const sourceAnchors = anchorsBySourceId.get(row.sourcePageId) || [];
+    const evalResult = await evaluateAndTransformSuggestion(
+      prisma,
+      row,
+      {},
+      {
+        settings: effSettings,
+        scoringConfig: effScoring,
+        existingSource: fullSource,
+        sourceAnchors,
+        pageById,
+        destinationById,
+      }
+    );
+    evaluatedRows.push({
+      row,
+      fullSource,
+      evalResult,
+      authoritative: evalResult.authoritative,
+      analysis: evalResult.relevanceAnalysis,
+    });
+  }
+
+  return { evaluatedRows, settings: effSettings, scoringConfig: effScoring };
+}
+
 export function enrichSuggestionWithAnalysis(suggestion, { fullSource = null, scoringConfig = DEFAULT_SCORING_CONFIG } = {}) {
   const source = fullSource || suggestion?.sourcePage;
   const destination =
@@ -1095,36 +1233,64 @@ export function enrichSuggestionWithAnalysis(suggestion, { fullSource = null, sc
 }
 
 /**
- * Safely re-evaluates existing pending & needs_review suggestions without touching
- * applied links, rejected history, or creating duplicate records.
+ * Safely re-evaluates existing pending/needs_review/invalid suggestions in controlled batches
+ * without regenerating new opportunities, modifying applied links, or touching rejected history.
  */
-export async function revalidatePendingSuggestions({ batchSize = 100 } = {}) {
-  const [settings, scoringConfig, candidates] = await Promise.all([
+export async function revalidatePendingSuggestions({ afterId = 0, batchSize = 40 } = {}) {
+  const safeBatchSize = Math.min(200, Math.max(10, Number(batchSize) || 40));
+  const safeAfterId = Math.max(0, Number(afterId) || 0);
+  const queueStatuses = ["pending", "needs_review", "invalid"];
+
+  const [settings, scoringConfig, totalInQueue, candidates] = await Promise.all([
     getInternalLinkSettings(),
     getScoringConfig(),
+    prisma.internalLinkSuggestion.count({ where: { status: { in: queueStatuses } } }),
     prisma.internalLinkSuggestion.findMany({
-      where: { status: { in: ["pending", "needs_review"] } },
+      where: { status: { in: queueStatuses }, id: { gt: safeAfterId } },
       include: {
-        sourcePage: { select: SOURCE_SELECT },
         targetPage: { select: TARGET_SELECT },
         destination: { select: DESTINATION_SELECT },
       },
       orderBy: { id: "asc" },
-      take: Math.min(1000, Math.max(10, Number(batchSize) || 500)),
+      take: safeBatchSize,
     }),
   ]);
 
   if (!candidates.length) {
     return {
+      totalInQueue,
       totalEvaluated: 0,
+      batchProcessed: 0,
       validHighConfidence: 0,
+      highConfidenceCount: 0,
+      recommendedCount: 0,
       needsReview: 0,
+      manualReviewCount: 0,
       invalidated: 0,
+      invalidCount: 0,
+      failedCount: 0,
       stale: 0,
+      staleCount: 0,
       unchanged: 0,
+      remaining: 0,
+      nextAfterId: safeAfterId,
+      done: true,
       samples: [],
     };
   }
+
+  const lastProcessedId = candidates[candidates.length - 1].id;
+  const remaining = await prisma.internalLinkSuggestion.count({
+    where: { status: { in: queueStatuses }, id: { gt: lastProcessedId } },
+  });
+
+  const sourceIds = [...new Set(candidates.map((c) => c.sourcePageId).filter(Boolean))];
+  const sourcePages = await prisma.seoPage.findMany({
+    where: { id: { in: sourceIds } },
+    select: SOURCE_SELECT,
+  });
+  const sourceById = new Map(sourcePages.map((p) => [p.id, p]));
+  const anchorsBySourceId = new Map(sourcePages.map((p) => [p.id, getAnchorLocations(p)]));
 
   const pageById = new Map();
   const destById = new Map();
@@ -1133,10 +1299,12 @@ export async function revalidatePendingSuggestions({ batchSize = 100 } = {}) {
     if (item.destination) destById.set(item.destination.id, item.destination);
   }
 
-  let validHighConfidence = 0;
-  let needsReview = 0;
-  let invalidated = 0;
-  let stale = 0;
+  let highConfidenceCount = 0;
+  let recommendedCount = 0;
+  let manualReviewCount = 0;
+  let invalidCount = 0;
+  let failedCount = 0;
+  let staleCount = 0;
   let unchanged = 0;
   const samples = [];
   const updatesByBucket = {
@@ -1147,52 +1315,78 @@ export async function revalidatePendingSuggestions({ batchSize = 100 } = {}) {
   };
 
   for (const item of candidates) {
-    const evalResult = await evaluateAndTransformSuggestion(
-      prisma,
-      item,
-      {},
-      { settings, scoringConfig, existingSource: item.sourcePage, pageById, destinationById: destById }
-    );
-    const analysis = evalResult.relevanceAnalysis;
-    let nextStatus = item.status;
-    let nextRelevance = analysis?.relevance ?? item.relevance;
+    try {
+      const sourcePage = sourceById.get(item.sourcePageId) || null;
+      const evalResult = await evaluateAndTransformSuggestion(
+        prisma,
+        item,
+        {},
+        {
+          settings,
+          scoringConfig,
+          existingSource: sourcePage,
+          sourceAnchors: anchorsBySourceId.get(item.sourcePageId) || [],
+          pageById,
+          destinationById: destById,
+        }
+      );
+      const auth = evalResult.authoritative;
+      let nextStatus = item.status;
+      const nextRelevance = auth?.relevance ?? 0;
 
-    if (evalResult.contentChanged || evalResult.alreadyLinked || evalResult.isSelfLink || !evalResult.destinationValid || !evalResult.matchFound) {
-      nextStatus = "stale";
-      stale += 1;
-    } else if (!analysis || analysis.hardRejected || !analysis.valid) {
-      nextStatus = "invalid";
-      nextRelevance = analysis?.relevance ?? 0;
-      invalidated += 1;
-    } else if (analysis.recommendedStatus === "needs_review") {
-      nextStatus = "needs_review";
-      needsReview += 1;
-    } else {
-      nextStatus = "pending";
-      validHighConfidence += 1;
-    }
+      if (evalResult.contentChanged || evalResult.isSelfLink || !evalResult.destinationValid) {
+        nextStatus = "stale";
+        staleCount += 1;
+      } else if (auth?.classification === "invalid" || !auth?.canApprove) {
+        nextStatus = "invalid";
+        invalidCount += 1;
+      } else if (auth?.classification === "manual_review") {
+        nextStatus = "needs_review";
+        manualReviewCount += 1;
+      } else if (auth?.classification === "recommended") {
+        nextStatus = "pending";
+        recommendedCount += 1;
+      } else {
+        nextStatus = "pending";
+        highConfidenceCount += 1;
+      }
 
-    if (nextStatus === item.status && Math.abs(Number(nextRelevance) - Number(item.relevance)) < 0.01) {
-      unchanged += 1;
-    } else {
-      updatesByBucket[nextStatus].push({ id: item.id, relevance: nextRelevance });
-    }
+      if (nextStatus === item.status && Math.abs(Number(nextRelevance) - Number(item.relevance)) < 0.01) {
+        unchanged += 1;
+      } else {
+        updatesByBucket[nextStatus].push({ id: item.id, relevance: nextRelevance });
+      }
 
-    if (samples.length < 25 && (nextStatus === "invalid" || nextStatus === "needs_review")) {
-      samples.push({
-        id: item.id,
-        previousStatus: item.status,
-        newStatus: nextStatus,
-        score: analysis?.score ?? 0,
-        anchorText: item.anchorText,
-        sourceTitle: item.sourcePage?.h1Title,
-        destinationTitle: item.destination?.title || item.targetPage?.h1Title,
-        reason: evalResult.blockingReason || analysis?.rejectionReason || analysis?.explanation,
-      });
+      if (samples.length < 25 && (nextStatus === "invalid" || nextStatus === "needs_review" || nextStatus === "stale")) {
+        samples.push({
+          id: item.id,
+          previousStatus: item.status,
+          newStatus: nextStatus,
+          classification: auth?.classification || nextStatus,
+          score: auth?.score ?? 0,
+          anchorText: item.anchorText,
+          sourceTitle: sourcePage?.h1Title || `#${item.sourcePageId}`,
+          destinationTitle: item.destination?.title || item.targetPage?.h1Title || "",
+          reason: auth?.blockingReason || auth?.rejectionReason || auth?.explanation,
+        });
+      }
+    } catch (rowErr) {
+      failedCount += 1;
+      if (samples.length < 25) {
+        samples.push({
+          id: item.id,
+          previousStatus: item.status,
+          newStatus: "failed",
+          score: 0,
+          anchorText: item.anchorText,
+          sourceTitle: sourceById.get(item.sourcePageId)?.h1Title || `#${item.sourcePageId}`,
+          destinationTitle: item.destination?.title || item.targetPage?.h1Title || "",
+          reason: rowErr?.message || "Unexpected error while evaluating row.",
+        });
+      }
     }
   }
 
-  // Persist updates cleanly in short transactions grouped by target status
   await prisma.$transaction(async (tx) => {
     for (const statusKey of ["invalid", "stale", "needs_review", "pending"]) {
       const items = updatesByBucket[statusKey];
@@ -1208,32 +1402,91 @@ export async function revalidatePendingSuggestions({ batchSize = 100 } = {}) {
   invalidateOrphanDirectoryCache();
 
   return {
+    totalInQueue,
     totalEvaluated: candidates.length,
-    validHighConfidence,
-    needsReview,
-    invalidated,
-    stale,
+    batchProcessed: candidates.length,
+    validCount: highConfidenceCount + recommendedCount,
+    validHighConfidence: highConfidenceCount + recommendedCount,
+    highConfidenceCount,
+    recommendedCount,
+    needsReview: manualReviewCount,
+    manualReviewCount,
+    invalidated: invalidCount,
+    invalidCount,
+    failedCount,
+    stale: staleCount,
+    staleCount,
     unchanged,
+    remaining,
+    nextAfterId: lastProcessedId,
+    done: remaining === 0,
     samples,
   };
 }
 
 /**
- * Strictly read-only audit of previously applied internal links to detect potential topic/intent mismatches.
- * Never edits or deletes live page HTML or audit records.
+ * Strictly read-only comprehensive audit of previously applied internal links:
+ * detects anchor-destination mismatches, specialized destination misuse, duplicate links,
+ * broken/ineligible destination URLs, excessive linking, and irrelevant cross-topic links.
  */
 export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
-  const scoringConfig = await getScoringConfig();
-  const applied = await prisma.internalLinkSuggestion.findMany({
-    where: { status: "applied" },
-    include: {
-      sourcePage: { select: SOURCE_SELECT },
-      targetPage: { select: TARGET_SELECT },
-      destination: { select: DESTINATION_SELECT },
-    },
-    orderBy: { id: "desc" },
-    take: Math.min(300, Math.max(10, Number(limit) || 200)),
-  });
+  const [settings, scoringConfig, applied, openAudits] = await Promise.all([
+    getInternalLinkSettings(),
+    getScoringConfig(),
+    prisma.internalLinkSuggestion.findMany({
+      where: { status: "applied" },
+      include: {
+        sourcePage: { select: SOURCE_SELECT },
+        targetPage: { select: TARGET_SELECT },
+        destination: { select: DESTINATION_SELECT },
+      },
+      orderBy: { id: "desc" },
+      take: Math.min(300, Math.max(10, Number(limit) || 200)),
+    }),
+    prisma.internalLinkAudit.findMany({
+      where: { rolledBackAt: null },
+      select: { id: true, sourcePageId: true, suggestionIds: true, createdAt: true },
+      orderBy: { id: "desc" },
+      take: 150,
+    }),
+  ]);
+
+  // Build map suggestionId -> latest active audit record for manual rollback reference
+  const auditBySuggestionId = new Map();
+  for (const aud of openAudits) {
+    const sids = Array.isArray(aud.suggestionIds) ? aud.suggestionIds : [];
+    for (const sid of sids) {
+      if (!auditBySuggestionId.has(Number(sid))) {
+        auditBySuggestionId.set(Number(sid), aud.id);
+      }
+    }
+  }
+
+  // Analyze outgoing links per distinct source page once to spot duplicates & excessive links accurately
+  const sourceStatsById = new Map();
+  for (const item of applied) {
+    if (!item.sourcePage || sourceStatsById.has(item.sourcePageId)) continue;
+    const anchors = getAnchorLocations(item.sourcePage);
+    const pathCounts = new Map();
+    let totalInternalLinks = 0;
+    for (const a of anchors) {
+      const p = normalizeInternalPath(a.href, SITE_URL);
+      if (p) {
+        totalInternalLinks += 1;
+        pathCounts.set(p, (pathCounts.get(p) || 0) + 1);
+      }
+    }
+    sourceStatsById.set(item.sourcePageId, { totalInternalLinks, pathCounts });
+  }
+
+  const categoryBreakdown = {
+    anchorMismatch: 0,
+    specializedDestination: 0,
+    duplicateLinks: 0,
+    brokenUrls: 0,
+    excessiveLinking: 0,
+    irrelevantCrossTopic: 0,
+  };
 
   const rows = [];
   for (const item of applied) {
@@ -1242,20 +1495,73 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
       scoringConfig,
     });
     if (!analysis) continue;
+
+    const destPathRaw = item.destination?.path || (item.targetPage?.slug ? `/${item.targetPage.slug}` : "");
+    const normDestPath = normalizeInternalPath(destPathRaw, SITE_URL);
+    const srcStats = sourceStatsById.get(item.sourcePageId);
+    const duplicateCount = normDestPath && srcStats ? (srcStats.pathCounts.get(normDestPath) || 0) : 0;
+    const totalSourceLinks = srcStats?.totalInternalLinks || 0;
+
+    const issueTags = [];
+    const issueDetails = [];
+
+    const isBrokenDest =
+      (item.destination && (!item.destination.isEligible || !item.destination.isPublished || !item.destination.isIndexable || (item.destination.httpStatus && item.destination.httpStatus >= 400))) ||
+      (item.targetPage && (item.targetPage.status !== "published" || item.targetPage.noindex));
+    if (isBrokenDest) {
+      issueTags.push("broken_url");
+      categoryBreakdown.brokenUrls += 1;
+      issueDetails.push(`Destination URL is broken/ineligible${item.destination?.httpStatus ? ` (HTTP ${item.destination.httpStatus})` : ""}.`);
+    }
+
+    if (duplicateCount > 1) {
+      issueTags.push("duplicate_link");
+      categoryBreakdown.duplicateLinks += 1;
+      issueDetails.push(`Duplicate internal link (${duplicateCount} links to same destination on source page).`);
+    }
+
+    if (totalSourceLinks > settings.maxLinksPerPage) {
+      issueTags.push("excessive_linking");
+      categoryBreakdown.excessiveLinking += 1;
+      issueDetails.push(`Source page has ${totalSourceLinks} internal links (limit: ${settings.maxLinksPerPage}).`);
+    }
+
+    if (analysis.hardRejected || !analysis.valid) {
+      const rejText = String(analysis.rejectionReason || "");
+      if (/specialized/i.test(rejText)) {
+        issueTags.push("specialized_destination");
+        categoryBreakdown.specializedDestination += 1;
+      } else if (/topic mismatch/i.test(rejText) && analysis.sourceTopic !== analysis.destinationTopic) {
+        issueTags.push("irrelevant_cross_topic");
+        categoryBreakdown.irrelevantCrossTopic += 1;
+      } else {
+        issueTags.push("anchor_mismatch");
+        categoryBreakdown.anchorMismatch += 1;
+      }
+      issueDetails.push(rejText || analysis.explanation);
+    } else if (analysis.sourceTopic !== analysis.destinationTopic && analysis.score < scoringConfig.highConfidenceMin) {
+      issueTags.push("irrelevant_cross_topic");
+      categoryBreakdown.irrelevantCrossTopic += 1;
+      issueDetails.push(`Weak cross-topic link (${analysis.sourceTopic} → ${analysis.destinationTopic}, ${analysis.score}/100).`);
+    }
+
+    const flagged = issueTags.length > 0 || analysis.needsReview;
     rows.push({
       id: item.id,
+      auditId: auditBySuggestionId.get(item.id) || null,
       sourcePageId: item.sourcePageId,
       sourceTitle: item.sourcePage?.h1Title || "",
       sourceSlug: item.sourcePage?.slug || "",
       destinationTitle: item.destination?.title || item.targetPage?.h1Title || "",
-      destinationPath: item.destination?.path || (item.targetPage?.slug ? `/${item.targetPage.slug}` : ""),
+      destinationPath: destPathRaw,
       anchorText: item.anchorText,
       matchedPhrase: item.matchedPhrase,
       storedRelevance: item.relevance,
       currentScore: analysis.score,
       confidenceTier: analysis.confidenceTier,
-      flagged: !analysis.valid || analysis.hardRejected || analysis.needsReview,
-      reason: analysis.rejectionReason || analysis.explanation,
+      flagged,
+      issueTags,
+      reason: issueDetails.length ? issueDetails.join(" · ") : analysis.explanation,
       sourceTopic: analysis.sourceTopic,
       destinationTopic: analysis.destinationTopic,
       searchIntentCompatibility: analysis.searchIntentCompatibility,
@@ -1265,6 +1571,7 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
   return {
     totalAudited: rows.length,
     flaggedCount: rows.filter((r) => r.flagged).length,
+    categoryBreakdown,
     rows,
   };
 }

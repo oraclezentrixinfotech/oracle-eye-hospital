@@ -9,8 +9,9 @@ export async function POST(request) {
   if (!isAdmin()) return unauthorized();
   try {
     const body = await request.json().catch(() => ({}));
-    const batchSize = body?.batchSize ? Number(body.batchSize) : 500;
-    const summary = await revalidatePendingSuggestions({ batchSize });
+    const afterId = body?.afterId ? Number(body.afterId) : 0;
+    const batchSize = body?.batchSize ? Number(body.batchSize) : 40;
+    const summary = await revalidatePendingSuggestions({ afterId, batchSize });
     return NextResponse.json(summary);
   } catch (error) {
     return handleInternalLinkApiError(

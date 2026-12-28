@@ -1796,20 +1796,22 @@ const ORPHAN_SUGGESTION_SELECT = {
 };
 
 function attachOrphanAnalysisAndCounts(suggestions, dir, seoSourcesById = null, scoringConfig = DEFAULT_SCORING_CONFIG) {
-  return (suggestions || []).map((sug) => {
-    const destEntry = sug.destinationId
-      ? dir.pageByDestId?.get(sug.destinationId)
-      : sug.targetPageId
-      ? dir.pageBySeoId?.get(sug.targetPageId)
-      : null;
-    const fullSource = seoSourcesById?.get(sug.sourcePageId) || null;
-    const analysis = enrichSuggestionWithAnalysis(sug, { fullSource, scoringConfig });
-    return {
-      ...sug,
-      analysis,
-      destinationInboundLinks: destEntry?.inboundLinks ?? 0,
-    };
-  });
+  return (suggestions || [])
+    .map((sug) => {
+      const destEntry = sug.destinationId
+        ? dir.pageByDestId?.get(sug.destinationId)
+        : sug.targetPageId
+        ? dir.pageBySeoId?.get(sug.targetPageId)
+        : null;
+      const fullSource = seoSourcesById?.get(sug.sourcePageId) || null;
+      const analysis = enrichSuggestionWithAnalysis(sug, { fullSource, scoringConfig });
+      return {
+        ...sug,
+        analysis,
+        destinationInboundLinks: destEntry?.inboundLinks ?? 0,
+      };
+    })
+    .filter((sug) => !sug.analysis || sug.analysis.valid);
 }
 
 function findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConfig = DEFAULT_SCORING_CONFIG }) {

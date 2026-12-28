@@ -37,7 +37,11 @@ export async function GET(request, { params }) {
         : Promise.resolve(0),
     ]);
     return NextResponse.json({
-      suggestion: { ...suggestion, destinationInboundLinks: inboundCount },
+      suggestion: {
+        ...suggestion,
+        destinationInboundLinks: inboundCount,
+        authoritative: preview.authoritative,
+      },
       preview,
     });
   } catch (error) {
@@ -59,8 +63,8 @@ export async function PATCH(request, { params }) {
       include: SUGGESTION_INCLUDE,
     });
     if (!current) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
-    if (!["pending", "needs_review"].includes(current.status)) {
-      return NextResponse.json({ error: "Only pending or manual-review suggestions can be edited or rejected." }, { status: 409 });
+    if (!["pending", "needs_review", "invalid", "stale"].includes(current.status)) {
+      return NextResponse.json({ error: "Only unapplied suggestions can be edited or rejected." }, { status: 409 });
     }
     if (body.status === "rejected") {
       const updatedRejected = await prisma.internalLinkSuggestion.update({ where: { id }, data: { status: "rejected" }, include: SUGGESTION_INCLUDE });
@@ -108,6 +112,17 @@ export async function PATCH(request, { params }) {
       return NextResponse.json({ error: "Anchor label must be between 2 and 200 characters." }, { status: 400 });
     }
 
+    const auth = preview.authoritative;
+    const nextStatus =
+      preview.contentChanged || preview.isSelfLink || preview.destinationValid === false
+        ? "stale"
+        : !auth || auth.classification === "invalid" || !auth.canApprove
+        ? "invalid"
+        : auth.classification === "manual_review"
+        ? "needs_review"
+        : "pending";
+    const nextRelevance = auth?.relevance ?? 0;
+
     const updated = await prisma.internalLinkSuggestion.update({
       where: { id },
       data: {
@@ -115,13 +130,19 @@ export async function PATCH(request, { params }) {
         anchorText: finalAnchorText,
         destinationId: nextDestinationId,
         targetPageId: nextTargetPageId,
+        status: nextStatus,
+        relevance: nextRelevance,
       },
       include: SUGGESTION_INCLUDE,
     });
 
     // Always return fresh regenerated preview using latest saved values
     const freshPreview = await getInternalLinkPreview(updated);
-    return NextResponse.json({ ...updated, suggestion: updated, preview: freshPreview });
+    return NextResponse.json({
+      ...updated,
+      suggestion: { ...updated, authoritative: freshPreview.authoritative },
+      preview: freshPreview,
+    });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
     return handleInternalLinkApiError(`PATCH /api/admin/internal-links/suggestions/${id}`, error, "Failed to update suggestion.");
@@ -137,8 +158,8 @@ export async function POST(request, { params }) {
     if (body && typeof body === "object" && (body.matchedPhrase !== undefined || body.anchorText !== undefined || body.destinationId !== undefined || body.destinationUrl !== undefined)) {
       const current = await prisma.internalLinkSuggestion.findUnique({ where: { id } });
       if (!current) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
-      if (!["pending", "needs_review"].includes(current.status)) {
-        return NextResponse.json({ error: "Only pending or manual-review suggestions can be edited and approved." }, { status: 409 });
+      if (!["pending", "needs_review", "invalid", "stale"].includes(current.status)) {
+        return NextResponse.json({ error: "Only unapplied suggestions can be edited and approved." }, { status: 409 });
       }
 
       const matchedPhrase = body.matchedPhrase === undefined ? current.matchedPhrase : String(body.matchedPhrase || "").trim();
@@ -162,7 +183,7 @@ export async function POST(request, { params }) {
         anchorText: draftAnchorText,
         destinationId: nextDestinationId,
       });
-      if (!preflight.valid) {
+      if (!preflight.valid || !preflight.authoritative?.canApprove) {
         return NextResponse.json(
           { error: preflight.blockingReason || "Cannot approve this suggestion until validation issues are resolved.", preview: preflight },
           { status: 422 }
@@ -176,6 +197,8 @@ export async function POST(request, { params }) {
           anchorText: preflight.appliedAnchorText || draftAnchorText || matchedPhrase,
           destinationId: nextDestinationId,
           targetPageId: nextTargetPageId,
+          status: preflight.authoritative.classification === "manual_review" ? "needs_review" : "pending",
+          relevance: preflight.authoritative.relevance,
         },
       });
     }

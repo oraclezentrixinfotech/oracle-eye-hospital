@@ -252,9 +252,33 @@ export function transformHtmlWithLink(html, phrase, href, anchorText = "") {
   });
 
   if (!inserted) {
+    const tokens = String(phrase || "").trim().split(/\s+/).filter(Boolean);
+    const escapedPattern = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+    const probeRe = tokens.length ? new RegExp(`(^|[^\\p{L}\\p{N}])(${escapedPattern})(?=$|[^\\p{L}\\p{N}])`, "iu") : null;
+    if (probeRe) {
+      const inExistingAnchor = $("a").toArray().some((el) => probeRe.test($(el).text()));
+      if (inExistingAnchor) {
+        return {
+          ok: false,
+          alreadyAnchoredText: true,
+          reason: "This phrase occurrence is already linked inside an existing hyperlink and cannot be double-linked.",
+          html: null,
+          matchedText: null,
+        };
+      }
+      const inBlockedElement = $("h1,h2,h3,h4,h5,h6,button").toArray().some((el) => probeRe.test($(el).text()));
+      if (inBlockedElement) {
+        return {
+          ok: false,
+          reason: "Matched text appears inside a heading or button element, which is excluded from contextual link insertion.",
+          html: null,
+          matchedText: null,
+        };
+      }
+    }
     return {
       ok: false,
-      reason: "Text to find was not matched inside eligible paragraph text (or is already inside an existing link, heading, button, or script).",
+      reason: "Text to find was not found inside eligible paragraph text in this section.",
       html: null,
       matchedText: null,
     };

@@ -114,8 +114,13 @@ const TOPIC_RULES = [
   {
     cluster: "contact_lenses",
     subtopic: "contact_lenses",
-    test: (text) => /\b(contact[\s-]+lens(?:es)?|scleral[\s-]+lens(?:es)?|bostonsight|mini[\s-]+scleral|rgp[\s-]+lens(?:es)?|rigid[\s-]+gas[\s-]+permeable|orthokeratology|ortho[\s-]?k)\b/i.test(text),
+    test: (text) => /\b(contact[\s-]+lens(?:es)?|scleral[\s-]+lens(?:es)?|bostonsight|mini[\s-]+scleral|rgp[\s-]+lens(?:es)?|rigid[\s-]+gas[\s-]+permeable|orthokeratology|ortho[\s-]?k|aphakic[\s-]+contact)\b/i.test(text),
     subtopics: [
+      { id: "daily_disposable_lens", re: /\b(daily[\s-]+disposable|one[\s-]+day|1[\s-]+day|single[\s-]+use)\b/i, terms: ["daily disposable contact lenses", "daily disposable lens"] },
+      { id: "monthly_lens", re: /\b(monthly[\s-]+(?:disposable|contact|lens)|30[\s-]+day)\b/i, terms: ["monthly contact lenses", "monthly disposable contact lenses"] },
+      { id: "pediatric_aphakic_lens", re: /\b(pediatric[\s-]+aphakic|aphakic[\s-]+contact|aphakia|silsoft)\b/i, terms: ["pediatric aphakic contact lenses", "aphakic contact lenses"] },
+      { id: "toric_contact_lens", re: /\b(toric[\s-]+contact|astigmatism[\s-]+contact)\b/i, terms: ["toric contact lenses"] },
+      { id: "ortho_k_lens", re: /\b(orthokeratology|ortho[\s-]?k)\b/i, terms: ["orthokeratology", "ortho-k contact lenses"] },
       { id: "scleral_lens", re: /\b(scleral|bostonsight|mini[\s-]+scleral)\b/i, terms: ["scleral lens", "bostonsight scleral lens", "mini scleral lens"] },
       { id: "rgp_lens", re: /\b(rgp|keratoconus.*lens|rigid[\s-]+gas)\b/i, terms: ["rgp lens", "keratoconus contact lens"] },
       { id: "general_contact_lens", re: /./i, terms: ["contact lens service", "contact lenses", "contact lens"] },
@@ -171,6 +176,7 @@ const TOPIC_RULES = [
     subtopic: "cataract",
     test: (text) => /\b(cataract|phaco|phacoemulsification|motiyabind|intraocular[\s-]+lens|iol\b|monofocal|multifocal|trifocal|edof|toric[\s-]+lens|centurion[\s-]+vision|yag[\s-]+laser[\s-]+capsulotomy|posterior[\s-]+capsular|stitchless[\s-]+cataract)\b/i.test(text),
     subtopics: [
+      { id: "bilateral_cataract", re: /\b(both[\s-]+eyes|bilateral)\b/i, terms: ["cataract surgery for both eyes", "bilateral cataract surgery"] },
       { id: "monofocal_iol", re: /\bmonofocal\b/i, terms: ["monofocal iol", "monofocal lens"] },
       { id: "multifocal_iol", re: /\b(multifocal|trifocal|edof)\b/i, terms: ["multifocal lens cataract surgery", "multifocal iol", "trifocal lens", "edof lens"] },
       { id: "toric_iol", re: /\btoric\b/i, terms: ["toric iol", "astigmatism correction cataract"] },
@@ -242,7 +248,7 @@ const STRICT_SYNONYM_GROUPS = [
   {
     cluster: "cataract",
     subtopic: "cataract_surgery",
-    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phaco|stitchless[\s-]+cataract|micro[\s-]+incision[\s-]+cataract)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|second[\s-]+opinion|winter|review|diabetic[\s-]+retinopathy)\b/i.test(titleSlug),
+    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phaco|stitchless[\s-]+cataract|micro[\s-]+incision[\s-]+cataract)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|second[\s-]+opinion|winter|review|diabetic[\s-]+retinopathy|both[\s-]+eyes|bilateral|monofocal|multifocal|toric|pediatric|yag)\b/i.test(titleSlug),
     phrases: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "blade-free cataract surgery"],
   },
   {
@@ -290,8 +296,32 @@ const STRICT_SYNONYM_GROUPS = [
   {
     cluster: "contact_lenses",
     subtopic: "general_contact_lens",
-    trigger: (titleSlug) => /\bcontact[\s-]+lens(?:es)?[\s-]+(service|fitting|clinic)\b/i.test(titleSlug) || /^contact[\s-]+lens(?:es)?$/i.test(titleSlug),
+    trigger: (titleSlug) => /\bcontact[\s-]+lens(?:es)?[\s-]+(service|fitting|clinic)\b/i.test(titleSlug) || (/^contact[\s-]+lens(?:es)?$/i.test(titleSlug) && !/\b(daily|monthly|aphakic|pediatric|scleral|rgp|toric|ortho)\b/i.test(titleSlug)),
     phrases: ["contact lens service", "contact lenses", "contact lens fitting"],
+  },
+  {
+    cluster: "contact_lenses",
+    subtopic: "daily_disposable_lens",
+    trigger: (titleSlug) => /\b(daily[\s-]+disposable|one[\s-]+day|1[\s-]+day)\b/i.test(titleSlug),
+    phrases: ["daily disposable contact lenses", "daily disposable lenses"],
+  },
+  {
+    cluster: "contact_lenses",
+    subtopic: "monthly_lens",
+    trigger: (titleSlug) => /\bmonthly\b/i.test(titleSlug) && /\bcontact[\s-]+lens/i.test(titleSlug),
+    phrases: ["monthly contact lenses", "monthly disposable contact lenses"],
+  },
+  {
+    cluster: "contact_lenses",
+    subtopic: "pediatric_aphakic_lens",
+    trigger: (titleSlug) => /\b(pediatric[\s-]+aphakic|aphakic)\b/i.test(titleSlug),
+    phrases: ["pediatric aphakic contact lenses", "aphakic contact lenses"],
+  },
+  {
+    cluster: "cataract",
+    subtopic: "bilateral_cataract",
+    trigger: (titleSlug) => /\bcataract\b/i.test(titleSlug) && /\b(both[\s-]+eyes|bilateral)\b/i.test(titleSlug),
+    phrases: ["cataract surgery for both eyes", "bilateral cataract surgery"],
   },
   {
     cluster: "glaucoma",
@@ -471,6 +501,97 @@ export function classifySearchIntent({ path: pathname = "", title = "", sourceTy
   return { pageRole: "disease", searchIntent: "disease" };
 }
 
+// Specialized destination subtopics require either specialized anchor tokens OR explicit paragraph supporting context
+const SPECIALIZED_SUBTOPIC_META = {
+  daily_disposable_lens: { label: "Daily Disposable Contact Lenses", cueRe: /\b(daily[\s-]+disposable|one[\s-]+day|1[\s-]+day|single[\s-]+use)\b/i },
+  monthly_lens: { label: "Monthly Contact Lenses", cueRe: /\b(monthly[\s-]+(?:disposable|contact|lens|wear)|30[\s-]+day)\b/i },
+  pediatric_aphakic_lens: { label: "Pediatric Aphakic Contact Lenses", cueRe: /\b(aphakic|aphakia|pediatric.*lens|infant.*lens|silsoft)\b/i },
+  toric_contact_lens: { label: "Toric Contact Lenses", cueRe: /\b(toric|astigmatism.*lens)\b/i },
+  ortho_k_lens: { label: "Orthokeratology Lenses", cueRe: /\b(orthokeratology|ortho[\s-]?k)\b/i },
+  scleral_lens: { label: "Scleral Contact Lenses", cueRe: /\b(scleral|bostonsight|irregular[\s-]+cornea)\b/i },
+  rgp_lens: { label: "RGP Contact Lenses", cueRe: /\b(rgp|rigid[\s-]+gas[\s-]+permeable)\b/i },
+  bilateral_cataract: { label: "Bilateral Cataract Surgery (Both Eyes)", cueRe: /\b(both[\s-]+eyes|bilateral|sequential|same[\s-]+day)\b/i },
+  monofocal_iol: { label: "Monofocal IOL", cueRe: /\bmonofocal\b/i },
+  multifocal_iol: { label: "Multifocal / Trifocal IOL", cueRe: /\b(multifocal|trifocal|edof)\b/i },
+  toric_iol: { label: "Toric IOL", cueRe: /\btoric\b/i },
+  yag_capsulotomy: { label: "YAG Laser Capsulotomy", cueRe: /\b(yag|capsulotomy|posterior[\s-]+capsul|pco\b)\b/i },
+  pediatric_cataract: { label: "Pediatric Cataract Surgery", cueRe: /\b(pediatric|congenital|child(?:ren)?)\b/i },
+  cataract_cost_insurance: { label: "Cataract Cost / Insurance", cueRe: /\b(cost|price|fees|insurance|cashless|mediclaim|emi|ayushman)\b/i },
+  glaucoma_laser: { label: "Glaucoma Laser Treatment", cueRe: /\b(slt|selective[\s-]+laser|iridotomy)\b/i },
+  glaucoma_surgery: { label: "Glaucoma Surgery / Trabeculectomy", cueRe: /\btrabeculectomy\b/i },
+  anti_vegf: { label: "Anti-VEGF / Intravitreal Injection", cueRe: /\b(anti[\s-]+vegf|intravitreal|wet[\s-]+amd|macular[\s-]+edema)\b/i },
+  vitrectomy: { label: "Vitrectomy / Retinal Detachment", cueRe: /\b(vitrectomy|vitreous[\s-]+hemorrhage|retinal[\s-]+detachment)\b/i },
+  retinal_laser: { label: "Retinal Laser Treatment", cueRe: /\bretinal[\s-]+laser\b/i },
+  uveitis: { label: "Uveitis Treatment", cueRe: /\buveitis\b/i },
+  night_blindness: { label: "Night Blindness", cueRe: /\b(night[\s-]+blindness|nyctalopia)\b/i },
+  keratoconus: { label: "Keratoconus", cueRe: /\b(keratoconus|cross[\s-]+linking|cxl)\b/i },
+  white_spot: { label: "White Spot in Eye / Corneal Ulcer", cueRe: /\b(white[\s-]+spot|corneal[\s-]+ulcer|corneal[\s-]+scar|safed[\s-]+dhabba)\b/i },
+  pterygium: { label: "Pterygium", cueRe: /\bpterygium\b/i },
+  corneal_transplant: { label: "Corneal Transplant", cueRe: /\b(transplant|keratoplasty)\b/i },
+  watery_eyes: { label: "Watery Eyes / Epiphora", cueRe: /\b(watery[\s-]+eyes?|epiphora|tear[\s-]+duct|dcr)\b/i },
+  cvs_strain: { label: "Computer Vision Syndrome", cueRe: /\b(computer[\s-]+vision|digital[\s-]+eye[\s-]+strain)\b/i },
+  dry_eye_test: { label: "Dry Eye Diagnostic Test", cueRe: /\b(schirmer|tear[\s-]+film[\s-]+test|dry[\s-]+eye[\s-]+test)\b/i },
+};
+
+export function classifyConfidenceBucket({
+  valid = false,
+  hardRejected = false,
+  technicalBlocked = false,
+  notValidated = false,
+  score = 0,
+  highConfidenceMin = DEFAULT_SCORING_CONFIG.highConfidenceMin,
+  reviewMin = DEFAULT_SCORING_CONFIG.reviewMin,
+  matchType = "title_topic",
+}) {
+  if (notValidated) {
+    return {
+      classification: "not_validated",
+      confidenceTier: "not_validated",
+      badgeLabel: "Not validated",
+      badgeColor: "gray",
+      canApprove: false,
+    };
+  }
+  if (hardRejected || technicalBlocked || !valid || score < reviewMin) {
+    return {
+      classification: "invalid",
+      confidenceTier: "invalid",
+      badgeLabel: technicalBlocked && !hardRejected ? "Blocked" : "Invalid",
+      badgeColor: "red",
+      canApprove: false,
+    };
+  }
+  if (score < highConfidenceMin) {
+    return {
+      classification: "manual_review",
+      confidenceTier: "review",
+      badgeLabel: "Manual review",
+      badgeColor: "amber",
+      canApprove: true,
+    };
+  }
+  const highFloor = Math.min(99, Math.max(highConfidenceMin, Number(highConfidenceMin) + 4));
+  const isStrictHigh =
+    score >= highFloor ||
+    (score >= highConfidenceMin && ["explicit_rule", "exact_primary", "medical_synonym"].includes(matchType));
+  if (isStrictHigh) {
+    return {
+      classification: "high_confidence",
+      confidenceTier: "high",
+      badgeLabel: "High confidence",
+      badgeColor: "green",
+      canApprove: true,
+    };
+  }
+  return {
+    classification: "recommended",
+    confidenceTier: "recommended",
+    badgeLabel: "Recommended",
+    badgeColor: "teal",
+    canApprove: true,
+  };
+}
+
 export function buildDestinationTopicProfile(destination) {
   const pathValue = String(destination?.path || (destination?.slug ? `/${destination.slug}` : "/")).toLowerCase();
   const rawTitle = String(destination?.title || destination?.h1Title || "");
@@ -480,6 +601,7 @@ export function buildDestinationTopicProfile(destination) {
 
   // Classify strictly from Title + H1 + URL Slug — NOT polluted by secondary body keywords.
   const { topicCluster, subtopic } = detectTopicProfileFromText(primaryText, pathValue);
+  const specMeta = SPECIALIZED_SUBTOPIC_META[subtopic] || null;
   const { pageRole, searchIntent } = classifySearchIntent({
     path: pathValue,
     title: rawTitle,
@@ -501,7 +623,9 @@ export function buildDestinationTopicProfile(destination) {
       if (GENERIC_NON_ANCHOR_KEYWORDS.has(lower)) return false;
       if (BRAND_HOSPITAL_ANCHOR_RE.test(lower) && pageRole !== "hospital_location") return false;
       const kwProfile = detectTopicProfileFromText(lower, "");
-      return kwProfile.topicCluster === topicCluster && (kwProfile.subtopic === subtopic || topicCluster !== "dry_eye");
+      if (kwProfile.topicCluster !== topicCluster) return false;
+      if (specMeta && kwProfile.subtopic !== subtopic) return false;
+      return kwProfile.subtopic === subtopic || topicCluster !== "dry_eye";
     });
 
   return {
@@ -512,6 +636,9 @@ export function buildDestinationTopicProfile(destination) {
     primaryKeyword,
     topicCluster,
     subtopic,
+    isSpecialized: Boolean(specMeta),
+    specializationLabel: specMeta?.label || null,
+    specializationCueRe: specMeta?.cueRe || null,
     pageRole,
     searchIntent,
     approvedSecondaryKeywords,
@@ -789,30 +916,13 @@ export function checkAnchorDestinationCompatibility(anchorPhrase, destProfile, {
     };
   }
 
-  if (destProfile.topicCluster === "cataract") {
-    const specificDestIol = ["monofocal_iol", "multifocal_iol", "toric_iol", "yag_capsulotomy", "pediatric_cataract"].includes(destProfile.subtopic);
-    if (specificDestIol && anchorInfo.subtopic === "cataract_surgery") {
+  if (destProfile.isSpecialized && destProfile.specializationCueRe) {
+    const anchorMatchesSpecialized =
+      anchorInfo.subtopic === destProfile.subtopic || destProfile.specializationCueRe.test(anchorPhrase);
+    if (!anchorMatchesSpecialized) {
       return {
         compatible: false,
-        reason: `General anchor "${anchorPhrase}" should link to core Cataract Surgery rather than specialized sub-procedure "${destProfile.cleanTitle}".`,
-      };
-    }
-  }
-
-  if (destProfile.topicCluster === "contact_lenses" && /\bscleral|bostonsight|after[\s-]+lasik|keratoconus\b/i.test(destProfile.path)) {
-    if (!/\bscleral|bostonsight|keratoconus|irregular|post[\s-]+lasik\b/i.test(anchorPhrase)) {
-      return {
-        compatible: false,
-        reason: `General "${anchorPhrase}" anchor should link to Contact Lens Service rather than specialized "${destProfile.cleanTitle}".`,
-      };
-    }
-  }
-
-  if (destProfile.topicCluster === "retina") {
-    if (anchorInfo.subtopic === "diabetic_retinopathy" && !["diabetic_retinopathy", "retinal_laser", "retina_general"].includes(destProfile.subtopic)) {
-      return {
-        compatible: false,
-        reason: `"Diabetic retinopathy" should link to Diabetic Retinopathy or Retina Care rather than specialized "${destProfile.cleanTitle}".`,
+        reason: `General anchor "${anchorPhrase}" should link to the main service page rather than specialized "${destProfile.cleanTitle}" unless the anchor specifies that treatment.`,
       };
     }
   }
@@ -872,30 +982,44 @@ export function evaluateSuggestionRelevance({
 
   const compat = checkAnchorDestinationCompatibility(anchorPhrase, destProfile, { isRuleMatch });
   if (!compat.compatible) {
-    return buildRejectedEvaluation({
-      reason: compat.reason,
-      destProfile,
-      sourceProfile,
-      anchorPhrase,
-      matchType,
-      weights,
-      highConfidenceMin,
-      reviewMin,
-    });
+    // Allow specialized destination ONLY when paragraph text explicitly contains the specialized context AND it's not a cross-topic/intent hard block
+    const isSpecBlock =
+      destProfile.isSpecialized &&
+      destProfile.specializationCueRe &&
+      detectAnchorIntentAndTopic(anchorPhrase).topicCluster === destProfile.topicCluster &&
+      destProfile.specializationCueRe.test(`${sectionHeading} ${paragraphText}`.trim());
+
+    if (!isSpecBlock) {
+      return buildRejectedEvaluation({
+        reason: compat.reason,
+        destProfile,
+        sourceProfile,
+        anchorPhrase,
+        matchType,
+        weights,
+        highConfidenceMin,
+        reviewMin,
+      });
+    }
   }
 
-  const anchorInfo = compat.anchorInfo;
+  const anchorInfo = compat.anchorInfo || detectAnchorIntentAndTopic(anchorPhrase);
 
-  // 1. Primary topic match (max 35)
+  // 1. Primary topic & subtopic focus match (max 35) — shared medical cluster alone does NOT get top score
   let primaryTopicScore = 0;
   if (matchType === "explicit_rule" && anchorInfo.subtopic === destProfile.subtopic) {
     primaryTopicScore = weights.primaryTopic;
-  } else if (matchType === "exact_primary" || anchorInfo.subtopic === destProfile.subtopic) {
-    primaryTopicScore = Math.round(weights.primaryTopic * 0.94);
+  } else if ((matchType === "exact_primary" || matchType === "medical_synonym") && anchorInfo.subtopic === destProfile.subtopic) {
+    primaryTopicScore = Math.round(weights.primaryTopic * 0.97);
+  } else if (anchorInfo.subtopic === destProfile.subtopic) {
+    primaryTopicScore = Math.round(weights.primaryTopic * 0.91);
+  } else if (destProfile.isSpecialized) {
+    // Anchor itself is general while paragraph had specialized supporting context -> review/lower primary alignment
+    primaryTopicScore = Math.round(weights.primaryTopic * 0.65);
   } else if (matchType === "medical_synonym" || matchType === "title_topic") {
-    primaryTopicScore = Math.round(weights.primaryTopic * 0.89);
+    primaryTopicScore = Math.round(weights.primaryTopic * 0.78);
   } else {
-    primaryTopicScore = Math.round(weights.primaryTopic * 0.72);
+    primaryTopicScore = Math.round(weights.primaryTopic * 0.55);
   }
 
   // 2. Paragraph contextual relevance (max 25)
@@ -1008,33 +1132,44 @@ export function evaluateSuggestionRelevance({
     hardRejectReasons.push(`Destination title/slug does not focus on "${anchorPhrase}".`);
   }
 
-  let confidenceTier = "invalid";
-  let actionableStatus = "invalid";
   let hardRejected = hardRejectReasons.length > 0 || totalScore < reviewMin;
+  const effectiveScore = hardRejected && hardRejectReasons.length > 0 ? 0 : totalScore;
+  const bucket = classifyConfidenceBucket({
+    valid: !hardRejected,
+    hardRejected,
+    technicalBlocked: false,
+    notValidated: false,
+    score: effectiveScore,
+    highConfidenceMin,
+    reviewMin,
+    matchType,
+  });
 
-  if (!hardRejected) {
-    if (totalScore >= highConfidenceMin) {
-      confidenceTier = "high";
-      actionableStatus = "pending";
-    } else {
-      confidenceTier = "review";
-      actionableStatus = "needs_review";
-    }
-  }
+  const confidenceTier = bucket.confidenceTier;
+  const actionableStatus =
+    bucket.classification === "invalid"
+      ? "invalid"
+      : bucket.classification === "manual_review"
+      ? "needs_review"
+      : "pending";
 
   const rejectionReason = hardRejected
-    ? hardRejectReasons[0] || `Score ${totalScore}/100 is below minimum threshold (${reviewMin}).`
+    ? hardRejectReasons[0] || `Score ${effectiveScore}/100 is below minimum threshold (${reviewMin}).`
     : null;
 
   const explanation = hardRejected
     ? rejectionReason
-    : `${matchType.replaceAll("_", " ")} (${primaryTopicScore}/${weights.primaryTopic}) in ${destProfile.topicCluster} cluster; ${relationshipSummary.toLowerCase()}; ${intentCompatibilityLabel.toLowerCase()} (${totalScore}/100).`;
+    : `${matchType.replaceAll("_", " ")} (${primaryTopicScore}/${weights.primaryTopic}) in ${destProfile.topicCluster} cluster; ${relationshipSummary.toLowerCase()}; ${intentCompatibilityLabel.toLowerCase()} (${effectiveScore}/100).`;
 
   return {
     valid: !hardRejected,
     hardRejected,
-    score: totalScore,
-    relevance: Number((totalScore / 100).toFixed(2)),
+    score: effectiveScore,
+    relevance: Number((effectiveScore / 100).toFixed(2)),
+    classification: bucket.classification,
+    badgeLabel: bucket.badgeLabel,
+    badgeColor: bucket.badgeColor,
+    canApprove: bucket.canApprove,
     confidenceTier,
     recommendedStatus: actionableStatus,
     needsReview: actionableStatus === "needs_review",
@@ -1073,6 +1208,10 @@ function buildRejectedEvaluation({
     hardRejected: true,
     score: 0,
     relevance: 0,
+    classification: "invalid",
+    badgeLabel: "Invalid",
+    badgeColor: "red",
+    canApprove: false,
     confidenceTier: "invalid",
     recommendedStatus: "invalid",
     needsReview: false,
@@ -1117,6 +1256,9 @@ export function rankAndSelectBestCandidates(candidates = [], maxLinks = 5) {
     // Rank strictly by score, primary rule/exact match, canonical route (prefer root SEO/service over /services/ alias or cost/blog)
     group.sort((a, b) => {
       if (b.evaluation.score !== a.evaluation.score) return b.evaluation.score - a.evaluation.score;
+      const aGenBoost = a.destProfile?.isSpecialized ? 0 : 1;
+      const bGenBoost = b.destProfile?.isSpecialized ? 0 : 1;
+      if (bGenBoost !== aGenBoost) return bGenBoost - aGenBoost;
       const aRule = a.ruleId ? 1 : 0;
       const bRule = b.ruleId ? 1 : 0;
       if (bRule !== aRule) return bRule - aRule;

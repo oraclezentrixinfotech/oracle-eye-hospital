@@ -56,7 +56,7 @@ const DEFAULT_PAGE_FILTERS = {
 };
 const DEFAULT_OPPORTUNITY_FILTERS = {
   search: "",
-  status: "pending",
+  status: "all_pending",
   page: 1,
 };
 
@@ -771,8 +771,9 @@ export default function InternalLinksManager() {
   const [suggestions, setSuggestions] = useState([]);
   const [suggestionPagination, setSuggestionPagination] = useState(null);
   const [suggestionSummary, setSuggestionSummary] = useState(null);
+  const [suggestionActionableIds, setSuggestionActionableIds] = useState({ validIds: [], invalidIds: [] });
   const [suggestionFilterOptions, setSuggestionFilterOptions] = useState(null);
-  const [suggestionStatus, setSuggestionStatus] = useState("pending");
+  const [suggestionStatus, setSuggestionStatus] = useState("all_pending");
   const [suggestionSearch, setSuggestionSearch] = useState("");
   const [committedSuggestionSearch, setCommittedSuggestionSearch] = useState("");
   const [suggestionMinScore, setSuggestionMinScore] = useState("all");
@@ -782,6 +783,7 @@ export default function InternalLinksManager() {
   const [suggestionIntent, setSuggestionIntent] = useState("all");
   const [suggestionMatchType, setSuggestionMatchType] = useState("all");
   const [suggestionPage, setSuggestionPage] = useState(1);
+  const [revalidateProgress, setRevalidateProgress] = useState(null);
   const [revalidateSummary, setRevalidateSummary] = useState(null);
   const [appliedAuditReport, setAppliedAuditReport] = useState(null);
   const [selectedSuggestions, setSelectedSuggestions] = useState([]);
@@ -790,6 +792,7 @@ export default function InternalLinksManager() {
   const [editingSuggestion, setEditingSuggestion] = useState(null);
   const [editPreview, setEditPreview] = useState(null);
   const [editPreviewLoading, setEditPreviewLoading] = useState(false);
+  const revalidatingRef = useRef(false);
 
   const [rules, setRules] = useState([]);
   const [selectedDestination, setSelectedDestination] = useState(null);
@@ -958,14 +961,15 @@ export default function InternalLinksManager() {
     setSuggestions(data.rows);
     setSuggestionPagination(data.pagination);
     if (data.summary) setSuggestionSummary(data.summary);
+    if (data.actionableIds) setSuggestionActionableIds(data.actionableIds);
     if (data.filterOptions) setSuggestionFilterOptions(data.filterOptions);
-    if (Array.isArray(data.validSelectedIds)) {
+    if (Array.isArray(data.validSelectedIds) && ["valid", "high_confidence", "recommended"].includes(suggestionStatus)) {
       const validSet = new Set(data.validSelectedIds);
       setSelectedSuggestions((curr) => {
         const next = curr.filter((id) => validSet.has(id));
         return next.length === curr.length ? curr : next;
       });
-    } else if (!["pending", "needs_review"].includes(suggestionStatus)) {
+    } else if (!["all_pending", "valid", "high_confidence", "recommended", "needs_review", "invalid", "not_validated", "pending"].includes(suggestionStatus)) {
       setSelectedSuggestions([]);
     }
     loadedTabsRef.current.add("opportunities");
@@ -1236,7 +1240,7 @@ export default function InternalLinksManager() {
         if (targetEditId) {
           request(`${API}/suggestions/${targetEditId}`)
             .then((data) => {
-              if (data?.suggestion?.status === "pending") {
+              if (["pending", "needs_review", "invalid", "stale"].includes(data?.suggestion?.status)) {
                 if (draftEdit && draftEdit.id === targetEditId) {
                   setEditingSuggestion(draftEdit);
                 } else {
@@ -1984,18 +1988,149 @@ export default function InternalLinksManager() {
   }
 
   async function revalidateOpportunities() {
-    if (busy) return;
+    if (busy || revalidatingRef.current) return;
+    revalidatingRef.current = true;
     setBusy(true);
     setError("");
+    setRevalidateSummary(null);
+    let afterId = 0;
+    let done = false;
+    let totalInQueue = 0;
+    let totalProcessed = 0;
+    let validCount = 0;
+    let highConfidenceCount = 0;
+    let recommendedCount = 0;
+    let manualReviewCount = 0;
+    let invalidCount = 0;
+    let failedCount = 0;
+    let staleCount = 0;
+    const samples = [];
+
     try {
-      const summary = await request(`${API}/suggestions/revalidate`, { method: "POST", body: JSON.stringify({ batchSize: 500 }) });
-      setRevalidateSummary(summary);
-      notify(`Revalidated ${summary.totalEvaluated} pending suggestion(s): ${summary.validHighConfidence} high-confidence, ${summary.needsReview} manual review, ${summary.invalidated} invalidated.`);
+      while (!done) {
+        const batch = await request(`${API}/suggestions/revalidate`, {
+          method: "POST",
+          body: JSON.stringify({ afterId, batchSize: 40 }),
+        });
+        if (afterId === 0) totalInQueue = Number(batch.totalInQueue || batch.batchProcessed || 0);
+        totalProcessed += Number(batch.batchProcessed || 0);
+        validCount += Number(batch.validCount || 0);
+        highConfidenceCount += Number(batch.highConfidenceCount || 0);
+        recommendedCount += Number(batch.recommendedCount || 0);
+        manualReviewCount += Number(batch.manualReviewCount || 0);
+        invalidCount += Number(batch.invalidCount || 0);
+        failedCount += Number(batch.failedCount || 0);
+        staleCount += Number(batch.staleCount || 0);
+        for (const s of batch.samples || []) {
+          if (samples.length < 25) samples.push(s);
+        }
+        const remaining = Number(batch.remaining || 0);
+        const pct = totalInQueue > 0 ? Math.min(100, Math.round((totalProcessed / totalInQueue) * 100)) : 100;
+        setRevalidateProgress({
+          totalInQueue,
+          totalProcessed,
+          validCount,
+          manualReviewCount,
+          invalidCount,
+          failedCount,
+          staleCount,
+          remaining,
+          progressPercent: pct,
+        });
+        afterId = Number(batch.nextAfterId || 0);
+        done = Boolean(batch.done) || Number(batch.batchProcessed || 0) === 0;
+      }
+
+      const finalSummary = {
+        totalInQueue,
+        totalEvaluated: totalProcessed,
+        validCount,
+        validHighConfidence: highConfidenceCount,
+        recommendedCount,
+        needsReview: manualReviewCount,
+        invalidated: invalidCount,
+        failedCount,
+        stale: staleCount,
+        remaining: 0,
+        samples,
+      };
+      setRevalidateSummary(finalSummary);
+      notify(
+        `Revalidated ${totalProcessed} pending suggestion(s): ${validCount} valid (${highConfidenceCount} high-confidence, ${recommendedCount} recommended), ${manualReviewCount} manual review, ${invalidCount} invalid${failedCount ? `, ${failedCount} failed` : ""}.`
+      );
       await reloadAffectedData();
     } catch (reason) {
       notify(reason.message || "Failed to revalidate pending opportunities.", true);
     } finally {
+      revalidatingRef.current = false;
+      setRevalidateProgress(null);
       setBusy(false);
+    }
+  }
+
+  async function selectValidOpportunities() {
+    const validIds = suggestionActionableIds?.validIds?.length
+      ? suggestionActionableIds.validIds.slice(0, 100)
+      : suggestions.filter((row) => row.authoritative?.canApprove).map((row) => row.id);
+    if (!validIds.length) {
+      notify("No valid opportunities match the current filters.", true);
+      return;
+    }
+    setSelectedSuggestions(validIds);
+    notify(`Selected ${validIds.length} valid opportunity suggestion(s) eligible for approval.`);
+  }
+
+  async function bulkRejectInvalidOpportunities() {
+    if (busy) return;
+    const invalidIds = suggestionActionableIds?.invalidIds?.length
+      ? suggestionActionableIds.invalidIds
+      : suggestions.filter((row) => row.authoritative?.classification === "invalid").map((row) => row.id);
+    if (!invalidIds.length) {
+      notify("No invalid opportunities match the current filters.", true);
+      return;
+    }
+    if (!window.confirm(`Reject ${invalidIds.length} invalid or blocked suggestion(s)? Rejected records remain preserved for audit purposes and are not deleted.`)) {
+      return;
+    }
+    await bulkSuggestionAction("reject", { explicitIds: invalidIds, skipConfirm: true });
+  }
+
+  async function exportInvalidOpportunities() {
+    if (exportBusy) return;
+    setExportBusy(true);
+    try {
+      const params = new URLSearchParams({
+        status: "invalid",
+        format: "xlsx",
+        q: committedSuggestionSearch,
+      });
+      if (suggestionMinScore !== "all") params.set("minScore", suggestionMinScore);
+      if (suggestionSourceId !== "all") params.set("sourcePageId", suggestionSourceId);
+      if (suggestionDestId !== "all") params.set("destinationId", suggestionDestId);
+      if (suggestionTopic !== "all") params.set("topic", suggestionTopic);
+      if (suggestionIntent !== "all") params.set("intent", suggestionIntent);
+      if (suggestionMatchType !== "all") params.set("matchType", suggestionMatchType);
+
+      const response = await fetch(`${API}/suggestions/export?${params}`);
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.error || `Export failed (${response.status}).`);
+      }
+      const count = response.headers.get("X-Export-Count");
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `oracle-invalid-opportunities-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      notify(`Exported ${count ?? "all"} invalid/blocked suggestion(s) to Excel.`);
+    } catch (reason) {
+      notify(reason.message || "Failed to export invalid opportunities.", true);
+    } finally {
+      setExportBusy(false);
     }
   }
 
@@ -2014,9 +2149,26 @@ export default function InternalLinksManager() {
     }
   }
 
-  async function bulkSuggestionAction(action) {
-    if (!selectedSuggestions.length || busy) return;
-    const idsToProcess = [...new Set(selectedSuggestions)];
+  async function bulkSuggestionAction(action, opts = {}) {
+    const rawIds = Array.isArray(opts.explicitIds) ? opts.explicitIds : selectedSuggestions;
+    if (!rawIds.length || busy) return;
+    if (action === "reject" && !opts.skipConfirm) {
+      if (!window.confirm(`Reject ${rawIds.length} selected suggestion(s)? Rejected records remain preserved for audit purposes and are not deleted.`)) {
+        return;
+      }
+    }
+    let idsToProcess = [...new Set(rawIds)];
+    if (action === "approve") {
+      const invalidByLoaded = new Set(
+        suggestions.filter((r) => r.authoritative && !r.authoritative.canApprove).map((r) => r.id)
+      );
+      const filteredIds = idsToProcess.filter((id) => !invalidByLoaded.has(id));
+      if (!filteredIds.length) {
+        notify("None of the selected suggestions passed approval validation.", true);
+        return;
+      }
+      idsToProcess = filteredIds;
+    }
     const batchSize = action === "approve" ? 20 : 50;
     const savedPageScroll = getPageScrollTop();
     const savedOppsScroll = orphanOppsScrollRef.current ? orphanOppsScrollRef.current.scrollTop : null;
@@ -2644,25 +2796,45 @@ export default function InternalLinksManager() {
             }
           />
 
+          {revalidateProgress && (
+            <div style={{ marginBottom: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", fontSize: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontWeight: 700, color: "#0f766e" }}>
+                <span>Revalidating pending records in controlled batches… {revalidateProgress.progressPercent}%</span>
+                <span>{revalidateProgress.totalProcessed} / {revalidateProgress.totalInQueue} processed · {revalidateProgress.remaining} remaining</span>
+              </div>
+              <div style={{ height: 6, marginTop: 6, borderRadius: 9, background: "#ccfbf1", overflow: "hidden" }}>
+                <div style={{ width: `${revalidateProgress.progressPercent}%`, height: "100%", background: "#0d9488", transition: "width .2s" }} />
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                <Pill color="green">Valid: {revalidateProgress.validCount}</Pill>
+                <Pill color="amber">Manual review: {revalidateProgress.manualReviewCount}</Pill>
+                <Pill color="red">Invalid: {revalidateProgress.invalidCount}</Pill>
+                <Pill color="red">Failed: {revalidateProgress.failedCount}</Pill>
+                <Pill color="gray">Stale: {revalidateProgress.staleCount}</Pill>
+              </div>
+            </div>
+          )}
+
           {revalidateSummary && (
             <div style={{ marginBottom: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", fontSize: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <strong style={{ color: "#0f766e" }}>
-                  Revalidation Complete ({revalidateSummary.totalEvaluated} evaluated)
+                  Revalidation Complete — 100% ({revalidateSummary.totalEvaluated} total processed, {revalidateSummary.remaining} remaining)
                 </strong>
                 <button type="button" style={{ border: 0, background: "transparent", color: "#475569", cursor: "pointer", fontSize: 12 }} onClick={() => setRevalidateSummary(null)}>Dismiss</button>
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-                <Pill color="green">High confidence (90+): {revalidateSummary.validHighConfidence}</Pill>
-                <Pill color="amber">Manual review (80–89): {revalidateSummary.needsReview}</Pill>
-                <Pill color="red">Invalidated (&lt;80 / mismatch): {revalidateSummary.invalidated}</Pill>
-                <Pill color="gray">Stale / content changed: {revalidateSummary.stale}</Pill>
+                <Pill color="green">Valid: {revalidateSummary.validCount} ({revalidateSummary.validHighConfidence} high, {revalidateSummary.recommendedCount} rec)</Pill>
+                <Pill color="amber">Manual review: {revalidateSummary.needsReview}</Pill>
+                <Pill color="red">Invalid: {revalidateSummary.invalidated}</Pill>
+                <Pill color="red">Failed: {revalidateSummary.failedCount ?? 0}</Pill>
+                <Pill color="gray">Stale: {revalidateSummary.stale}</Pill>
               </div>
               {revalidateSummary.samples?.length > 0 && (
                 <div style={{ marginTop: 8, display: "grid", gap: 4, maxHeight: 150, overflow: "auto", color: "#334155" }}>
                   {revalidateSummary.samples.slice(0, 8).map((s) => (
                     <div key={s.id} style={{ fontSize: 11.5 }}>
-                      <Pill color={s.newStatus === "invalid" ? "red" : "amber"}>{s.newStatus.replace("_", " ")} ({s.score}/100)</Pill>{" "}
+                      <Pill color={s.newStatus === "invalid" || s.newStatus === "failed" ? "red" : "amber"}>{s.newStatus.replace("_", " ")} ({s.score}/100)</Pill>{" "}
                       “{s.anchorText}” → <strong>{s.destinationTitle}</strong>: {s.reason}
                     </div>
                   ))}
@@ -2672,59 +2844,71 @@ export default function InternalLinksManager() {
           )}
 
           {suggestionSummary && (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(140px,1fr))", gap: 8, marginBottom: 14 }}>
-              {[
-                { label: "High-confidence (pending)", val: suggestionSummary.highConfidenceCount, color: "#15803d", st: "pending" },
-                { label: "Manual review (80–89)", val: suggestionSummary.manualReviewCount, color: "#b45309", st: "needs_review" },
-                { label: "Invalidated / rejected", val: (suggestionSummary.invalidCount || 0) + (suggestionSummary.rejectedCount || 0), color: "#b91c1c", st: "invalid" },
-                { label: "Unique source pages", val: suggestionSummary.uniqueSourcesCount, color: "#0f766e", st: null },
-                { label: "Unique destinations", val: suggestionSummary.uniqueDestinationsCount, color: "#1d4ed8", st: null },
-              ].map((kpi) => (
-                <button
-                  key={kpi.label}
-                  type="button"
-                  onClick={() => {
-                    if (!kpi.st) return;
-                    setSuggestionStatus(kpi.st);
-                    setSuggestionPage(1);
-                    setSelectedSuggestions([]);
-                  }}
-                  style={{
-                    textAlign: "left",
-                    padding: "8px 10px",
-                    borderRadius: 8,
-                    border: `1px solid ${suggestionStatus === kpi.st ? "#0d9488" : "#e2e8f0"}`,
-                    background: suggestionStatus === kpi.st ? "#f0fdfa" : "#f8fafc",
-                    cursor: kpi.st ? "pointer" : "default",
-                  }}
-                >
-                  <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{kpi.label}</div>
-                  <div style={{ marginTop: 2, fontSize: 17, fontWeight: 850, color: kpi.color }}>{kpi.val ?? 0}</div>
-                </button>
-              ))}
+            <div style={{ marginBottom: 14 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(135px,1fr))", gap: 8 }}>
+                {[
+                  { label: "Total pending", val: suggestionSummary.totalPending, color: "#0f172a", st: "all_pending" },
+                  { label: "High confidence", val: suggestionSummary.highConfidenceCount, color: "#15803d", st: "high_confidence" },
+                  { label: "Recommended", val: suggestionSummary.recommendedCount, color: "#0f766e", st: "recommended" },
+                  { label: "Manual review required", val: suggestionSummary.manualReviewCount, color: "#b45309", st: "needs_review" },
+                  { label: "Invalid or blocked", val: suggestionSummary.invalidCount, color: "#b91c1c", st: "invalid" },
+                  { label: "Not validated", val: suggestionSummary.notValidatedCount, color: "#475569", st: "not_validated" },
+                ].map((kpi) => (
+                  <button
+                    key={kpi.label}
+                    type="button"
+                    onClick={() => {
+                      setSuggestionStatus(kpi.st);
+                      setSuggestionPage(1);
+                      setSelectedSuggestions([]);
+                    }}
+                    style={{
+                      textAlign: "left",
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: `1px solid ${suggestionStatus === kpi.st ? "#0d9488" : "#e2e8f0"}`,
+                      background: suggestionStatus === kpi.st ? "#f0fdfa" : "#f8fafc",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{kpi.label}</div>
+                    <div style={{ marginTop: 2, fontSize: 17, fontWeight: 850, color: kpi.color }}>{kpi.val ?? 0}</div>
+                  </button>
+                ))}
+              </div>
+              <div style={{ marginTop: 6, fontSize: 11.5, color: "#64748b", display: "flex", gap: 14, flexWrap: "wrap" }}>
+                <span>Reconciled: <strong>{(suggestionSummary.highConfidenceCount ?? 0) + (suggestionSummary.recommendedCount ?? 0) + (suggestionSummary.manualReviewCount ?? 0) + (suggestionSummary.invalidCount ?? 0) + (suggestionSummary.notValidatedCount ?? 0)}</strong> / {suggestionSummary.totalPending ?? 0} open</span>
+                <span>Unique source pages: <strong>{suggestionSummary.uniqueSourcesCount ?? 0}</strong></span>
+                <span>Unique destinations: <strong>{suggestionSummary.uniqueDestinationsCount ?? 0}</strong></span>
+                <span>Applied history: <strong>{suggestionSummary.appliedCount ?? 0}</strong> · Rejected archive: <strong>{suggestionSummary.rejectedCount ?? 0}</strong></span>
+              </div>
             </div>
           )}
 
-          <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
             <div style={{ position: "relative", flex: "1 1 210px" }}>
               <Search size={15} style={{ position: "absolute", left: 10, top: 12, color: "#94a3b8" }} />
               <input value={suggestionSearch} onChange={(event) => { setSuggestionSearch(event.target.value); setSuggestionPage(1); }} placeholder="Search phrase, source, or destination" style={{ ...inputStyle, paddingLeft: 32 }} />
             </div>
-            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); setSelectedSuggestions([]); }} style={{ ...inputStyle, width: "auto", minWidth: 135 }}>
+            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); setSelectedSuggestions([]); }} style={{ ...inputStyle, width: "auto", minWidth: 165 }}>
               {[
-                ["pending", "High confidence (pending)"],
+                ["all_pending", "All pending opportunities"],
+                ["valid", "Valid opportunities"],
+                ["high_confidence", "High confidence"],
+                ["recommended", "Recommended"],
                 ["needs_review", "Manual review"],
-                ["invalid", "Invalidated"],
+                ["invalid", "Invalid opportunities"],
+                ["not_validated", "Not validated"],
                 ["applied", "Applied"],
-                ["rejected", "Rejected"],
+                ["rejected", "Rejected (audit archive)"],
                 ["stale", "Stale"],
                 ["rolled_back", "Rolled back"],
-                ["all", "All statuses"],
+                ["all", "All records"],
               ].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <select value={suggestionMinScore} onChange={(event) => { setSuggestionMinScore(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 135 }}>
               <option value="all">Min score: All</option>
-              <option value="90">90+ High confidence</option>
+              <option value="90">90+ Valid</option>
               <option value="85">85+ Strong</option>
               <option value="80">80+ Qualified</option>
             </select>
@@ -2763,17 +2947,28 @@ export default function InternalLinksManager() {
               </select>
             )}
           </div>
-          {["pending", "needs_review"].includes(suggestionStatus) && suggestions.length > 0 && (
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12, padding: "9px 11px", borderRadius: 8, background: "#f8fafc" }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 7, color: "#475569", fontSize: 12, fontWeight: 650 }}>
-                <input type="checkbox" checked={allVisibleSuggestionsSelected} onChange={(event) => setSelectedSuggestions(event.target.checked ? [...new Set([...selectedSuggestions, ...suggestions.map((row) => row.id)])] : selectedSuggestions.filter((id) => !suggestions.some((row) => row.id === id)))} />
-                Select visible
-              </label>
+          {["all_pending", "valid", "high_confidence", "recommended", "needs_review", "invalid", "not_validated", "pending"].includes(suggestionStatus) && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12, padding: "9px 11px", borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+              {suggestions.length > 0 && (
+                <label style={{ display: "flex", alignItems: "center", gap: 7, color: "#475569", fontSize: 12, fontWeight: 650 }}>
+                  <input type="checkbox" checked={allVisibleSuggestionsSelected} onChange={(event) => setSelectedSuggestions(event.target.checked ? [...new Set([...selectedSuggestions, ...suggestions.map((row) => row.id)])] : selectedSuggestions.filter((id) => !suggestions.some((row) => row.id === id)))} />
+                  Select visible
+                </label>
+              )}
+              <button type="button" style={subtleButton} disabled={busy || !(suggestionActionableIds?.validIds?.length)} onClick={selectValidOpportunities}>
+                <Check size={13} />Select valid opportunities ({suggestionActionableIds?.validIds?.length ?? 0})
+              </button>
+              <button type="button" style={{ ...subtleButton, color: "#b91c1c", borderColor: "#fecaca" }} disabled={busy || !(suggestionActionableIds?.invalidIds?.length)} onClick={bulkRejectInvalidOpportunities}>
+                <X size={13} />Bulk reject invalid ({suggestionActionableIds?.invalidIds?.length ?? 0})
+              </button>
+              <button type="button" style={subtleButton} disabled={exportBusy || !(suggestionActionableIds?.invalidIds?.length)} onClick={exportInvalidOpportunities}>
+                <Download size={13} />{exportBusy ? "Exporting…" : "Export invalid opportunities"}
+              </button>
               {selectedSuggestions.length > 0 && <>
                 <span style={{ color: "#64748b", fontSize: 12 }}>{selectedSuggestions.length} selected</span>
                 <button type="button" style={{ border: 0, background: "transparent", color: "#0f766e", fontSize: 12, fontWeight: 650, cursor: "pointer", padding: "2px 4px" }} disabled={busy} onClick={() => setSelectedSuggestions([])}>Clear</button>
-                <button type="button" style={primaryButton} disabled={busy} onClick={() => bulkSuggestionAction("approve")}>{busy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}{busy ? "Approving…" : "Approve selected"}</button>
-                <button type="button" style={subtleButton} disabled={busy} onClick={() => bulkSuggestionAction("reject")}><X size={14} />Reject</button>
+                <button type="button" style={primaryButton} disabled={busy || !selectedSuggestions.some((id) => !suggestions.some((r) => r.id === id && r.authoritative && !r.authoritative.canApprove))} onClick={() => bulkSuggestionAction("approve")}>{busy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}{busy ? "Approving…" : "Approve selected"}</button>
+                <button type="button" style={subtleButton} disabled={busy} onClick={() => bulkSuggestionAction("reject")}><X size={14} />Reject selected</button>
                 <button type="button" style={subtleButton} disabled={busy} onClick={() => bulkSuggestionAction("remove")}><Trash2 size={14} />Remove</button>
               </>}
             </div>
@@ -2781,22 +2976,31 @@ export default function InternalLinksManager() {
           <div style={{ display: "grid", gap: 10 }}>
             {suggestions.map((item) => {
               const target = getSuggestionTargetDisplay(item);
+              const auth = item.authoritative || null;
               const analysis = item.analysis || null;
-              const scoreNum = analysis?.score ?? Math.round((item.relevance || 0) * 100);
+              const scoreNum = auth?.score ?? analysis?.score ?? Math.round((item.relevance || 0) * 100);
               const inboundCount = item.destinationInboundLinks ?? item.targetPage?.internalLinkMetric?.inboundLinks ?? 0;
+              const isActionableOpen = ["pending", "needs_review", "invalid", "stale"].includes(item.status);
+              const canApproveItem = isActionableOpen && Boolean(auth ? auth.canApprove : (!analysis?.hardRejected && scoreNum >= 80));
+              const badgeLabel =
+                !isActionableOpen
+                  ? item.status.replaceAll("_", " ")
+                  : auth?.badgeLabel || (item.status === "needs_review" ? "Manual review" : item.status === "invalid" ? "Invalid" : "Pending");
+              const badgeColor =
+                !isActionableOpen
+                  ? (item.status === "applied" ? "teal" : "gray")
+                  : auth?.badgeColor || "gray";
               return (
-              <article key={item.id} style={{ padding: 14, border: `1px solid ${analysis?.hardRejected || item.status === "invalid" ? "#fecaca" : item.status === "needs_review" ? "#fde68a" : "#e2e8f0"}`, borderRadius: 9, background: "#fff" }}>
+              <article key={item.id} style={{ padding: 14, border: `1px solid ${badgeColor === "red" ? "#fecaca" : badgeColor === "amber" ? "#fde68a" : "#e2e8f0"}`, borderRadius: 9, background: "#fff" }}>
                 <div style={{ display: "flex", gap: 11, alignItems: "flex-start" }}>
-                  {["pending", "needs_review"].includes(item.status) && <input type="checkbox" checked={selectedSuggestions.includes(item.id)} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} aria-label={`Select suggestion ${item.id}`} style={{ marginTop: 4 }} />}
+                  {isActionableOpen && <input type="checkbox" checked={selectedSuggestions.includes(item.id)} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} aria-label={`Select suggestion ${item.id}`} style={{ marginTop: 4 }} />}
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                      <Pill color={item.status === "pending" ? "green" : item.status === "needs_review" ? "amber" : item.status === "applied" ? "teal" : ["invalid", "stale"].includes(item.status) ? "red" : "gray"}>
-                        {item.status === "pending" ? "High confidence" : item.status.replace("_", " ")}
-                      </Pill>
+                      <Pill color={badgeColor}>{badgeLabel}</Pill>
                       <Pill color={scoreNum >= 90 ? "green" : scoreNum >= 80 ? "amber" : "red"}>{scoreNum}/100 relevance</Pill>
-                      {analysis?.matchType && <Pill color="blue">{analysis.matchType.replaceAll("_", " ")}</Pill>}
-                      {analysis?.destinationTopic && <Pill color="gray">Topic: {analysis.destinationTopic.replaceAll("_", " ")}</Pill>}
-                      {analysis?.destinationIntent && <Pill color="gray">Intent: {analysis.destinationIntent.replaceAll("_", " ")}</Pill>}
+                      {(auth?.matchType || analysis?.matchType) && <Pill color="blue">{(auth?.matchType || analysis?.matchType).replaceAll("_", " ")}</Pill>}
+                      {(auth?.destinationTopic || analysis?.destinationTopic) && <Pill color="gray">Topic: {(auth?.destinationTopic || analysis?.destinationTopic).replaceAll("_", " ")}</Pill>}
+                      {(auth?.destinationIntent || analysis?.destinationIntent) && <Pill color="gray">Intent: {(auth?.destinationIntent || analysis?.destinationIntent).replaceAll("_", " ")}</Pill>}
                       <Pill color={inboundCount === 0 ? "amber" : "teal"}>{inboundCount} in</Pill>
                     </div>
                     <div style={{ marginTop: 8, color: "#0f172a", fontSize: 14, fontWeight: 750 }}>
@@ -2806,8 +3010,8 @@ export default function InternalLinksManager() {
                     </div>
                     <div style={{ marginTop: 5, color: "#64748b", fontSize: 12 }}>
                       Link <strong style={{ color: "#334155" }}>{item.matchedPhrase}</strong> as “{item.anchorText}” ·{" "}
-                      {analysis?.destinationPrimaryKeyword && (
-                        <>Primary KW: <strong style={{ color: "#334155" }}>{analysis.destinationPrimaryKeyword}</strong> · </>
+                      {(auth?.destinationPrimaryKeyword || analysis?.destinationPrimaryKeyword) && (
+                        <>Primary KW: <strong style={{ color: "#334155" }}>{auth?.destinationPrimaryKeyword || analysis?.destinationPrimaryKeyword}</strong> · </>
                       )}
                       {target.url ? (
                         <a href={target.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>
@@ -2817,15 +3021,15 @@ export default function InternalLinksManager() {
                         <code>{target.href}</code>
                       )}
                     </div>
-                    {analysis?.explanation && (
-                      <div style={{ marginTop: 6, padding: "6px 9px", borderRadius: 6, background: analysis.hardRejected ? "#fef2f2" : "#f8fafc", color: analysis.hardRejected ? "#991b1b" : "#475569", fontSize: 11.5 }}>
-                        <strong>{analysis.hardRejected ? "Flag / Rejection reason:" : "Why selected:"}</strong> {analysis.rejectionReason || analysis.explanation}
+                    {(auth?.blockingReason || auth?.explanation || analysis?.explanation) && (
+                      <div style={{ marginTop: 6, padding: "6px 9px", borderRadius: 6, background: !canApproveItem && isActionableOpen ? "#fef2f2" : "#f8fafc", color: !canApproveItem && isActionableOpen ? "#991b1b" : "#475569", fontSize: 11.5 }}>
+                        <strong>{!canApproveItem && isActionableOpen ? "Flag / Blocking reason:" : "Why selected:"}</strong> {(!canApproveItem ? auth?.blockingReason : null) || auth?.rejectionReason || auth?.explanation || analysis?.rejectionReason || analysis?.explanation}
                       </div>
                     )}
                     <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 11 }}>
                       <button type="button" style={subtleButton} onClick={() => openPreview(item.id)}><FileText size={13} />Preview</button>
-                      {["pending", "needs_review"].includes(item.status) && <>
-                        <button type="button" style={{ ...primaryButton, opacity: (busy || analysis?.hardRejected) ? 0.5 : 1 }} disabled={busy || Boolean(analysis?.hardRejected)} onClick={() => suggestionAction(item.id, "approve")}><Check size={14} />Approve</button>
+                      {isActionableOpen && <>
+                        <button type="button" style={{ ...primaryButton, opacity: (busy || !canApproveItem) ? 0.5 : 1, cursor: (busy || !canApproveItem) ? "not-allowed" : "pointer" }} disabled={busy || !canApproveItem} onClick={() => suggestionAction(item.id, "approve")}><Check size={14} />Approve</button>
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => editingSuggestion?.id === item.id ? setEditingSuggestion(null) : startEditingSuggestion(item)}><Settings2 size={13} />{editingSuggestion?.id === item.id ? "Close edit" : "Edit"}</button>
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(item.id, "reject")}><X size={14} />Reject</button>
                       </>}
@@ -2844,14 +3048,19 @@ export default function InternalLinksManager() {
                               <Pill color="gray">Checking live match…</Pill>
                             ) : editPreview ? (
                               <>
-                                <Pill color={editPreview.matchFound ? "green" : "red"}>
-                                  {editPreview.matchFound ? `Match: "${editPreview.matchedText}"` : "Keyword not found"}
+                                {editPreview.authoritative && (
+                                  <Pill color={editPreview.authoritative.badgeColor}>
+                                    {editPreview.authoritative.badgeLabel} ({editPreview.authoritative.score}/100)
+                                  </Pill>
+                                )}
+                                <Pill color={editPreview.matchFound ? "green" : editPreview.alreadyAnchoredText ? "amber" : "red"}>
+                                  {editPreview.matchFound ? `Match: "${editPreview.matchedText}"` : editPreview.alreadyAnchoredText ? "Already linked in paragraph" : "Keyword not found"}
                                 </Pill>
                                 <Pill color={editPreview.destinationValid ? "green" : "red"}>
                                   {editPreview.destinationValid ? "Destination valid" : "Destination invalid"}
                                 </Pill>
-                                <Pill color={editPreview.hyperlinkGenerated && !editPreview.alreadyLinked && !editPreview.isSelfLink ? "teal" : "red"}>
-                                  {editPreview.valid ? "Hyperlink ready" : "Approval blocked"}
+                                <Pill color={editPreview.valid && editPreview.authoritative?.canApprove ? "teal" : "red"}>
+                                  {editPreview.valid && editPreview.authoritative?.canApprove ? "Hyperlink ready" : "Approval blocked"}
                                 </Pill>
                               </>
                             ) : null}
@@ -2946,8 +3155,8 @@ export default function InternalLinksManager() {
                           </button>
                           <button
                             type="button"
-                            style={{ ...primaryButton, opacity: (busy || editPreviewLoading || !editPreview?.valid) ? 0.55 : 1, cursor: (busy || editPreviewLoading || !editPreview?.valid) ? "not-allowed" : "pointer" }}
-                            disabled={busy || editPreviewLoading || !editPreview?.valid}
+                            style={{ ...primaryButton, opacity: (busy || editPreviewLoading || !editPreview?.valid || !editPreview?.authoritative?.canApprove) ? 0.55 : 1, cursor: (busy || editPreviewLoading || !editPreview?.valid || !editPreview?.authoritative?.canApprove) ? "not-allowed" : "pointer" }}
+                            disabled={busy || editPreviewLoading || !editPreview?.valid || !editPreview?.authoritative?.canApprove}
                             onClick={saveAndApproveSuggestion}
                           >
                             <CheckCheck size={14} />Save &amp; Approve
@@ -3469,25 +3678,45 @@ export default function InternalLinksManager() {
                 </strong>
                 <button type="button" style={{ border: 0, background: "transparent", color: "#475569", cursor: "pointer", fontSize: 12 }} onClick={() => setAppliedAuditReport(null)}>Close</button>
               </div>
+              {appliedAuditReport.categoryBreakdown && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                  <Pill color={appliedAuditReport.categoryBreakdown.anchorMismatch ? "red" : "gray"}>Anchor mismatch: {appliedAuditReport.categoryBreakdown.anchorMismatch}</Pill>
+                  <Pill color={appliedAuditReport.categoryBreakdown.specializedDestination ? "amber" : "gray"}>Specialized dest: {appliedAuditReport.categoryBreakdown.specializedDestination}</Pill>
+                  <Pill color={appliedAuditReport.categoryBreakdown.duplicateLinks ? "amber" : "gray"}>Duplicate links: {appliedAuditReport.categoryBreakdown.duplicateLinks}</Pill>
+                  <Pill color={appliedAuditReport.categoryBreakdown.brokenUrls ? "red" : "gray"}>Broken URLs: {appliedAuditReport.categoryBreakdown.brokenUrls}</Pill>
+                  <Pill color={appliedAuditReport.categoryBreakdown.excessiveLinking ? "amber" : "gray"}>Excessive linking: {appliedAuditReport.categoryBreakdown.excessiveLinking}</Pill>
+                  <Pill color={appliedAuditReport.categoryBreakdown.irrelevantCrossTopic ? "amber" : "gray"}>Cross-topic: {appliedAuditReport.categoryBreakdown.irrelevantCrossTopic}</Pill>
+                </div>
+              )}
               {appliedAuditReport.rows?.filter((r) => r.flagged).length > 0 ? (
-                <div style={{ marginTop: 8, display: "grid", gap: 6, maxHeight: 240, overflow: "auto" }}>
+                <div style={{ marginTop: 8, display: "grid", gap: 6, maxHeight: 260, overflow: "auto" }}>
                   {appliedAuditReport.rows.filter((r) => r.flagged).map((r) => (
                     <div key={r.id} style={{ padding: 9, background: "#fff", borderRadius: 7, border: "1px solid #fde68a", fontSize: 12 }}>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         <Pill color="red">Flagged ({r.currentScore}/100)</Pill>
+                        {(r.issueTags || []).map((tag) => (
+                          <Pill key={tag} color="amber">{tag.replaceAll("_", " ")}</Pill>
+                        ))}
                         <a href={`/${r.sourceSlug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700 }}>{r.sourceTitle}</a>
                         <span>→</span>
                         <a href={r.destinationPath || "#"} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700 }}>{r.destinationTitle}</a>
                         <Pill color="gray">{r.sourceTopic} → {r.destinationTopic}</Pill>
                       </div>
-                      <div style={{ marginTop: 4, color: "#92400e" }}>
-                        Anchor “{r.anchorText}”: {r.reason} (Manual Undo available in history below if needed.)
+                      <div style={{ marginTop: 4, color: "#92400e", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span>Anchor “{r.anchorText}”: {r.reason}</span>
+                        {r.auditId ? (
+                          <button type="button" style={{ ...subtleButton, padding: "4px 8px", fontSize: 11 }} disabled={busy} onClick={() => rollback(r.auditId)}>
+                            <Undo2 size={12} />Undo change (History #{r.auditId})
+                          </button>
+                        ) : (
+                          <span style={{ fontSize: 11, color: "#64748b" }}>Manual review in page editor</span>
+                        )}
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div style={{ marginTop: 6, fontSize: 12, color: "#0f766e" }}>All audited applied links passed topic &amp; search-intent compatibility checks.</div>
+                <div style={{ marginTop: 6, fontSize: 12, color: "#0f766e" }}>All audited applied links passed topic, duplicate, link-limit, and URL checks.</div>
               )}
             </div>
           )}
@@ -3906,7 +4135,9 @@ export default function InternalLinksManager() {
         const previewTarget = getSuggestionTargetDisplay(preview.suggestion);
         const sourceHref = preview.suggestion.sourcePage?.slug ? `/${preview.suggestion.sourcePage.slug}` : "#";
         const ra = preview.preview?.relevanceAnalysis || null;
-        const canApprovePreview = ["pending", "needs_review"].includes(preview.suggestion.status);
+        const pAuth = preview.preview?.authoritative || null;
+        const isActionablePreview = ["pending", "needs_review", "invalid", "stale"].includes(preview.suggestion.status);
+        const canApprovePreview = isActionablePreview && Boolean(preview.preview?.valid && (pAuth ? pAuth.canApprove : true));
         return (
         <div role="dialog" aria-modal="true" aria-label="Internal link content preview" onClick={() => closePreviewModal()} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
           <section
@@ -3919,12 +4150,12 @@ export default function InternalLinksManager() {
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>Before &amp; after content preview</h2>
-                  <Pill color={preview.suggestion.status === "pending" ? "green" : preview.suggestion.status === "needs_review" ? "amber" : preview.suggestion.status === "applied" ? "teal" : "gray"}>
-                    {preview.suggestion.status === "pending" ? "High confidence" : preview.suggestion.status.replace("_", " ")}
+                  <Pill color={isActionablePreview ? (pAuth?.badgeColor || "gray") : (preview.suggestion.status === "applied" ? "teal" : "gray")}>
+                    {isActionablePreview ? (pAuth?.badgeLabel || preview.suggestion.status.replace("_", " ")) : preview.suggestion.status.replace("_", " ")}
                   </Pill>
-                  {ra && (
-                    <Pill color={ra.score >= 90 ? "green" : ra.score >= 80 ? "amber" : "red"}>
-                      Score: {ra.score}/100
+                  {(pAuth || ra) && (
+                    <Pill color={(pAuth?.score ?? ra?.score ?? 0) >= 90 ? "green" : (pAuth?.score ?? ra?.score ?? 0) >= 80 ? "amber" : "red"}>
+                      Score: {pAuth?.score ?? ra?.score ?? 0}/100
                     </Pill>
                   )}
                 </div>
@@ -4010,7 +4241,7 @@ export default function InternalLinksManager() {
             ) : <p style={{ padding: 14, color: "#b91c1c" }}>This content changed after scanning, or the destination is no longer eligible. Run a fresh scan.</p>}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap", marginTop: 16 }}>
               <button type="button" style={subtleButton} onClick={() => closePreviewModal()}>Close preview</button>
-              {canApprovePreview && (
+              {isActionablePreview && (
                 <>
                   <button
                     type="button"
@@ -4035,8 +4266,8 @@ export default function InternalLinksManager() {
                   </button>
                   <button
                     type="button"
-                    style={{ ...primaryButton, opacity: (busy || !preview.preview?.valid) ? 0.55 : 1, cursor: (busy || !preview.preview?.valid) ? "not-allowed" : "pointer" }}
-                    disabled={busy || !preview.preview?.valid}
+                    style={{ ...primaryButton, opacity: (busy || !canApprovePreview) ? 0.55 : 1, cursor: (busy || !canApprovePreview) ? "not-allowed" : "pointer" }}
+                    disabled={busy || !canApprovePreview}
                     onClick={() => suggestionAction(preview.suggestion.id, "approve", { openNext: true })}
                   >
                     <CheckCheck size={14} />Approve &amp; Next

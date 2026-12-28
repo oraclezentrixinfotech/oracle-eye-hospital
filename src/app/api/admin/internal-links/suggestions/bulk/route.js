@@ -23,6 +23,14 @@ export async function POST(request) {
     }
     if (body.action === "approve") {
       const result = await applyInternalLinkSuggestions(ids);
+      const appliedCount = (result.results || []).filter((r) => r.status === "applied").length;
+      if (appliedCount === 0) {
+        const firstReason = result.results?.[0]?.reason || "No selected suggestions passed approval validation.";
+        return NextResponse.json(
+          { error: firstReason, results: result.results || [], changedPages: [] },
+          { status: 422 }
+        );
+      }
       for (const page of result.changedPages) {
         revalidatePath(`/${page.slug}`);
         revalidatePath(`/services/${page.slug}`);
@@ -31,7 +39,7 @@ export async function POST(request) {
     }
     if (body.action === "reject") {
       const result = await prisma.internalLinkSuggestion.updateMany({
-        where: { id: { in: ids }, status: { in: ["pending", "needs_review", "invalid"] } },
+        where: { id: { in: ids }, status: { in: ["pending", "needs_review", "invalid", "stale"] } },
         data: { status: "rejected" },
       });
       invalidateOrphanDirectoryCache();
