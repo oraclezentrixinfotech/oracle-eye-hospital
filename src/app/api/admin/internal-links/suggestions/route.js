@@ -29,7 +29,12 @@ export async function GET(request) {
           }
         : {}),
     };
-    const [rows, total] = await Promise.all([
+    const rawCheckIds = (params.get("checkIds") || "")
+      .split(",")
+      .map((item) => Number.parseInt(item.trim(), 10))
+      .filter((id) => Number.isInteger(id) && id > 0)
+      .slice(0, 200);
+    const [rows, total, pendingCheckRows] = await Promise.all([
       prisma.internalLinkSuggestion.findMany({
         where,
         select: {
@@ -74,10 +79,17 @@ export async function GET(request) {
         take: pageSize,
       }),
       prisma.internalLinkSuggestion.count({ where }),
+      rawCheckIds.length
+        ? prisma.internalLinkSuggestion.findMany({
+            where: { id: { in: rawCheckIds }, status: "pending" },
+            select: { id: true },
+          })
+        : Promise.resolve(null),
     ]);
     return NextResponse.json({
       rows,
       pagination: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) },
+      ...(pendingCheckRows ? { validSelectedIds: pendingCheckRows.map((row) => row.id) } : {}),
     });
   } catch (error) {
     return handleInternalLinkApiError("GET /api/admin/internal-links/suggestions", error, "Failed to load linking opportunities.");

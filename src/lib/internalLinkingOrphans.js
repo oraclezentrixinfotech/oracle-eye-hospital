@@ -1770,6 +1770,173 @@ async function resolveTargetEntries(dir, { destinationKeys = [], allOrphans = fa
   return selected;
 }
 
+const ORPHAN_SUGGESTION_SELECT = {
+  id: true,
+  sourcePageId: true,
+  targetPageId: true,
+  destinationId: true,
+  matchedPhrase: true,
+  anchorText: true,
+  location: true,
+  relevance: true,
+  status: true,
+  createdAt: true,
+  sourcePage: { select: { id: true, slug: true, h1Title: true, status: true, noindex: true } },
+  targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, status: true, noindex: true } },
+  destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, category: true, isEligible: true } },
+};
+
+function findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }) {
+  const matches = [];
+  if (!phrases.length || !publishedBlogs.length) return matches;
+
+  for (const blog of publishedBlogs) {
+    const blogPath = stripTrailingSlashes(`/blog/${blog.slug}`);
+    if (blogPath === target.path) continue;
+    const locations = getBlogLocations(blog);
+    let alreadyLinkedInBlog = false;
+    let firstBlogMatch = null;
+    for (const loc of locations) {
+      const $ = load(String(loc.html || ""), null, false);
+      $("a").each((_, el) => {
+        const norm = normalizeInternalPath(String($(el).attr("href") || ""), SITE_URL);
+        if (norm && stripTrailingSlashes(norm) === target.path) {
+          alreadyLinkedInBlog = true;
+        }
+      });
+      if (alreadyLinkedInBlog) break;
+      if (!firstBlogMatch) {
+        for (const entry of phrases) {
+          const tx = transformHtmlWithLink(loc.html, entry.phrase, target.canonicalUrl);
+          if (tx.ok) {
+            const rel = scoreContentRelevance(target, { title: blog.title, keywords: blog.category }, entry.phrase, {
+              baseRelevance: entry.baseRelevance,
+              isRuleMatch: Boolean(entry.ruleId),
+            });
+            if (rel >= threshold) {
+              firstBlogMatch = {
+                postId: blog.id,
+                blogTitle: blog.title,
+                blogUrl: `${SITE_URL}${blogPath}`,
+                blogPath,
+                destinationTitle: target.title,
+                destinationUrl: target.canonicalUrl,
+                sectionName: loc.sectionName,
+                matchedPhrase: entry.phrase,
+                anchorText: tx.matchedText || entry.phrase,
+                relevance: rel,
+                beforeHtml: loc.html,
+                afterHtml: tx.html,
+              };
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!alreadyLinkedInBlog && firstBlogMatch) {
+      matches.push(firstBlogMatch);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Read-only restoration of previously generated pending opportunities for selected destinations.
+ * Never creates or regenerates suggestions in the database.
+ */
+export async function getExistingIncomingOpportunitiesForDestinations({
+  destinationKeys = [],
+  allOrphans = false,
+  includeBlogs = true,
+} = {}) {
+  const dir = await buildSitewideLinkDirectory();
+  const orderedTargets = await resolveTargetEntries(dir, { destinationKeys, allOrphans });
+  if (!orderedTargets.length) {
+    return {
+      totalTargets: 0,
+      createdSuggestionsCount: 0,
+      restored: true,
+      destinationSummaries: [],
+      suggestions: [],
+      blogMatches: [],
+    };
+  }
+
+  const destIds = orderedTargets.map((t) => t.destinationId).filter(Boolean);
+  const seoTargetIds = orderedTargets.map((t) => t.seoPageId).filter(Boolean);
+  const shouldInspectBlogs = Boolean(includeBlogs && orderedTargets.length <= 15);
+
+  const [settingsRow, activeRules, savedSuggestions, publishedBlogs] = await Promise.all([
+    prisma.internalLinkSettings.findUnique({ where: { id: 1 } }),
+    shouldInspectBlogs && (destIds.length || seoTargetIds.length)
+      ? prisma.internalLinkRule.findMany({
+          where: {
+            active: true,
+            OR: [
+              ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
+              ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
+            ],
+          },
+        })
+      : [],
+    destIds.length || seoTargetIds.length
+      ? prisma.internalLinkSuggestion.findMany({
+          where: {
+            status: "pending",
+            OR: [
+              ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
+              ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
+            ],
+          },
+          select: ORPHAN_SUGGESTION_SELECT,
+          orderBy: [{ relevance: "desc" }, { id: "desc" }],
+          take: 60,
+        })
+      : [],
+    shouldInspectBlogs
+      ? prisma.post.findMany({
+          where: { type: "BLOG", published: true },
+          select: { id: true, slug: true, title: true, category: true, tags: true, body: true, fullContent: true, faqs: true },
+        })
+      : [],
+  ]);
+
+  const threshold = Number(settingsRow?.relevanceThreshold ?? 0.55);
+  const destinationSummaries = orderedTargets.slice(0, 60).map((target) => ({
+    key: target.key,
+    title: target.title,
+    path: target.path,
+    generatedCount: 0,
+    conflictWarning: target.conflictWarning || null,
+    skippedReason:
+      !target.isPublished || !target.isIndexable || !target.isEligible
+        ? `Destination is ${target.validationStatus || "unpublished/noindex"} and cannot receive new links.`
+        : null,
+  }));
+
+  const blogMatches = [];
+  if (shouldInspectBlogs && publishedBlogs.length) {
+    for (const target of orderedTargets) {
+      if (!target.isPublished || !target.isIndexable || !target.isEligible) continue;
+      const matchingRules = activeRules.filter(
+        (r) => (target.destinationId && r.destinationId === target.destinationId) || (target.seoPageId && r.targetPageId === target.seoPageId)
+      );
+      const phrases = phrasesForDestination(target, matchingRules, { includeSynonyms: true });
+      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }));
+    }
+  }
+
+  return {
+    totalTargets: orderedTargets.length,
+    createdSuggestionsCount: 0,
+    restored: true,
+    destinationSummaries,
+    suggestions: savedSuggestions,
+    blogMatches: blogMatches.slice(0, 30),
+  };
+}
+
 export async function findIncomingOpportunitiesForDestinations({
   destinationKeys = [],
   allOrphans = false,
@@ -1972,54 +2139,7 @@ export async function findIncomingOpportunitiesForDestinations({
       }
 
       // Also inspect published Blog posts as contextual source candidates (read-only guidance + preview)
-      for (const blog of publishedBlogs) {
-        const blogPath = stripTrailingSlashes(`/blog/${blog.slug}`);
-        if (blogPath === target.path) continue;
-        const locations = getBlogLocations(blog);
-        let alreadyLinkedInBlog = false;
-        let firstBlogMatch = null;
-        for (const loc of locations) {
-          const $ = load(String(loc.html || ""), null, false);
-          $("a").each((_, el) => {
-            const norm = normalizeInternalPath(String($(el).attr("href") || ""), SITE_URL);
-            if (norm && stripTrailingSlashes(norm) === target.path) {
-              alreadyLinkedInBlog = true;
-            }
-          });
-          if (alreadyLinkedInBlog) break;
-          if (!firstBlogMatch) {
-            for (const entry of phrases) {
-              const tx = transformHtmlWithLink(loc.html, entry.phrase, target.canonicalUrl);
-              if (tx.ok) {
-                const rel = scoreContentRelevance(target, { title: blog.title, keywords: blog.category }, entry.phrase, {
-                  baseRelevance: entry.baseRelevance,
-                  isRuleMatch: Boolean(entry.ruleId),
-                });
-                if (rel >= threshold) {
-                  firstBlogMatch = {
-                    postId: blog.id,
-                    blogTitle: blog.title,
-                    blogUrl: `${SITE_URL}${blogPath}`,
-                    blogPath,
-                    destinationTitle: target.title,
-                    destinationUrl: target.canonicalUrl,
-                    sectionName: loc.sectionName,
-                    matchedPhrase: entry.phrase,
-                    anchorText: tx.matchedText || entry.phrase,
-                    relevance: rel,
-                    beforeHtml: loc.html,
-                    afterHtml: tx.html,
-                  };
-                  break;
-                }
-              }
-            }
-          }
-        }
-        if (!alreadyLinkedInBlog && firstBlogMatch) {
-          blogMatches.push(firstBlogMatch);
-        }
-      }
+      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }));
     }
 
     destinationSummaries.push({
@@ -2052,21 +2172,7 @@ export async function findIncomingOpportunitiesForDestinations({
           ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
         ],
       },
-      select: {
-        id: true,
-        sourcePageId: true,
-        targetPageId: true,
-        destinationId: true,
-        matchedPhrase: true,
-        anchorText: true,
-        location: true,
-        relevance: true,
-        status: true,
-        createdAt: true,
-        sourcePage: { select: { id: true, slug: true, h1Title: true, status: true, noindex: true } },
-        targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, status: true, noindex: true } },
-        destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, category: true, isEligible: true } },
-      },
+      select: ORPHAN_SUGGESTION_SELECT,
       orderBy: [{ relevance: "desc" }, { id: "desc" }],
       take: 60,
     });

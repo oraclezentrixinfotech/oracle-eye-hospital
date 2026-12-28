@@ -1,9 +1,43 @@
 import { NextResponse } from "next/server";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
-import { findIncomingOpportunitiesForDestinations } from "@/lib/internalLinkingOrphans";
+import {
+  findIncomingOpportunitiesForDestinations,
+  getExistingIncomingOpportunitiesForDestinations,
+} from "@/lib/internalLinkingOrphans";
 
 export const dynamic = "force-dynamic";
+
+export async function GET(request) {
+  if (!isAdmin()) return unauthorized();
+  try {
+    const params = new URL(request.url).searchParams;
+    const allOrphans = ["1", "true"].includes(String(params.get("allOrphans") || "").toLowerCase());
+    const rawKeys = params.getAll("destinationKeys").flatMap((item) => String(item || "").split(","));
+    const destinationKeys = [...new Set(rawKeys.map((k) => k.trim()).filter(Boolean))];
+    const includeBlogs = params.get("includeBlogs") !== "false";
+
+    if (!allOrphans && !destinationKeys.length) {
+      return NextResponse.json(
+        { error: "Provide destinationKeys or allOrphans=1 to restore existing opportunities." },
+        { status: 400 }
+      );
+    }
+
+    const result = await getExistingIncomingOpportunitiesForDestinations({
+      destinationKeys,
+      allOrphans,
+      includeBlogs,
+    });
+    return NextResponse.json(result);
+  } catch (error) {
+    return handleInternalLinkApiError(
+      "GET /api/admin/internal-links/orphans/opportunities",
+      error,
+      "Failed to restore existing incoming link opportunities."
+    );
+  }
+}
 
 export async function POST(request) {
   if (!isAdmin()) return unauthorized();

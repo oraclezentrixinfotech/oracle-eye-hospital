@@ -35,6 +35,7 @@ import {
 import "../admin.css";
 
 const API = "/api/admin/internal-links";
+const UI_STATE_STORAGE_KEY = "oeh_internal_links_ui_v1";
 const TABS = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "opportunities", label: "Opportunities", icon: Sparkles },
@@ -44,6 +45,232 @@ const TABS = [
   { id: "history", label: "History", icon: Clock3 },
   { id: "settings", label: "Settings", icon: Settings2 },
 ];
+const VALID_TAB_IDS = new Set(TABS.map((item) => item.id));
+const DEFAULT_PAGE_FILTERS = {
+  search: "",
+  status: "published",
+  linkHealth: "all",
+  pageType: "all",
+  sort: "priority",
+  pageNumber: 1,
+};
+const DEFAULT_OPPORTUNITY_FILTERS = {
+  search: "",
+  status: "pending",
+  page: 1,
+};
+
+function getPageScrollContainer() {
+  if (typeof document === "undefined") return null;
+  return document.querySelector(".ad-content") || document.scrollingElement || document.documentElement;
+}
+
+function getPageScrollTop() {
+  if (typeof window === "undefined") return 0;
+  const container = getPageScrollContainer();
+  if (container && container !== document.documentElement && container !== document.body) {
+    return container.scrollTop || 0;
+  }
+  return window.scrollY || document.documentElement?.scrollTop || 0;
+}
+
+function setPageScrollTop(top) {
+  if (typeof window === "undefined") return;
+  const safeTop = Math.max(0, Number(top) || 0);
+  const container = getPageScrollContainer();
+  if (container && container !== document.documentElement && container !== document.body) {
+    container.scrollTop = safeTop;
+  } else {
+    window.scrollTo({ top: safeTop, behavior: "auto" });
+  }
+}
+
+function handlePreviewHtmlClick(event) {
+  const anchor = event.target?.closest?.("a[href]");
+  if (!anchor) return;
+  const rawHref = anchor.getAttribute("href");
+  if (!rawHref || rawHref.startsWith("#")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  try {
+    const resolved = new URL(rawHref, window.location.origin).href;
+    window.open(resolved, "_blank", "noopener,noreferrer");
+  } catch {
+    window.open(rawHref, "_blank", "noopener,noreferrer");
+  }
+}
+
+function readSessionUiState() {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(UI_STATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionUiState(payload) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore sessionStorage quota/security errors safely
+  }
+}
+
+function getBrowserNavigationType() {
+  if (typeof window === "undefined" || !window.performance?.getEntriesByType) return "navigate";
+  try {
+    const entry = window.performance.getEntriesByType("navigation")?.[0];
+    return entry?.type || "navigate";
+  } catch {
+    return "navigate";
+  }
+}
+
+function parseUrlUiState(searchString) {
+  const params = new URLSearchParams(searchString || "");
+  const trackedKeys = [
+    "tab",
+    "modal",
+    "suggestionId",
+    "editId",
+    "oppsAll",
+    "oppsKeys",
+    "detailsKey",
+    "detailsTab",
+    "pq",
+    "pStatus",
+    "pHealth",
+    "pType",
+    "pSort",
+    "pPage",
+    "oq",
+    "oStatus",
+    "oPage",
+    "iPage",
+  ];
+  const hasUrlParams = trackedKeys.some((key) => params.has(key));
+  const rawTab = params.get("tab");
+  const tab = VALID_TAB_IDS.has(rawTab) ? rawTab : null;
+  const modal = params.get("modal") || null;
+  const suggestionIdNum = Number.parseInt(params.get("suggestionId") || "", 10);
+  const suggestionId = Number.isInteger(suggestionIdNum) && suggestionIdNum > 0 ? suggestionIdNum : null;
+  const editIdNum = Number.parseInt(params.get("editId") || "", 10);
+  const editId = Number.isInteger(editIdNum) && editIdNum > 0 ? editIdNum : null;
+  const oppsAll = params.get("oppsAll") === "1";
+  const oppsKeys = (params.get("oppsKeys") || "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const detailsKey = params.get("detailsKey") || null;
+  const detailsTab = params.get("detailsTab") === "outgoing" ? "outgoing" : "incoming";
+
+  const pages = {};
+  if (params.has("pq")) pages.search = params.get("pq") || "";
+  if (params.has("pStatus")) pages.status = params.get("pStatus") || DEFAULT_PAGE_FILTERS.status;
+  if (params.has("pHealth")) pages.linkHealth = params.get("pHealth") || DEFAULT_PAGE_FILTERS.linkHealth;
+  if (params.has("pType")) pages.pageType = params.get("pType") || DEFAULT_PAGE_FILTERS.pageType;
+  if (params.has("pSort")) pages.sort = params.get("pSort") || DEFAULT_PAGE_FILTERS.sort;
+  if (params.has("pPage")) {
+    const num = Number.parseInt(params.get("pPage") || "1", 10);
+    pages.pageNumber = Number.isInteger(num) && num > 0 ? num : 1;
+  }
+
+  const opportunities = {};
+  if (params.has("oq")) opportunities.search = params.get("oq") || "";
+  if (params.has("oStatus")) opportunities.status = params.get("oStatus") || DEFAULT_OPPORTUNITY_FILTERS.status;
+  if (params.has("oPage")) {
+    const num = Number.parseInt(params.get("oPage") || "1", 10);
+    opportunities.page = Number.isInteger(num) && num > 0 ? num : 1;
+  }
+
+  const issuesPageNum = Number.parseInt(params.get("iPage") || "", 10);
+  const issuesPage = params.has("iPage") && Number.isInteger(issuesPageNum) && issuesPageNum > 0 ? issuesPageNum : null;
+
+  return {
+    hasUrlParams,
+    tab,
+    modal,
+    suggestionId,
+    editId,
+    oppsAll,
+    oppsKeys,
+    detailsKey,
+    detailsTab,
+    pages,
+    opportunities,
+    issuesPage,
+  };
+}
+
+function buildUrlSearchFromUiState({
+  tab,
+  modal,
+  suggestionId,
+  editId,
+  orphanOppsContext,
+  linkDetailsModal,
+  pageSearch,
+  pageStatus,
+  pageLinkHealth,
+  pageTypeFilter,
+  pageSort,
+  pageNumber,
+  suggestionSearch,
+  suggestionStatus,
+  suggestionPage,
+  issuePage,
+}) {
+  const params = new URLSearchParams();
+  if (tab && (tab !== "overview" || modal)) {
+    params.set("tab", tab);
+  }
+  if (tab === "pages") {
+    if (pageSearch) params.set("pq", pageSearch);
+    if (pageStatus !== DEFAULT_PAGE_FILTERS.status) params.set("pStatus", pageStatus);
+    if (pageLinkHealth !== DEFAULT_PAGE_FILTERS.linkHealth) params.set("pHealth", pageLinkHealth);
+    if (pageTypeFilter !== DEFAULT_PAGE_FILTERS.pageType) params.set("pType", pageTypeFilter);
+    if (pageSort !== DEFAULT_PAGE_FILTERS.sort) params.set("pSort", pageSort);
+    if (pageNumber > 1) params.set("pPage", String(pageNumber));
+  } else if (tab === "opportunities") {
+    if (suggestionSearch) params.set("oq", suggestionSearch);
+    if (suggestionStatus !== DEFAULT_OPPORTUNITY_FILTERS.status) params.set("oStatus", suggestionStatus);
+    if (suggestionPage > 1) params.set("oPage", String(suggestionPage));
+    if (editId) params.set("editId", String(editId));
+  } else if (tab === "issues") {
+    if (issuePage > 1) params.set("iPage", String(issuePage));
+  }
+
+  if (modal === "preview" && suggestionId) {
+    params.set("modal", "preview");
+    params.set("suggestionId", String(suggestionId));
+    if (orphanOppsContext) {
+      if (orphanOppsContext.allOrphans) params.set("oppsAll", "1");
+      else if (orphanOppsContext.destinationKeys?.length) {
+        params.set("oppsKeys", orphanOppsContext.destinationKeys.slice(0, 15).join(","));
+      }
+    }
+  } else if (modal === "opportunities" && orphanOppsContext) {
+    params.set("modal", "opportunities");
+    if (orphanOppsContext.allOrphans) params.set("oppsAll", "1");
+    else if (orphanOppsContext.destinationKeys?.length) {
+      params.set("oppsKeys", orphanOppsContext.destinationKeys.slice(0, 15).join(","));
+    }
+  } else if (modal === "linkDetails" && linkDetailsModal?.key) {
+    params.set("modal", "linkDetails");
+    params.set("detailsKey", linkDetailsModal.key);
+    params.set("detailsTab", linkDetailsModal.activeTab === "outgoing" ? "outgoing" : "incoming");
+  } else if (modal === "import") {
+    params.set("modal", "import");
+  }
+
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
 
 const cardStyle = {
   background: "#fff",
@@ -369,7 +596,9 @@ function DestinationSelector({
             </div>
           </div>
           <div style={{ marginTop: 4, color: "#475569", wordBreak: "break-all" }}>
-            <code>{selectedDestination.canonicalUrl}</code>
+            <a href={selectedDestination.canonicalUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>
+              <code>{selectedDestination.canonicalUrl}</code>
+            </a>
             {selectedDestination.editableSource ? " · Editable source & destination" : " · Verified link destination"}
           </div>
           {selectedDestination.needsReview && selectedDestination.reviewReason && (
@@ -507,6 +736,7 @@ function DestinationSelector({
 }
 
 export default function InternalLinksManager() {
+  const [hydrated, setHydrated] = useState(false);
   const [tab, setTab] = useState("overview");
   const [dashboard, setDashboard] = useState(null);
   const [dashboardError, setDashboardError] = useState("");
@@ -520,6 +750,7 @@ export default function InternalLinksManager() {
   const [pageRows, setPageRows] = useState([]);
   const [pagePagination, setPagePagination] = useState(null);
   const [pageSearch, setPageSearch] = useState("");
+  const [committedPageSearch, setCommittedPageSearch] = useState("");
   const [pageStatus, setPageStatus] = useState("published");
   const [pageLinkHealth, setPageLinkHealth] = useState("all");
   const [pageTypeFilter, setPageTypeFilter] = useState("all");
@@ -532,6 +763,7 @@ export default function InternalLinksManager() {
   const [pageScanCoverage, setPageScanCoverage] = useState(null);
   const [linkDetailsModal, setLinkDetailsModal] = useState(null);
   const [orphanOppsProgress, setOrphanOppsProgress] = useState(null);
+  const [orphanOppsContext, setOrphanOppsContext] = useState(null);
   const [orphanOppsModal, setOrphanOppsModal] = useState(null);
   const [crawlProgress, setCrawlProgress] = useState(null);
   const [exportBusy, setExportBusy] = useState(false);
@@ -540,6 +772,7 @@ export default function InternalLinksManager() {
   const [suggestionPagination, setSuggestionPagination] = useState(null);
   const [suggestionStatus, setSuggestionStatus] = useState("pending");
   const [suggestionSearch, setSuggestionSearch] = useState("");
+  const [committedSuggestionSearch, setCommittedSuggestionSearch] = useState("");
   const [suggestionPage, setSuggestionPage] = useState(1);
   const [selectedSuggestions, setSelectedSuggestions] = useState([]);
   const [previewedSuggestions, setPreviewedSuggestions] = useState([]);
@@ -571,6 +804,69 @@ export default function InternalLinksManager() {
     moderateIncomingMax: 5,
   });
 
+  const orphanOppsScrollRef = useRef(null);
+  const previewModalScrollRef = useRef(null);
+  const linkDetailsScrollRef = useRef(null);
+  const importModalScrollRef = useRef(null);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const selectedSuggestionsRef = useRef(selectedSuggestions);
+  selectedSuggestionsRef.current = selectedSuggestions;
+  const orphanOppsModalRef = useRef(orphanOppsModal);
+  orphanOppsModalRef.current = orphanOppsModal;
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  const linkDetailsModalRef = useRef(linkDetailsModal);
+  linkDetailsModalRef.current = linkDetailsModal;
+  const tabScrollPositionsRef = useRef({});
+  const modalScrollPositionsRef = useRef({ orphanOpps: 0, preview: 0, linkDetails: 0, import: 0 });
+  const pendingRestoreRef = useRef({
+    tabScroll: null,
+    orphanOppsScroll: null,
+    previewScroll: null,
+    linkDetailsScroll: null,
+    importScroll: null,
+  });
+  const isApplyingPopStateRef = useRef(false);
+  const pushNextHistoryRef = useRef(false);
+  const loadedTabsRef = useRef(new Set());
+  const modalPersistTimerRef = useRef(null);
+
+  const handleModalScroll = useCallback((key, top) => {
+    modalScrollPositionsRef.current[key] = top;
+    if (typeof window === "undefined") return;
+    if (modalPersistTimerRef.current) window.clearTimeout(modalPersistTimerRef.current);
+    modalPersistTimerRef.current = window.setTimeout(() => {
+      if (buildSessionSnapshotRef.current) {
+        writeSessionUiState(buildSessionSnapshotRef.current());
+      }
+    }, 150);
+  }, []);
+
+  const scheduleModalScrollRestore = useCallback((key, ref, fallbackTop = null) => {
+    const targetTop = fallbackTop ?? pendingRestoreRef.current[key];
+    if (targetTop === null || targetTop === undefined) return;
+    pendingRestoreRef.current[key] = null;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        if (ref.current) {
+          ref.current.scrollTop = Math.max(0, Number(targetTop) || 0);
+        }
+      });
+    });
+  }, []);
+
+  const scheduleTabScrollRestore = useCallback((explicitTop = null) => {
+    const targetTop = explicitTop ?? pendingRestoreRef.current.tabScroll;
+    if (targetTop === null || targetTop === undefined) return;
+    pendingRestoreRef.current.tabScroll = null;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        setPageScrollTop(targetTop);
+      });
+    });
+  }, []);
+
   const loadDashboard = useCallback(async () => {
     try {
       const data = await request(`${API}/dashboard`);
@@ -600,7 +896,7 @@ export default function InternalLinksManager() {
 
   const loadPages = useCallback(async () => {
     const params = new URLSearchParams({
-      q: pageSearch,
+      q: committedPageSearch,
       status: pageStatus,
       linkHealth: pageLinkHealth,
       pageType: pageTypeFilter,
@@ -614,53 +910,401 @@ export default function InternalLinksManager() {
     if (data.stats) setPageOrphanStats(data.stats);
     if (data.thresholds) setPageThresholds(data.thresholds);
     if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
-  }, [pageSearch, pageStatus, pageLinkHealth, pageTypeFilter, pageSort, pageNumber]);
+    loadedTabsRef.current.add("pages");
+    if (tabRef.current === "pages") scheduleTabScrollRestore();
+  }, [committedPageSearch, pageStatus, pageLinkHealth, pageTypeFilter, pageSort, pageNumber, scheduleTabScrollRestore]);
 
   const loadSuggestions = useCallback(async () => {
     const params = new URLSearchParams({
-      q: suggestionSearch,
+      q: committedSuggestionSearch,
       status: suggestionStatus,
       page: String(suggestionPage),
       pageSize: "20",
     });
+    if (selectedSuggestionsRef.current.length > 0) {
+      params.set("checkIds", selectedSuggestionsRef.current.slice(0, 200).join(","));
+    }
     const data = await request(`${API}/suggestions?${params}`);
     setSuggestions(data.rows);
     setSuggestionPagination(data.pagination);
-  }, [suggestionSearch, suggestionStatus, suggestionPage]);
+    if (Array.isArray(data.validSelectedIds)) {
+      const validSet = new Set(data.validSelectedIds);
+      setSelectedSuggestions((curr) => {
+        const next = curr.filter((id) => validSet.has(id));
+        return next.length === curr.length ? curr : next;
+      });
+    } else if (suggestionStatus !== "pending") {
+      setSelectedSuggestions([]);
+    }
+    loadedTabsRef.current.add("opportunities");
+    if (tabRef.current === "opportunities") scheduleTabScrollRestore();
+  }, [committedSuggestionSearch, suggestionStatus, suggestionPage, scheduleTabScrollRestore]);
 
   const loadRules = useCallback(async () => {
     const data = await request(`${API}/rules`);
     setRules(data.rules || []);
-  }, []);
+    loadedTabsRef.current.add("mappings");
+    if (tabRef.current === "mappings") scheduleTabScrollRestore();
+  }, [scheduleTabScrollRestore]);
 
   const loadIssues = useCallback(async () => {
     const data = await request(`${API}/issues?page=${issuePage}&pageSize=20`);
     setIssues(data.rows);
     setIssuePagination(data.pagination);
-  }, [issuePage]);
+    loadedTabsRef.current.add("issues");
+    if (tabRef.current === "issues") scheduleTabScrollRestore();
+  }, [issuePage, scheduleTabScrollRestore]);
 
   const loadAudit = useCallback(async () => {
     setAudit(await request(`${API}/audit`));
+    loadedTabsRef.current.add("history");
+    if (tabRef.current === "history") scheduleTabScrollRestore();
+  }, [scheduleTabScrollRestore]);
+
+  const notify = useCallback((text, isError = false) => {
+    setMessage(isError ? "" : text);
+    setError(isError ? text : "");
+    window.setTimeout(() => {
+      setMessage((value) => value === text ? "" : value);
+      setError((value) => value === text ? "" : value);
+    }, 5000);
   }, []);
+
+  const restoreOrphanOppsModal = useCallback(async (context, { pushHistory = false, scrollTop = null } = {}) => {
+    if (!context || (!context.allOrphans && !context.destinationKeys?.length)) return;
+    if (pushHistory) pushNextHistoryRef.current = true;
+    const title = context.title || (context.allOrphans ? "Opportunities for All Orphan Pages" : "Incoming Link Opportunities");
+    setOrphanOppsContext({
+      title,
+      allOrphans: Boolean(context.allOrphans),
+      destinationKeys: Array.isArray(context.destinationKeys) ? context.destinationKeys : [],
+    });
+    setOrphanOppsModal({
+      loading: true,
+      restored: true,
+      title,
+      totalCreated: 0,
+      destinationSummaries: [],
+      suggestions: [],
+      blogMatches: [],
+    });
+    if (scrollTop !== null && scrollTop !== undefined) {
+      pendingRestoreRef.current.orphanOppsScroll = scrollTop;
+    }
+    try {
+      const params = new URLSearchParams();
+      if (context.allOrphans) {
+        params.set("allOrphans", "1");
+      } else {
+        params.set("destinationKeys", context.destinationKeys.join(","));
+      }
+      const data = await request(`${API}/orphans/opportunities?${params}`);
+      setOrphanOppsModal({
+        loading: false,
+        restored: true,
+        title,
+        totalCreated: 0,
+        destinationSummaries: data.destinationSummaries || [],
+        suggestions: data.suggestions || [],
+        blogMatches: data.blogMatches || [],
+      });
+      scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, scrollTop);
+    } catch (reason) {
+      setOrphanOppsModal(null);
+      setOrphanOppsContext(null);
+      notify(reason.message || "Failed to restore incoming link opportunities.", true);
+    }
+  }, [notify, scheduleModalScrollRestore]);
+
+  const openPreview = useCallback(async (id, { pushHistory = true, restoreScrollTop = null } = {}) => {
+    if (pushHistory) pushNextHistoryRef.current = true;
+    if (restoreScrollTop !== null && restoreScrollTop !== undefined) {
+      pendingRestoreRef.current.previewScroll = restoreScrollTop;
+    } else {
+      modalScrollPositionsRef.current.preview = 0;
+    }
+    try {
+      const data = await request(`${API}/suggestions/${id}`);
+      const isPending = data?.suggestion?.status === "pending";
+      setPreview(data);
+      setPreviewedSuggestions((current) =>
+        isPending && data.preview?.valid
+          ? (current.includes(id) ? current : [...current, id])
+          : current.filter((itemId) => itemId !== id)
+      );
+      if (!isPending) {
+        setSelectedSuggestions((current) => current.filter((itemId) => itemId !== id));
+        setOrphanOppsModal((prev) =>
+          prev
+            ? { ...prev, suggestions: (prev.suggestions || []).filter((item) => item.id !== id) }
+            : null
+        );
+      }
+      scheduleModalScrollRestore("previewScroll", previewModalScrollRef, restoreScrollTop);
+    } catch (reason) {
+      notify(reason.message, true);
+    }
+  }, [notify, scheduleModalScrollRestore]);
+
+  const openPageLinkDetails = useCallback(async (row, initialTab = "incoming", { pushHistory = true, restoreScrollTop = null } = {}) => {
+    if (!row?.key) return;
+    if (pushHistory) pushNextHistoryRef.current = true;
+    const safeTab = initialTab === "outgoing" ? "outgoing" : "incoming";
+    if (restoreScrollTop !== null && restoreScrollTop !== undefined) {
+      pendingRestoreRef.current.linkDetailsScroll = restoreScrollTop;
+    } else {
+      modalScrollPositionsRef.current.linkDetails = 0;
+    }
+    setLinkDetailsModal({
+      loading: true,
+      data: null,
+      key: row.key,
+      activeTab: safeTab,
+      title: row.title || row.path || row.key,
+      path: row.path || "",
+    });
+    try {
+      const data = await request(`${API}/pages/${encodeURIComponent(row.key)}/links`);
+      setLinkDetailsModal({
+        loading: false,
+        data,
+        key: row.key,
+        activeTab: safeTab,
+        title: data?.page?.title || row.title || row.path || row.key,
+        path: data?.page?.path || row.path || "",
+      });
+      scheduleModalScrollRestore("linkDetailsScroll", linkDetailsScrollRef, restoreScrollTop);
+    } catch (reason) {
+      setLinkDetailsModal(null);
+      notify(reason.message, true);
+    }
+  }, [notify, scheduleModalScrollRestore]);
+
+  const selectTab = useCallback((nextTab, { push = true } = {}) => {
+    if (!VALID_TAB_IDS.has(nextTab)) return;
+    const currentTab = tabRef.current;
+    if (currentTab === nextTab) return;
+    tabScrollPositionsRef.current[currentTab] = getPageScrollTop();
+    pendingRestoreRef.current.tabScroll = tabScrollPositionsRef.current[nextTab] ?? 0;
+    if (push) pushNextHistoryRef.current = true;
+    setTab(nextTab);
+  }, []);
+
+  const closePreviewModal = useCallback((push = true) => {
+    if (push) pushNextHistoryRef.current = true;
+    setPreview(null);
+    if (orphanOppsModalRef.current) {
+      scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, modalScrollPositionsRef.current.orphanOpps);
+    }
+  }, [scheduleModalScrollRestore]);
+
+  const closeOrphanOppsModal = useCallback((push = true) => {
+    if (busy) return;
+    if (push) pushNextHistoryRef.current = true;
+    setOrphanOppsModal(null);
+    setOrphanOppsContext(null);
+    modalScrollPositionsRef.current.orphanOpps = 0;
+  }, [busy]);
+
+  const closeLinkDetailsModal = useCallback((push = true) => {
+    if (push) pushNextHistoryRef.current = true;
+    setLinkDetailsModal(null);
+    modalScrollPositionsRef.current.linkDetails = 0;
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(() => {
+      setCommittedPageSearch((prev) => (prev === pageSearch ? prev : pageSearch));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, pageSearch]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(() => {
+      setCommittedSuggestionSearch((prev) => (prev === suggestionSearch ? prev : suggestionSearch));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, suggestionSearch]);
 
   useEffect(() => {
     loadDashboard().catch((reason) => setError(reason.message));
   }, [loadDashboard]);
+
+  // One-time client hydration from URL search params + sessionStorage (SSR-safe)
   useEffect(() => {
+    const urlState = parseUrlUiState(window.location.search);
+    const saved = readSessionUiState();
+    const navType = getBrowserNavigationType();
+    const shouldRestore = urlState.hasUrlParams || navType === "reload" || navType === "back_forward";
+
+    if (shouldRestore) {
+      const savedScroll = saved?.scroll || {};
+      if (savedScroll.windowScrollByTab && typeof savedScroll.windowScrollByTab === "object") {
+        tabScrollPositionsRef.current = { ...savedScroll.windowScrollByTab };
+      }
+      modalScrollPositionsRef.current = {
+        orphanOpps: Number(savedScroll.orphanOppsScrollTop || 0),
+        preview: Number(savedScroll.previewModalScrollTop || 0),
+        linkDetails: Number(savedScroll.linkDetailsScrollTop || 0),
+        import: Number(savedScroll.importModalScrollTop || 0),
+      };
+
+      const nextTab = urlState.tab || (urlState.hasUrlParams ? "overview" : (VALID_TAB_IDS.has(saved?.tab) ? saved.tab : "overview"));
+      setTab(nextTab);
+
+      const pf = { ...DEFAULT_PAGE_FILTERS, ...(saved?.pagesFilters || {}), ...urlState.pages };
+      setPageSearch(pf.search);
+      setCommittedPageSearch(pf.search);
+      setPageStatus(pf.status);
+      setPageLinkHealth(pf.linkHealth);
+      setPageTypeFilter(pf.pageType);
+      setPageSort(pf.sort);
+      setPageNumber(pf.pageNumber);
+      if (Array.isArray(saved?.selectedPages)) setSelectedPages(saved.selectedPages);
+      if (saved?.selectedPageMeta && typeof saved.selectedPageMeta === "object") setSelectedPageMeta(saved.selectedPageMeta);
+
+      const of = { ...DEFAULT_OPPORTUNITY_FILTERS, ...(saved?.opportunitiesFilters || {}), ...urlState.opportunities };
+      setSuggestionSearch(of.search);
+      setCommittedSuggestionSearch(of.search);
+      setSuggestionStatus(of.status);
+      setSuggestionPage(of.page);
+      if (Array.isArray(saved?.selectedSuggestions)) setSelectedSuggestions(saved.selectedSuggestions);
+      if (Array.isArray(saved?.previewedSuggestions)) setPreviewedSuggestions(saved.previewedSuggestions);
+
+      const nextIssuePage = urlState.issuesPage ?? saved?.issuesPage ?? 1;
+      setIssuePage(nextIssuePage);
+
+      if (saved?.ruleForm && typeof saved.ruleForm === "object") {
+        setRuleForm({
+          keyword: String(saved.ruleForm.keyword || ""),
+          anchorVariations: String(saved.ruleForm.anchorVariations || ""),
+          category: String(saved.ruleForm.category || "service"),
+        });
+      }
+      if (saved?.selectedDestination && typeof saved.selectedDestination === "object") {
+        setSelectedDestination(saved.selectedDestination);
+      }
+
+      if (nextTab === "opportunities") {
+        const draftEdit = saved?.editingSuggestion;
+        const targetEditId = urlState.editId || draftEdit?.id || null;
+        if (targetEditId) {
+          request(`${API}/suggestions/${targetEditId}`)
+            .then((data) => {
+              if (data?.suggestion?.status === "pending") {
+                if (draftEdit && draftEdit.id === targetEditId) {
+                  setEditingSuggestion(draftEdit);
+                } else {
+                  const destObj = data.suggestion.destination || (data.suggestion.targetPage ? {
+                    id: data.suggestion.destinationId || null,
+                    title: data.suggestion.targetPage.h1Title,
+                    canonicalUrl: data.suggestion.targetPage.canonicalUrl,
+                    path: `/${data.suggestion.targetPage.slug}`,
+                    category: "seo_page",
+                    sourceType: "db_seo_page",
+                    isEligible: data.suggestion.targetPage.status === "published" && !data.suggestion.targetPage.noindex,
+                  } : null);
+                  setEditingSuggestion({
+                    id: data.suggestion.id,
+                    matchedPhrase: data.suggestion.matchedPhrase,
+                    anchorText: data.suggestion.anchorText,
+                    destinationId: data.suggestion.destinationId || null,
+                    destinationUrl: destObj?.canonicalUrl || "",
+                    selectedDestination: destObj,
+                  });
+                }
+              } else {
+                setEditingSuggestion(null);
+              }
+            })
+            .catch(() => setEditingSuggestion(null));
+        }
+      }
+
+      const targetTabScroll =
+        savedScroll.windowScrollByTab?.[nextTab] ??
+        (saved?.tab === nextTab ? savedScroll.windowScrollY : null);
+      if (targetTabScroll !== null && targetTabScroll !== undefined) {
+        pendingRestoreRef.current.tabScroll = Number(targetTabScroll) || 0;
+        if (nextTab === "overview" || nextTab === "settings") {
+          scheduleTabScrollRestore(pendingRestoreRef.current.tabScroll);
+        }
+      }
+
+      const modalToRestore = urlState.modal || (!urlState.hasUrlParams ? saved?.activeModal : null);
+      const savedOpps = saved?.modals?.orphanOpps;
+      const shouldRestoreOpps =
+        (modalToRestore === "opportunities" || modalToRestore === "preview") &&
+        (urlState.oppsAll || urlState.oppsKeys.length > 0 || savedOpps?.open);
+
+      if (shouldRestoreOpps) {
+        const oppsCtx = {
+          allOrphans: urlState.hasUrlParams ? urlState.oppsAll : Boolean(savedOpps?.allOrphans),
+          destinationKeys: urlState.oppsKeys.length ? urlState.oppsKeys : (savedOpps?.destinationKeys || []),
+          title: savedOpps?.title || undefined,
+        };
+        restoreOrphanOppsModal(oppsCtx, {
+          pushHistory: false,
+          scrollTop: Number(savedScroll.orphanOppsScrollTop || 0),
+        });
+      }
+
+      if (modalToRestore === "preview") {
+        const targetPreviewId = urlState.suggestionId || saved?.modals?.preview?.suggestionId;
+        if (targetPreviewId) {
+          openPreview(targetPreviewId, {
+            pushHistory: false,
+            restoreScrollTop: Number(savedScroll.previewModalScrollTop || 0),
+          });
+        }
+      } else if (modalToRestore === "linkDetails") {
+        const savedDetails = saved?.modals?.linkDetails;
+        const targetKey = urlState.detailsKey || savedDetails?.key;
+        const targetDetailsTab = urlState.detailsKey ? urlState.detailsTab : (savedDetails?.activeTab || "incoming");
+        if (targetKey) {
+          openPageLinkDetails(
+            { key: targetKey, title: savedDetails?.title || targetKey, path: savedDetails?.path || "" },
+            targetDetailsTab,
+            { pushHistory: false, restoreScrollTop: Number(savedScroll.linkDetailsScrollTop || 0) }
+          );
+        }
+      } else if (modalToRestore === "import") {
+        if (saved?.modals?.import) {
+          setImportAllowLiveLookup(saved.modals.import.allowLiveLookup ?? true);
+          setImportAllowConflicts(saved.modals.import.allowConflicts ?? false);
+        }
+        setImportModalOpen(true);
+        scheduleModalScrollRestore("importScroll", importModalScrollRef, Number(savedScroll.importModalScrollTop || 0));
+      }
+
+      isApplyingPopStateRef.current = true;
+    }
+
+    setHydrated(true);
+  }, [openPageLinkDetails, openPreview, restoreOrphanOppsModal, scheduleModalScrollRestore, scheduleTabScrollRestore]);
+
+  useEffect(() => {
+    if (!hydrated) return;
     if (tab === "pages") loadPages().catch((reason) => setError(reason.message));
-  }, [tab, loadPages]);
+  }, [hydrated, tab, loadPages]);
   useEffect(() => {
+    if (!hydrated) return;
     if (tab === "opportunities") loadSuggestions().catch((reason) => setError(reason.message));
-  }, [tab, loadSuggestions]);
+  }, [hydrated, tab, loadSuggestions]);
   useEffect(() => {
+    if (!hydrated) return;
     if (tab === "mappings") loadRules().catch((reason) => setError(reason.message));
-  }, [tab, loadRules]);
+  }, [hydrated, tab, loadRules]);
   useEffect(() => {
+    if (!hydrated) return;
     if (tab === "issues") loadIssues().catch((reason) => setError(reason.message));
-  }, [tab, loadIssues]);
+  }, [hydrated, tab, loadIssues]);
   useEffect(() => {
+    if (!hydrated) return;
     if (tab === "history") loadAudit().catch((reason) => setError(reason.message));
-  }, [tab, loadAudit]);
+  }, [hydrated, tab, loadAudit]);
   useEffect(() => {
     if (
       activeScan?.automatic &&
@@ -673,21 +1317,324 @@ export default function InternalLinksManager() {
     }
   }, [activeScan?.id, activeScan?.automatic, activeScan?.status, busy]);
 
-  const notify = useCallback((text, isError = false) => {
-    setMessage(isError ? "" : text);
-    setError(isError ? text : "");
-    window.setTimeout(() => {
-      setMessage((value) => value === text ? "" : value);
-      setError((value) => value === text ? "" : value);
-    }, 5000);
-  }, []);
+  // Build snapshot & flush to sessionStorage cleanly
+  const buildSessionSnapshot = useCallback(() => {
+    const currentTop = getPageScrollTop();
+    tabScrollPositionsRef.current[tab] = currentTop;
+    const activeModal = preview
+      ? "preview"
+      : importModalOpen
+      ? "import"
+      : linkDetailsModal
+      ? "linkDetails"
+      : orphanOppsModal
+      ? "opportunities"
+      : null;
 
-  async function reloadDashboardAndSuggestions() {
-    await Promise.all([
-      loadDashboard(),
-      loadSuggestions(),
-      loadIssues(),
-    ]);
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      tab,
+      activeModal,
+      pagesFilters: {
+        search: pageSearch,
+        status: pageStatus,
+        linkHealth: pageLinkHealth,
+        pageType: pageTypeFilter,
+        sort: pageSort,
+        pageNumber,
+      },
+      selectedPages,
+      selectedPageMeta,
+      opportunitiesFilters: {
+        search: suggestionSearch,
+        status: suggestionStatus,
+        page: suggestionPage,
+      },
+      selectedSuggestions,
+      previewedSuggestions,
+      editingSuggestion: editingSuggestion || null,
+      issuesPage: issuePage,
+      ruleForm,
+      selectedDestination: selectedDestination || null,
+      modals: {
+        orphanOpps: orphanOppsModal && orphanOppsContext
+          ? {
+              open: true,
+              title: orphanOppsContext.title || orphanOppsModal.title,
+              allOrphans: Boolean(orphanOppsContext.allOrphans),
+              destinationKeys: orphanOppsContext.destinationKeys || [],
+            }
+          : { open: false },
+        preview: preview?.suggestion?.id
+          ? { open: true, suggestionId: preview.suggestion.id }
+          : { open: false, suggestionId: null },
+        linkDetails: linkDetailsModal?.key
+          ? {
+              open: true,
+              key: linkDetailsModal.key,
+              title: linkDetailsModal.title,
+              path: linkDetailsModal.path,
+              activeTab: linkDetailsModal.activeTab,
+            }
+          : { open: false },
+        import: {
+          open: importModalOpen,
+          allowLiveLookup: importAllowLiveLookup,
+          allowConflicts: importAllowConflicts,
+        },
+      },
+      scroll: {
+        windowScrollY: currentTop,
+        windowScrollByTab: { ...tabScrollPositionsRef.current },
+        orphanOppsScrollTop: orphanOppsScrollRef.current?.scrollTop ?? modalScrollPositionsRef.current.orphanOpps ?? 0,
+        previewModalScrollTop: previewModalScrollRef.current?.scrollTop ?? modalScrollPositionsRef.current.preview ?? 0,
+        linkDetailsScrollTop: linkDetailsScrollRef.current?.scrollTop ?? modalScrollPositionsRef.current.linkDetails ?? 0,
+        importModalScrollTop: importModalScrollRef.current?.scrollTop ?? modalScrollPositionsRef.current.import ?? 0,
+      },
+    };
+  }, [
+    tab,
+    preview,
+    importModalOpen,
+    linkDetailsModal,
+    orphanOppsModal,
+    orphanOppsContext,
+    pageSearch,
+    pageStatus,
+    pageLinkHealth,
+    pageTypeFilter,
+    pageSort,
+    pageNumber,
+    selectedPages,
+    selectedPageMeta,
+    suggestionSearch,
+    suggestionStatus,
+    suggestionPage,
+    selectedSuggestions,
+    previewedSuggestions,
+    editingSuggestion,
+    issuePage,
+    ruleForm,
+    selectedDestination,
+    importAllowLiveLookup,
+    importAllowConflicts,
+  ]);
+
+  const buildSessionSnapshotRef = useRef(buildSessionSnapshot);
+  buildSessionSnapshotRef.current = buildSessionSnapshot;
+
+  // Sync URL query params + sessionStorage on state changes (no Next.js RSC reloads)
+  useEffect(() => {
+    if (!hydrated) return;
+    writeSessionUiState(buildSessionSnapshot());
+
+    const activeModal = preview
+      ? "preview"
+      : importModalOpen
+      ? "import"
+      : linkDetailsModal
+      ? "linkDetails"
+      : orphanOppsModal
+      ? "opportunities"
+      : null;
+
+    const nextSearch = buildUrlSearchFromUiState({
+      tab,
+      modal: activeModal,
+      suggestionId: preview?.suggestion?.id || null,
+      editId: editingSuggestion?.id || null,
+      orphanOppsContext,
+      linkDetailsModal,
+      pageSearch: committedPageSearch,
+      pageStatus,
+      pageLinkHealth,
+      pageTypeFilter,
+      pageSort,
+      pageNumber,
+      suggestionSearch: committedSuggestionSearch,
+      suggestionStatus,
+      suggestionPage,
+      issuePage,
+    });
+
+    const targetUrl = `${window.location.pathname}${nextSearch}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (isApplyingPopStateRef.current) {
+      isApplyingPopStateRef.current = false;
+      pushNextHistoryRef.current = false;
+      return;
+    }
+    if (targetUrl !== currentUrl) {
+      if (pushNextHistoryRef.current) {
+        window.history.pushState({ oehInternalLinks: true }, "", targetUrl);
+      } else {
+        window.history.replaceState({ oehInternalLinks: true }, "", targetUrl);
+      }
+    }
+    pushNextHistoryRef.current = false;
+  }, [
+    hydrated,
+    buildSessionSnapshot,
+    tab,
+    preview,
+    importModalOpen,
+    linkDetailsModal,
+    orphanOppsModal,
+    orphanOppsContext,
+    editingSuggestion?.id,
+    committedPageSearch,
+    pageStatus,
+    pageLinkHealth,
+    pageTypeFilter,
+    pageSort,
+    pageNumber,
+    committedSuggestionSearch,
+    suggestionStatus,
+    suggestionPage,
+    issuePage,
+  ]);
+
+  // Listen to browser Back / Forward (popstate) + scroll events + unload flush
+  useEffect(() => {
+    if (!hydrated) return;
+    const container = getPageScrollContainer();
+    let persistTimer = null;
+
+    const schedulePersist = () => {
+      tabScrollPositionsRef.current[tabRef.current] = getPageScrollTop();
+      if (orphanOppsScrollRef.current) modalScrollPositionsRef.current.orphanOpps = orphanOppsScrollRef.current.scrollTop;
+      if (previewModalScrollRef.current) modalScrollPositionsRef.current.preview = previewModalScrollRef.current.scrollTop;
+      if (linkDetailsScrollRef.current) modalScrollPositionsRef.current.linkDetails = linkDetailsScrollRef.current.scrollTop;
+      if (importModalScrollRef.current) modalScrollPositionsRef.current.import = importModalScrollRef.current.scrollTop;
+      if (persistTimer) window.clearTimeout(persistTimer);
+      persistTimer = window.setTimeout(() => {
+        writeSessionUiState(buildSessionSnapshotRef.current());
+      }, 160);
+    };
+
+    const flushPersist = () => {
+      if (persistTimer) window.clearTimeout(persistTimer);
+      tabScrollPositionsRef.current[tabRef.current] = getPageScrollTop();
+      writeSessionUiState(buildSessionSnapshotRef.current());
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushPersist();
+    };
+
+    const handlePopState = () => {
+      isApplyingPopStateRef.current = true;
+      const urlState = parseUrlUiState(window.location.search);
+      const saved = readSessionUiState();
+      const targetTab = urlState.tab || "overview";
+
+      tabScrollPositionsRef.current[tabRef.current] = getPageScrollTop();
+      pendingRestoreRef.current.tabScroll =
+        tabScrollPositionsRef.current[targetTab] ??
+        saved?.scroll?.windowScrollByTab?.[targetTab] ??
+        0;
+      setTab(targetTab);
+
+      if (targetTab === "pages") {
+        const pf = { ...DEFAULT_PAGE_FILTERS, ...urlState.pages };
+        setPageSearch(pf.search);
+        setCommittedPageSearch(pf.search);
+        setPageStatus(pf.status);
+        setPageLinkHealth(pf.linkHealth);
+        setPageTypeFilter(pf.pageType);
+        setPageSort(pf.sort);
+        setPageNumber(pf.pageNumber);
+      } else if (targetTab === "opportunities") {
+        const of = { ...DEFAULT_OPPORTUNITY_FILTERS, ...urlState.opportunities };
+        setSuggestionSearch(of.search);
+        setCommittedSuggestionSearch(of.search);
+        setSuggestionStatus(of.status);
+        setSuggestionPage(of.page);
+        if (!urlState.editId) setEditingSuggestion(null);
+      } else if (targetTab === "issues") {
+        setIssuePage(urlState.issuesPage ?? 1);
+      }
+
+      const modal = urlState.modal;
+      if (modal !== "preview") setPreview(null);
+      if (modal !== "import") setImportModalOpen(false);
+      if (modal !== "linkDetails") setLinkDetailsModal(null);
+      if (modal !== "opportunities" && modal !== "preview") {
+        setOrphanOppsModal(null);
+        setOrphanOppsContext(null);
+      }
+
+      if ((modal === "opportunities" || modal === "preview") && (urlState.oppsAll || urlState.oppsKeys.length > 0)) {
+        const currCtx = orphanOppsModalRef.current && saved?.modals?.orphanOpps;
+        const alreadyLoadedSame =
+          Boolean(orphanOppsModalRef.current && !orphanOppsModalRef.current.loading) &&
+          Boolean(currCtx?.allOrphans) === urlState.oppsAll &&
+          JSON.stringify(currCtx?.destinationKeys || []) === JSON.stringify(urlState.oppsKeys);
+        if (!alreadyLoadedSame) {
+          restoreOrphanOppsModal(
+            {
+              allOrphans: urlState.oppsAll,
+              destinationKeys: urlState.oppsKeys,
+              title: saved?.modals?.orphanOpps?.title,
+            },
+            { pushHistory: false, scrollTop: modalScrollPositionsRef.current.orphanOpps }
+          );
+        } else {
+          scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, modalScrollPositionsRef.current.orphanOpps);
+        }
+      }
+
+      if (modal === "preview" && urlState.suggestionId) {
+        if (previewRef.current?.suggestion?.id !== urlState.suggestionId) {
+          openPreview(urlState.suggestionId, {
+            pushHistory: false,
+            restoreScrollTop: modalScrollPositionsRef.current.preview,
+          });
+        }
+      } else if (modal === "linkDetails" && urlState.detailsKey) {
+        if (
+          linkDetailsModalRef.current?.key !== urlState.detailsKey ||
+          linkDetailsModalRef.current?.activeTab !== urlState.detailsTab
+        ) {
+          openPageLinkDetails(
+            { key: urlState.detailsKey, title: urlState.detailsKey, path: "" },
+            urlState.detailsTab,
+            { pushHistory: false, restoreScrollTop: modalScrollPositionsRef.current.linkDetails }
+          );
+        }
+      } else if (modal === "import") {
+        setImportModalOpen(true);
+      }
+
+      if (loadedTabsRef.current.has(targetTab) || targetTab === "overview" || targetTab === "settings") {
+        scheduleTabScrollRestore(pendingRestoreRef.current.tabScroll);
+      }
+    };
+
+    container?.addEventListener("scroll", schedulePersist, { passive: true });
+    window.addEventListener("scroll", schedulePersist, { passive: true });
+    window.addEventListener("popstate", handlePopState);
+    window.addEventListener("pagehide", flushPersist);
+    window.addEventListener("beforeunload", flushPersist);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (persistTimer) window.clearTimeout(persistTimer);
+      container?.removeEventListener("scroll", schedulePersist);
+      window.removeEventListener("scroll", schedulePersist);
+      window.removeEventListener("popstate", handlePopState);
+      window.removeEventListener("pagehide", flushPersist);
+      window.removeEventListener("beforeunload", flushPersist);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [hydrated, openPageLinkDetails, openPreview, restoreOrphanOppsModal, scheduleModalScrollRestore, scheduleTabScrollRestore]);
+
+  async function reloadAffectedData() {
+    const tasks = [loadDashboard()];
+    if (tabRef.current === "opportunities") tasks.push(loadSuggestions());
+    if (tabRef.current === "issues") tasks.push(loadIssues());
+    if (tabRef.current === "history") tasks.push(loadAudit());
+    await Promise.all(tasks);
   }
 
   async function runScan(scan = activeScan) {
@@ -717,8 +1664,10 @@ export default function InternalLinksManager() {
       setMessage(
         `Scan complete: processed ${current.processedPages}/${current.totalPages} page(s) — +${totalNewSuggestions} new opportunities, ${totalEdges} internal links checked${totalIssues ? `, ${totalIssues} issue(s)` : ""}.`
       );
-      await reloadDashboardAndSuggestions();
-      await loadPages();
+      await Promise.all([
+        reloadAffectedData(),
+        tabRef.current === "pages" ? loadPages() : Promise.resolve(),
+      ]);
     } catch (reason) {
       notify(reason.message || "Scan batch failed.", true);
       await loadDashboard().catch(() => {});
@@ -756,17 +1705,6 @@ export default function InternalLinksManager() {
       await runScan(scan);
     } catch (reason) {
       setBusy(false);
-      notify(reason.message, true);
-    }
-  }
-
-  async function openPageLinkDetails(row, initialTab = "incoming") {
-    setLinkDetailsModal({ loading: true, data: null, activeTab: initialTab, title: row.title, path: row.path });
-    try {
-      const data = await request(`${API}/pages/${encodeURIComponent(row.key)}/links`);
-      setLinkDetailsModal({ loading: false, data, activeTab: initialTab, title: row.title, path: row.path });
-    } catch (reason) {
-      setLinkDetailsModal(null);
       notify(reason.message, true);
     }
   }
@@ -820,7 +1758,15 @@ export default function InternalLinksManager() {
         done = Boolean(batch.done);
       }
 
+      pushNextHistoryRef.current = true;
+      modalScrollPositionsRef.current.orphanOpps = 0;
+      setOrphanOppsContext({
+        title,
+        allOrphans: Boolean(allOrphans),
+        destinationKeys: Array.isArray(destinationKeys) ? destinationKeys : [],
+      });
       setOrphanOppsModal({
+        loading: false,
         title,
         totalCreated,
         destinationSummaries: allSummaries,
@@ -832,7 +1778,11 @@ export default function InternalLinksManager() {
           ? `Discovered ${totalCreated} new incoming link opportunity suggestion(s).`
           : `Analyzed ${allSummaries.length} page(s): ${allSuggestions.length} pending suggestion(s), ${allBlogMatches.length} blog match(es).`
       );
-      await Promise.all([loadDashboard(), loadPages(), loadSuggestions()]);
+      await Promise.all([
+        loadDashboard(),
+        loadPages(),
+        ...(tabRef.current === "opportunities" ? [loadSuggestions()] : []),
+      ]);
     } catch (reason) {
       notify(reason.message || "Failed to generate incoming link opportunities.", true);
     } finally {
@@ -928,6 +1878,10 @@ export default function InternalLinksManager() {
       notify("Review the before-and-after preview before applying this link.");
       return;
     }
+    const savedOppsScroll = orphanOppsScrollRef.current ? orphanOppsScrollRef.current.scrollTop : null;
+    const savedPageScroll = getPageScrollTop();
+    pendingRestoreRef.current.tabScroll = savedPageScroll;
+    if (savedOppsScroll !== null) pendingRestoreRef.current.orphanOppsScroll = savedOppsScroll;
     setBusy(true);
     try {
       if (action === "approve") {
@@ -940,26 +1894,37 @@ export default function InternalLinksManager() {
         await request(`${API}/suggestions/${id}`, { method: "DELETE" });
         notify("Suggestion removed.");
       }
-      setPreview((current) => current?.suggestion?.id === id ? null : current);
-      setPreviewedSuggestions((current) => current.filter((itemId) => itemId !== id));
-      await reloadDashboardAndSuggestions();
-      if (tab === "pages" || linkDetailsModal || orphanOppsModal) {
-        await loadPages().catch(() => {});
+      if (previewRef.current?.suggestion?.id === id) {
+        pushNextHistoryRef.current = true;
+        setPreview(null);
       }
-      if (orphanOppsModal) {
+      setSelectedSuggestions((current) => current.filter((itemId) => itemId !== id));
+      setPreviewedSuggestions((current) => current.filter((itemId) => itemId !== id));
+      if (orphanOppsModalRef.current) {
         setOrphanOppsModal((prev) =>
           prev
             ? {
                 ...prev,
-                suggestions: prev.suggestions.filter((item) => item.id !== id),
+                suggestions: (prev.suggestions || []).filter((item) => item.id !== id),
               }
             : null
         );
+        if (savedOppsScroll !== null) {
+          scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, savedOppsScroll);
+        }
       }
+      await Promise.all([
+        reloadAffectedData(),
+        ...(tabRef.current === "pages" || linkDetailsModalRef.current ? [loadPages().catch(() => {})] : []),
+      ]);
     } catch (reason) {
       notify(reason.message, true);
     } finally {
       setBusy(false);
+      scheduleTabScrollRestore(savedPageScroll);
+      if (savedOppsScroll !== null && orphanOppsModalRef.current) {
+        scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, savedOppsScroll);
+      }
     }
   }
 
@@ -967,6 +1932,10 @@ export default function InternalLinksManager() {
     if (!selectedSuggestions.length || busy) return;
     const idsToProcess = [...new Set(selectedSuggestions)];
     const batchSize = action === "approve" ? 20 : 50;
+    const savedPageScroll = getPageScrollTop();
+    const savedOppsScroll = orphanOppsScrollRef.current ? orphanOppsScrollRef.current.scrollTop : null;
+    pendingRestoreRef.current.tabScroll = savedPageScroll;
+    if (savedOppsScroll !== null) pendingRestoreRef.current.orphanOppsScroll = savedOppsScroll;
     setBusy(true);
     setError("");
     const processedIds = new Set();
@@ -1027,43 +1996,33 @@ export default function InternalLinksManager() {
       } else {
         notify(`${removedCount} suggestion(s) removed.`);
       }
-      await reloadDashboardAndSuggestions();
-      if (tab === "pages" || orphanOppsModal) {
-        await loadPages().catch(() => {});
-      }
-      if (orphanOppsModal) {
+      if (orphanOppsModalRef.current) {
         setOrphanOppsModal((prev) =>
           prev
             ? {
                 ...prev,
-                suggestions: prev.suggestions.filter((item) => !processedIds.has(item.id)),
+                suggestions: (prev.suggestions || []).filter((item) => !processedIds.has(item.id)),
               }
             : null
         );
+      }
+      await Promise.all([
+        reloadAffectedData(),
+        ...(tabRef.current === "pages" || orphanOppsModalRef.current ? [loadPages().catch(() => {})] : []),
+      ]);
+      scheduleTabScrollRestore(savedPageScroll);
+      if (savedOppsScroll !== null && orphanOppsModalRef.current) {
+        scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, savedOppsScroll);
       }
     } catch (reason) {
       if (processedIds.size > 0) {
         setSelectedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
         setPreviewedSuggestions((current) => current.filter((id) => !processedIds.has(id)));
-        await reloadDashboardAndSuggestions().catch(() => {});
+        await reloadAffectedData().catch(() => {});
       }
       notify(reason.message, true);
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function openPreview(id) {
-    try {
-      const data = await request(`${API}/suggestions/${id}`);
-      setPreview(data);
-      setPreviewedSuggestions((current) =>
-        data.preview?.valid
-          ? (current.includes(id) ? current : [...current, id])
-          : current.filter((itemId) => itemId !== id)
-      );
-    } catch (reason) {
-      notify(reason.message, true);
     }
   }
 
@@ -1136,6 +2095,8 @@ export default function InternalLinksManager() {
 
   async function saveSuggestionEdit() {
     if (!editingSuggestion || busy) return;
+    const savedPageScroll = getPageScrollTop();
+    pendingRestoreRef.current.tabScroll = savedPageScroll;
     setBusy(true);
     try {
       const result = await request(`${API}/suggestions/${editingSuggestion.id}`, {
@@ -1177,7 +2138,10 @@ export default function InternalLinksManager() {
           ? "Changes saved and live preview updated."
           : `Changes saved. Note: ${freshPreview?.blockingReason || "review preview warnings before approving."}`
       );
-      await loadSuggestions();
+      if (tabRef.current === "opportunities") {
+        await loadSuggestions();
+        scheduleTabScrollRestore(savedPageScroll);
+      }
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1187,6 +2151,8 @@ export default function InternalLinksManager() {
 
   async function saveAndApproveSuggestion() {
     if (!editingSuggestion || busy || editPreviewLoading || !editPreview?.valid) return;
+    const savedPageScroll = getPageScrollTop();
+    pendingRestoreRef.current.tabScroll = savedPageScroll;
     setBusy(true);
     try {
       await request(`${API}/suggestions/${editingSuggestion.id}`, {
@@ -1198,12 +2164,15 @@ export default function InternalLinksManager() {
           destinationUrl: editingSuggestion.destinationUrl,
         }),
       });
+      const approvedId = editingSuggestion.id;
       setEditingSuggestion(null);
       setEditPreview(null);
       setPreview(null);
-      setPreviewedSuggestions((current) => current.filter((id) => id !== editingSuggestion.id));
+      setSelectedSuggestions((current) => current.filter((id) => id !== approvedId));
+      setPreviewedSuggestions((current) => current.filter((id) => id !== approvedId));
       notify("Changes saved, hyperlink applied to page, and recorded in history.");
-      await reloadDashboardAndSuggestions();
+      await reloadAffectedData();
+      scheduleTabScrollRestore(savedPageScroll);
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1360,7 +2329,11 @@ export default function InternalLinksManager() {
     try {
       await request(`${API}/audit/${auditId}/rollback`, { method: "POST" });
       notify("Linking change rolled back.");
-      await Promise.all([loadAudit(), reloadDashboardAndSuggestions(), loadPages()]);
+      await Promise.all([
+        loadAudit(),
+        reloadAffectedData(),
+        ...(tabRef.current === "pages" ? [loadPages()] : []),
+      ]);
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1438,7 +2411,7 @@ export default function InternalLinksManager() {
 
       <div style={{ display: "flex", gap: 5, padding: 5, marginBottom: 18, overflowX: "auto", ...cardStyle }}>
         {TABS.map(({ id, label, icon: Icon }) => (
-          <button key={id} type="button" onClick={() => setTab(id)} style={{ display: "inline-flex", alignItems: "center", gap: 7, whiteSpace: "nowrap", border: 0, borderRadius: 8, padding: "9px 12px", background: tab === id ? "#0d9488" : "transparent", color: tab === id ? "#fff" : "#475569", fontSize: 12.5, fontWeight: 700, cursor: "pointer" }}>
+          <button key={id} type="button" onClick={() => selectTab(id)} style={{ display: "inline-flex", alignItems: "center", gap: 7, whiteSpace: "nowrap", border: 0, borderRadius: 8, padding: "9px 12px", background: tab === id ? "#0d9488" : "transparent", color: tab === id ? "#fff" : "#475569", fontSize: 12.5, fontWeight: 700, cursor: "pointer" }}>
             <Icon size={15} />{label}
           </button>
         ))}
@@ -1475,7 +2448,7 @@ export default function InternalLinksManager() {
                   onClick={() => {
                     setPageLinkHealth("orphan");
                     setPageNumber(1);
-                    setTab("pages");
+                    selectTab("pages");
                   }}
                 >
                   Manage Orphan Pages <ArrowRight size={13} />
@@ -1516,10 +2489,10 @@ export default function InternalLinksManager() {
                 ))}
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 9, marginTop: 16 }}>
-                <button type="button" style={primaryButton} disabled={busy} onClick={() => { setTab("pages"); }}>
+                <button type="button" style={primaryButton} disabled={busy} onClick={() => selectTab("pages")}>
                   <FileText size={15} />Select pages &amp; scan
                 </button>
-                <button type="button" style={subtleButton} disabled={busy} onClick={() => setTab("opportunities")}>
+                <button type="button" style={subtleButton} disabled={busy} onClick={() => selectTab("opportunities")}>
                   Review opportunities<ArrowRight size={14} />
                 </button>
               </div>
@@ -1597,12 +2570,19 @@ export default function InternalLinksManager() {
                       {item.destination?.category && <Pill color="gray">{item.destination.category.replace("_", " ")}</Pill>}
                     </div>
                     <div style={{ marginTop: 8, color: "#0f172a", fontSize: 14, fontWeight: 750 }}>
-                      <Link href={`/${item.sourcePage.slug}`} target="_blank" style={{ color: "#0f766e", textDecoration: "none" }}>{item.sourcePage.h1Title}</Link>
+                      <a href={`/${item.sourcePage.slug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>{item.sourcePage.h1Title}</a>
                       <ArrowRight size={14} style={{ display: "inline", margin: "0 6px", color: "#94a3b8" }} />
-                      <Link href={target.href} target="_blank" style={{ color: "#0f766e", textDecoration: "none" }}>{target.title}</Link>
+                      <a href={target.href} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>{target.title}</a>
                     </div>
                     <div style={{ marginTop: 5, color: "#64748b", fontSize: 12 }}>
-                      Link <strong style={{ color: "#334155" }}>{item.matchedPhrase}</strong> as “{item.anchorText}” · <code>{target.url}</code>
+                      Link <strong style={{ color: "#334155" }}>{item.matchedPhrase}</strong> as “{item.anchorText}” ·{" "}
+                      {target.url ? (
+                        <a href={target.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>
+                          <code>{target.url}</code>
+                        </a>
+                      ) : (
+                        <code>{target.href}</code>
+                      )}
                     </div>
                     <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 11 }}>
                       <button type="button" style={subtleButton} onClick={() => openPreview(item.id)}><FileText size={13} />Preview</button>
@@ -1711,13 +2691,13 @@ export default function InternalLinksManager() {
                         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(260px,1fr))", gap: 10 }}>
                           <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, background: "#fff", overflow: "hidden" }}>
                             <div style={{ padding: "7px 10px", background: "#f1f5f9", color: "#475569", fontSize: 11.5, fontWeight: 800 }}>Original paragraph (Before)</div>
-                            <div className="seo-link-preview seo-link-preview--before" style={{ maxHeight: 220, overflow: "auto", padding: 12, color: "#334155", fontSize: 12.5, lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: editPreview?.beforeHtml || "<em>Loading paragraph…</em>" }} />
+                            <div onClick={handlePreviewHtmlClick} className="seo-link-preview seo-link-preview--before" style={{ maxHeight: 220, overflow: "auto", padding: 12, color: "#334155", fontSize: 12.5, lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: editPreview?.beforeHtml || "<em>Loading paragraph…</em>" }} />
                           </div>
                           <div style={{ border: "1px solid #cbd5e1", borderRadius: 8, background: "#fff", overflow: "hidden" }}>
                             <div style={{ padding: "7px 10px", background: editPreview?.valid ? "#f0fdfa" : "#fff1f2", color: editPreview?.valid ? "#0f766e" : "#9f1239", fontSize: 11.5, fontWeight: 800 }}>
                               Updated paragraph (After — live hyperlink preview)
                             </div>
-                            <div className="seo-link-preview seo-link-preview--after" style={{ maxHeight: 220, overflow: "auto", padding: 12, color: "#334155", fontSize: 12.5, lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: editPreview?.afterHtml || "<em style='color:#94a3b8'>No hyperlink generated yet. Check text to find and destination URL.</em>" }} />
+                            <div onClick={handlePreviewHtmlClick} className="seo-link-preview seo-link-preview--after" style={{ maxHeight: 220, overflow: "auto", padding: 12, color: "#334155", fontSize: 12.5, lineHeight: 1.65 }} dangerouslySetInnerHTML={{ __html: editPreview?.afterHtml || "<em style='color:#94a3b8'>No hyperlink generated yet. Check text to find and destination URL.</em>" }} />
                           </div>
                         </div>
 
@@ -1787,7 +2767,7 @@ export default function InternalLinksManager() {
               description={`${rules.length} mappings · inactive mappings are excluded from suggestions`}
               action={
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button type="button" style={primaryButton} onClick={() => { setImportError(""); setImportModalOpen(true); }} disabled={busy}>
+                  <button type="button" style={primaryButton} onClick={() => { pushNextHistoryRef.current = true; setImportError(""); setImportModalOpen(true); }} disabled={busy}>
                     <Upload size={14} />Import Excel / CSV
                   </button>
                   <a href={`${API}/rules/template?format=xlsx`} style={{ ...subtleButton, textDecoration: "none" }}>
@@ -1820,7 +2800,7 @@ export default function InternalLinksManager() {
                       {target.needsReview && <Pill color="amber">Needs review</Pill>}
                     </div>
                     <div style={{ marginTop: 3, color: "#64748b", fontSize: 11.5, wordBreak: "break-all" }}>
-                      {target.title} · <a href={target.url} target="_blank" rel="noreferrer" style={{ color: "#0f766e" }}>{target.url}</a>
+                      {target.title} · <a href={target.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}>{target.url}</a>
                     </div>
                     {Array.isArray(rule.anchorVariations) && rule.anchorVariations.length > 0 && <div style={{ color: "#94a3b8", fontSize: 11, marginTop: 3 }}>Variations: {rule.anchorVariations.join(", ")}</div>}
                   </div>
@@ -2105,9 +3085,9 @@ export default function InternalLinksManager() {
                     </td>
                     <td style={{ padding: 10 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <Link href={row.path || "/"} target="_blank" style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 700, textDecoration: "none" }}>
+                        <a href={row.path || "/"} target="_blank" rel="noopener noreferrer" style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 700, textDecoration: "none" }}>
                           {row.title}
-                        </Link>
+                        </a>
                         <Pill color="gray">{row.pageType.replace("_", " ")}</Pill>
                         {row.editableSource && <Pill color="teal">editable</Pill>}
                       </div>
@@ -2217,10 +3197,12 @@ export default function InternalLinksManager() {
               <article key={issue.id} style={{ padding: 13, border: "1px solid #fee2e2", background: "#fffafa", borderRadius: 8 }}>
                 <div style={{ display: "flex", gap: 9, alignItems: "center", flexWrap: "wrap" }}>
                   <Pill color="red">{issue.reason.replaceAll("_", " ")}</Pill>
-                  <Link href={`/${issue.sourcePage.slug}`} target="_blank" style={{ fontSize: 12.5, color: "#0f766e", fontWeight: 700 }}>{issue.sourcePage.h1Title}</Link>
+                  <a href={`/${issue.sourcePage.slug}`} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12.5, color: "#0f766e", fontWeight: 700 }}>{issue.sourcePage.h1Title}</a>
                 </div>
                 <div style={{ marginTop: 7, color: "#334155", fontSize: 12 }}>Anchor: “{issue.anchorText || "(empty)"}”</div>
-                <code style={{ display: "block", marginTop: 5, color: "#b91c1c", fontSize: 11.5, overflowWrap: "anywhere" }}>{issue.href}</code>
+                <a href={issue.href} target="_blank" rel="noopener noreferrer" style={{ display: "inline-block", marginTop: 5, color: "#b91c1c", fontSize: 11.5, overflowWrap: "anywhere" }}>
+                  <code>{issue.href}</code>
+                </a>
               </article>
             ))}
             {!issues.length && <div style={{ padding: 25, textAlign: "center", color: "#64748b", fontSize: 13 }}>No broken SEO-page links are currently recorded.</div>}
@@ -2237,7 +3219,15 @@ export default function InternalLinksManager() {
               <div key={item.id} style={{ display: "flex", gap: 12, alignItems: "center", padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, flexWrap: "wrap" }}>
                 <div style={{ width: 34, height: 34, borderRadius: 9, background: item.rolledBackAt ? "#f1f5f9" : "#ccfbf1", color: item.rolledBackAt ? "#64748b" : "#0f766e", display: "grid", placeItems: "center" }}><Undo2 size={16} /></div>
                 <div style={{ flex: 1, minWidth: 200 }}>
-                  <div style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 750 }}>{item.page?.h1Title || `SEO page #${item.sourcePageId}`}</div>
+                  <div style={{ color: "#0f172a", fontSize: 12.5, fontWeight: 750 }}>
+                    {item.page?.slug ? (
+                      <a href={`/${item.page.slug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                        {item.page?.h1Title || `SEO page #${item.sourcePageId}`}
+                      </a>
+                    ) : (
+                      item.page?.h1Title || `SEO page #${item.sourcePageId}`
+                    )}
+                  </div>
                   <div style={{ marginTop: 3, color: "#64748b", fontSize: 11.5 }}>{item.suggestionCount} suggestion(s) · {new Date(item.createdAt).toLocaleString()}</div>
                 </div>
                 <Pill color={item.rolledBackAt ? "gray" : "green"}>{item.rolledBackAt ? "rolled back" : "applied"}</Pill>
@@ -2279,19 +3269,34 @@ export default function InternalLinksManager() {
       )}
 
       {linkDetailsModal && (
-        <div role="dialog" aria-modal="true" aria-label="Page incoming and outgoing link details" onClick={() => setLinkDetailsModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
-          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1020px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+        <div role="dialog" aria-modal="true" aria-label="Page incoming and outgoing link details" onClick={() => closeLinkDetailsModal()} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section
+            ref={linkDetailsScrollRef}
+            onScroll={(event) => handleModalScroll("linkDetails", event.currentTarget.scrollTop)}
+            onClick={(event) => event.stopPropagation()}
+            style={{ ...cardStyle, width: "min(1020px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{linkDetailsModal.title}</h2>
-                <code style={{ fontSize: 12, color: "#64748b" }}>{linkDetailsModal.path}</code>
+                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>
+                  {linkDetailsModal.path ? (
+                    <a href={linkDetailsModal.path} target="_blank" rel="noopener noreferrer" style={{ color: "#0f172a", textDecoration: "none" }}>
+                      {linkDetailsModal.title}
+                    </a>
+                  ) : linkDetailsModal.title}
+                </h2>
+                {linkDetailsModal.path && (
+                  <a href={linkDetailsModal.path} target="_blank" rel="noopener noreferrer" style={{ fontSize: 12, color: "#0f766e" }}>
+                    <code>{linkDetailsModal.path}</code>
+                  </a>
+                )}
                 {linkDetailsModal.data?.page?.conflictWarning && (
                   <div style={{ marginTop: 6, color: "#b45309", fontSize: 12, fontWeight: 650 }}>
                     ⚠ Conflict detected: {linkDetailsModal.data.page.conflictWarning}
                   </div>
                 )}
               </div>
-              <button type="button" onClick={() => setLinkDetailsModal(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close link details"><X size={16} /></button>
+              <button type="button" onClick={() => closeLinkDetailsModal()} style={{ ...subtleButton, padding: 7 }} aria-label="Close link details"><X size={16} /></button>
             </div>
 
             {linkDetailsModal.loading ? (
@@ -2304,14 +3309,20 @@ export default function InternalLinksManager() {
                   <button
                     type="button"
                     style={linkDetailsModal.activeTab === "incoming" ? primaryButton : subtleButton}
-                    onClick={() => setLinkDetailsModal((prev) => ({ ...prev, activeTab: "incoming" }))}
+                    onClick={() => {
+                      pushNextHistoryRef.current = true;
+                      setLinkDetailsModal((prev) => ({ ...prev, activeTab: "incoming" }));
+                    }}
                   >
                     Incoming Links ({linkDetailsModal.data?.incomingLinks?.length ?? 0})
                   </button>
                   <button
                     type="button"
                     style={linkDetailsModal.activeTab === "outgoing" ? primaryButton : subtleButton}
-                    onClick={() => setLinkDetailsModal((prev) => ({ ...prev, activeTab: "outgoing" }))}
+                    onClick={() => {
+                      pushNextHistoryRef.current = true;
+                      setLinkDetailsModal((prev) => ({ ...prev, activeTab: "outgoing" }));
+                    }}
                   >
                     Outgoing Links ({linkDetailsModal.data?.outgoingLinks?.length ?? 0})
                   </button>
@@ -2341,7 +3352,7 @@ export default function InternalLinksManager() {
                               </div>
                             </td>
                             <td style={{ padding: 9, color: "#64748b", wordBreak: "break-all" }}>
-                              <a href={item.sourceUrl} target="_blank" rel="noreferrer" style={{ color: "#0f766e" }}>{item.sourceUrl}</a>
+                              <a href={item.sourceUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}>{item.sourceUrl}</a>
                             </td>
                             <td style={{ padding: 9, color: "#0f172a" }}>“{item.anchorText}”</td>
                             <td style={{ padding: 9, color: "#475569" }}>{item.contentSection}</td>
@@ -2375,7 +3386,7 @@ export default function InternalLinksManager() {
                           <tr key={idx} style={{ borderTop: "1px solid #e2e8f0" }}>
                             <td style={{ padding: 9, fontWeight: 700, color: "#0f172a" }}>{item.destinationTitle}</td>
                             <td style={{ padding: 9, color: "#64748b", wordBreak: "break-all" }}>
-                              <a href={item.destinationUrl} target="_blank" rel="noreferrer" style={{ color: "#0f766e" }}>{item.destinationUrl}</a>
+                              <a href={item.destinationUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}>{item.destinationUrl}</a>
                             </td>
                             <td style={{ padding: 9, color: "#0f172a" }}>“{item.anchorText}”</td>
                             <td style={{ padding: 9, color: "#475569" }}>{item.contentSection}</td>
@@ -2400,131 +3411,221 @@ export default function InternalLinksManager() {
       )}
 
       {orphanOppsModal && (
-        <div role="dialog" aria-modal="true" aria-label="Incoming link opportunities" onClick={() => !busy && setOrphanOppsModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1150, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
-          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1060px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+        <div role="dialog" aria-modal="true" aria-label="Incoming link opportunities" onClick={() => !busy && closeOrphanOppsModal()} style={{ position: "fixed", inset: 0, zIndex: 1150, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section
+            ref={orphanOppsScrollRef}
+            onScroll={(event) => handleModalScroll("orphanOpps", event.currentTarget.scrollTop)}
+            onClick={(event) => event.stopPropagation()}
+            style={{ ...cardStyle, width: "min(1060px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{orphanOppsModal.title}</h2>
                 <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: 12 }}>
-                  Newly created: <strong>{orphanOppsModal.totalCreated}</strong> · Pending editable SEO opportunities: <strong>{orphanOppsModal.suggestions.length}</strong> · Blog paragraph matches: <strong>{orphanOppsModal.blogMatches.length}</strong>
+                  Newly created: <strong>{orphanOppsModal.totalCreated ?? 0}</strong> · Pending editable SEO opportunities: <strong>{orphanOppsModal.suggestions.length}</strong> · Blog paragraph matches: <strong>{orphanOppsModal.blogMatches.length}</strong>
                 </p>
               </div>
-              <button type="button" onClick={() => !busy && setOrphanOppsModal(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close incoming opportunities"><X size={16} /></button>
+              <button type="button" onClick={() => !busy && closeOrphanOppsModal()} style={{ ...subtleButton, padding: 7 }} aria-label="Close incoming opportunities"><X size={16} /></button>
             </div>
 
-            {orphanOppsModal.destinationSummaries?.some((s) => s.conflictWarning || s.skippedReason) && (
-              <div style={{ marginTop: 12, padding: 11, borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", fontSize: 12, color: "#92400e", display: "grid", gap: 4 }}>
-                {orphanOppsModal.destinationSummaries
-                  .filter((s) => s.conflictWarning || s.skippedReason)
-                  .slice(0, 8)
-                  .map((s) => (
-                    <div key={s.key}>
-                      <strong>{s.title}</strong> ({s.path}): {s.conflictWarning || s.skippedReason}
-                    </div>
-                  ))}
+            {orphanOppsModal.loading ? (
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                <Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Restoring saved opportunities…
               </div>
-            )}
+            ) : (
+              <>
+                {orphanOppsModal.destinationSummaries?.some((s) => s.conflictWarning || s.skippedReason) && (
+                  <div style={{ marginTop: 12, padding: 11, borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", fontSize: 12, color: "#92400e", display: "grid", gap: 4 }}>
+                    {orphanOppsModal.destinationSummaries
+                      .filter((s) => s.conflictWarning || s.skippedReason)
+                      .slice(0, 8)
+                      .map((s) => (
+                        <div key={s.key}>
+                          <strong>{s.title}</strong> ({s.path}): {s.conflictWarning || s.skippedReason}
+                        </div>
+                      ))}
+                  </div>
+                )}
 
-            {orphanOppsModal.suggestions.length > 0 && (
-              <div style={{ marginTop: 16 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
-                  <h3 style={{ margin: 0, fontSize: 14, color: "#0f172a" }}>Actionable SEO Page Suggestions (Preview &amp; Approve)</h3>
-                  <button
-                    type="button"
-                    style={primaryButton}
-                    disabled={busy}
-                    onClick={async () => {
-                      const ids = orphanOppsModal.suggestions.map((s) => s.id);
-                      if (!ids.length) return;
-                      setBusy(true);
-                      try {
-                        for (let i = 0; i < ids.length; i += 20) {
-                          await request(`${API}/suggestions/bulk`, {
-                            method: "POST",
-                            body: JSON.stringify({ action: "approve", ids: ids.slice(i, i + 20) }),
-                          });
-                        }
-                        notify(`Approved incoming suggestions for selected opportunities.`);
-                        setOrphanOppsModal(null);
-                        await Promise.all([loadDashboard(), loadPages(), loadSuggestions()]);
-                      } catch (reason) {
-                        notify(reason.message, true);
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    <CheckCheck size={14} />Approve All ({orphanOppsModal.suggestions.length})
-                  </button>
-                </div>
-                <div style={{ display: "grid", gap: 9 }}>
-                  {orphanOppsModal.suggestions.map((sug) => (
-                    <div key={sug.id} style={{ padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                          <Pill>{Math.round((sug.relevance || 0) * 100)}% relevance</Pill>
-                          <span style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>{sug.sourcePage?.h1Title} → {sug.destination?.title || sug.targetPage?.h1Title}</span>
-                        </div>
-                        <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>
-                          Anchor: “<strong>{sug.anchorText}</strong>” · Matched phrase: <code>{sug.matchedPhrase}</code>
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button type="button" style={subtleButton} onClick={() => openPreview(sug.id)}><FileText size={13} />Preview</button>
-                        <button type="button" style={primaryButton} disabled={busy} onClick={() => suggestionAction(sug.id, "approve")}><Check size={13} />Approve</button>
-                        <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(sug.id, "reject")}><X size={13} />Reject</button>
-                      </div>
+                {orphanOppsModal.suggestions.length > 0 && (
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                      <h3 style={{ margin: 0, fontSize: 14, color: "#0f172a" }}>Actionable SEO Page Suggestions (Preview &amp; Approve)</h3>
+                      <button
+                        type="button"
+                        style={primaryButton}
+                        disabled={busy}
+                        onClick={async () => {
+                          const ids = orphanOppsModal.suggestions.map((s) => s.id);
+                          if (!ids.length) return;
+                          const savedModalScroll = orphanOppsScrollRef.current ? orphanOppsScrollRef.current.scrollTop : 0;
+                          const savedPageScroll = getPageScrollTop();
+                          pendingRestoreRef.current.orphanOppsScroll = savedModalScroll;
+                          pendingRestoreRef.current.tabScroll = savedPageScroll;
+                          setBusy(true);
+                          const appliedIds = new Set();
+                          let skippedCount = 0;
+                          try {
+                            for (let i = 0; i < ids.length; i += 20) {
+                              const res = await request(`${API}/suggestions/bulk`, {
+                                method: "POST",
+                                body: JSON.stringify({ action: "approve", ids: ids.slice(i, i + 20) }),
+                              });
+                              for (const item of res?.results || []) {
+                                if (item.status === "applied") appliedIds.add(item.id);
+                                else skippedCount += 1;
+                              }
+                            }
+                            setOrphanOppsModal((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    suggestions: (prev.suggestions || []).filter((s) => !appliedIds.has(s.id)),
+                                  }
+                                : null
+                            );
+                            setSelectedSuggestions((current) => current.filter((id) => !appliedIds.has(id)));
+                            setPreviewedSuggestions((current) => current.filter((id) => !appliedIds.has(id)));
+                            notify(
+                              skippedCount > 0
+                                ? `Approved ${appliedIds.size} suggestion(s); ${skippedCount} skipped.`
+                                : `Approved ${appliedIds.size} incoming suggestion(s).`
+                            );
+                            await Promise.all([
+                              reloadAffectedData(),
+                              ...(tabRef.current === "pages" ? [loadPages().catch(() => {})] : []),
+                            ]);
+                            scheduleTabScrollRestore(savedPageScroll);
+                            scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, savedModalScroll);
+                          } catch (reason) {
+                            notify(reason.message, true);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        <CheckCheck size={14} />Approve All ({orphanOppsModal.suggestions.length})
+                      </button>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {orphanOppsModal.blogMatches.length > 0 && (
-              <div style={{ marginTop: 18 }}>
-                <h3 style={{ margin: "0 0 8px", fontSize: 14, color: "#0f172a" }}>Published Blog Paragraph Opportunities (Review &amp; Edit Blog)</h3>
-                <div style={{ display: "grid", gap: 8 }}>
-                  {orphanOppsModal.blogMatches.map((bm, i) => (
-                    <div key={`${bm.postId}-${i}`} style={{ padding: 12, border: "1px solid #cbd5e1", borderRadius: 8, background: "#f8fafc" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
-                          Blog: {bm.blogTitle} → {bm.destinationTitle}
+                    <div style={{ display: "grid", gap: 9 }}>
+                      {orphanOppsModal.suggestions.map((sug) => {
+                        const sugTarget = getSuggestionTargetDisplay(sug);
+                        return (
+                        <div key={sug.id} style={{ padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                              <Pill>{Math.round((sug.relevance || 0) * 100)}% relevance</Pill>
+                              <span style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
+                                {sug.sourcePage?.slug ? (
+                                  <a href={`/${sug.sourcePage.slug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                    {sug.sourcePage.h1Title}
+                                  </a>
+                                ) : sug.sourcePage?.h1Title}
+                                {" → "}
+                                <a href={sugTarget.href} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                  {sugTarget.title}
+                                </a>
+                              </span>
+                            </div>
+                            <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>
+                              Anchor: “<strong>{sug.anchorText}</strong>” · Matched phrase: <code>{sug.matchedPhrase}</code>
+                              {sugTarget.url && (
+                                <> · <a href={sugTarget.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>Visit Page</a></>
+                              )}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button type="button" style={subtleButton} onClick={() => openPreview(sug.id)}><FileText size={13} />Preview</button>
+                            <button type="button" style={primaryButton} disabled={busy} onClick={() => suggestionAction(sug.id, "approve")}><Check size={13} />Approve</button>
+                            <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(sug.id, "reject")}><X size={13} />Reject</button>
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                          <Pill>{Math.round((bm.relevance || 0) * 100)}% relevance</Pill>
-                          <Link href={`/admin/blog/${bm.postId}/edit`} target="_blank" style={{ ...subtleButton, textDecoration: "none" }}>
-                            Edit Blog Post
-                          </Link>
-                        </div>
-                      </div>
-                      <div style={{ marginTop: 4, fontSize: 11.5, color: "#475569" }}>
-                        Section: <strong>{bm.sectionName}</strong> · Suggested anchor: “<strong>{bm.anchorText}</strong>”
-                      </div>
+                        );
+                      })}
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                  </div>
+                )}
 
-            {!orphanOppsModal.suggestions.length && !orphanOppsModal.blogMatches.length && (
-              <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
-                No new matching paragraphs were found in currently scanned published SEO pages or blogs (or matching sources already link to this page). Add keyword mappings in the Keyword Mappings tab to widen anchor variations.
-              </div>
+                {orphanOppsModal.blogMatches.length > 0 && (
+                  <div style={{ marginTop: 18 }}>
+                    <h3 style={{ margin: "0 0 8px", fontSize: 14, color: "#0f172a" }}>Published Blog Paragraph Opportunities (Review &amp; Edit Blog)</h3>
+                    <div style={{ display: "grid", gap: 8 }}>
+                      {orphanOppsModal.blogMatches.map((bm, i) => (
+                        <div key={`${bm.postId}-${i}`} style={{ padding: 12, border: "1px solid #cbd5e1", borderRadius: 8, background: "#f8fafc" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
+                              Blog:{" "}
+                              <a href={bm.blogPath || bm.blogUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                {bm.blogTitle}
+                              </a>
+                              {" → "}
+                              <a href={bm.destinationUrl} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                {bm.destinationTitle}
+                              </a>
+                            </div>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              <Pill>{Math.round((bm.relevance || 0) * 100)}% relevance</Pill>
+                              <Link href={`/admin/blog/${bm.postId}/edit`} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, textDecoration: "none" }}>
+                                Edit Blog Post
+                              </Link>
+                            </div>
+                          </div>
+                          <div style={{ marginTop: 4, fontSize: 11.5, color: "#475569" }}>
+                            Section: <strong>{bm.sectionName}</strong> · Suggested anchor: “<strong>{bm.anchorText}</strong>”
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {!orphanOppsModal.suggestions.length && !orphanOppsModal.blogMatches.length && (
+                  <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                    No new matching paragraphs were found in currently scanned published SEO pages or blogs (or matching sources already link to this page). Add keyword mappings in the Keyword Mappings tab to widen anchor variations.
+                  </div>
+                )}
+              </>
             )}
           </section>
         </div>
       )}
 
-      {preview && (
-        <div role="dialog" aria-modal="true" aria-label="Internal link content preview" onClick={() => setPreview(null)} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
-          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1050px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+      {preview && (() => {
+        const previewTarget = getSuggestionTargetDisplay(preview.suggestion);
+        const sourceHref = preview.suggestion.sourcePage?.slug ? `/${preview.suggestion.sourcePage.slug}` : "#";
+        return (
+        <div role="dialog" aria-modal="true" aria-label="Internal link content preview" onClick={() => closePreviewModal()} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section
+            ref={previewModalScrollRef}
+            onScroll={(event) => handleModalScroll("preview", event.currentTarget.scrollTop)}
+            onClick={(event) => event.stopPropagation()}
+            style={{ ...cardStyle, width: "min(1050px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>Before &amp; after content preview</h2>
-                <p style={{ margin: "5px 0 0", color: "#64748b", fontSize: 12 }}>
-                  {preview.suggestion.sourcePage.h1Title} → {preview.suggestion.destination?.title || preview.suggestion.targetPage?.h1Title || preview.suggestion.destination?.path || "Destination"}
-                  {preview.preview?.sectionName ? ` · ${preview.preview.sectionName}` : ""}
-                  {preview.preview?.paragraphLabel ? ` (${preview.preview.paragraphLabel})` : ""}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>Before &amp; after content preview</h2>
+                  {preview.suggestion.status !== "pending" && (
+                    <Pill color={preview.suggestion.status === "applied" ? "green" : "gray"}>
+                      {preview.suggestion.status.replace("_", " ")}
+                    </Pill>
+                  )}
+                </div>
+                <p style={{ margin: "6px 0 0", color: "#64748b", fontSize: 12, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  <a href={sourceHref} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700, textDecoration: "underline" }}>
+                    {preview.suggestion.sourcePage.h1Title}
+                  </a>
+                  <span>→</span>
+                  <a href={previewTarget.href} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700, textDecoration: "underline" }}>
+                    {previewTarget.title}
+                  </a>
+                  {previewTarget.url && (
+                    <a href={previewTarget.url} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, padding: "2px 8px", fontSize: 11, textDecoration: "none" }}>
+                      Visit Page ↗
+                    </a>
+                  )}
+                  {preview.preview?.sectionName ? <span>· {preview.preview.sectionName}</span> : null}
+                  {preview.preview?.paragraphLabel ? <span>({preview.preview.paragraphLabel})</span> : null}
                 </p>
                 {preview.preview && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
@@ -2540,7 +3641,7 @@ export default function InternalLinksManager() {
                   </div>
                 )}
               </div>
-              <button type="button" onClick={() => setPreview(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close preview"><X size={16} /></button>
+              <button type="button" onClick={() => closePreviewModal()} style={{ ...subtleButton, padding: 7 }} aria-label="Close preview"><X size={16} /></button>
             </div>
             {preview.preview && !preview.preview.valid && preview.preview.blockingReason && (
               <div role="alert" style={{ marginTop: 12, padding: "9px 12px", borderRadius: 8, border: "1px solid #fecaca", background: "#fef2f2", color: "#991b1b", fontSize: 12.5 }}>
@@ -2551,18 +3652,30 @@ export default function InternalLinksManager() {
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(280px,1fr))", gap: 12, marginTop: 16 }}>
                 <div style={{ border: "1px solid #e2e8f0", borderRadius: 9, overflow: "hidden" }}>
                   <div style={{ padding: "9px 12px", background: "#f8fafc", color: "#475569", fontSize: 12, fontWeight: 800 }}>Before (Original)</div>
-                  <div className="seo-link-preview seo-link-preview--before" style={{ maxHeight: 380, overflow: "auto", padding: 14, color: "#334155", fontSize: 13, lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: preview.preview.beforeHtml || "<em>Content unavailable.</em>" }} />
+                  <div onClick={handlePreviewHtmlClick} className="seo-link-preview seo-link-preview--before" style={{ maxHeight: 380, overflow: "auto", padding: 14, color: "#334155", fontSize: 13, lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: preview.preview.beforeHtml || "<em>Content unavailable.</em>" }} />
                 </div>
                 <div style={{ border: "1px solid #e2e8f0", borderRadius: 9, overflow: "hidden" }}>
                   <div style={{ padding: "9px 12px", background: "#f0fdfa", color: "#0f766e", fontSize: 12, fontWeight: 800 }}>After (With inserted link)</div>
-                  <div className="seo-link-preview seo-link-preview--after" style={{ maxHeight: 380, overflow: "auto", padding: 14, color: "#334155", fontSize: 13, lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: preview.preview.afterHtml || "<em style='color:#94a3b8'>No hyperlink generated.</em>" }} />
+                  <div onClick={handlePreviewHtmlClick} className="seo-link-preview seo-link-preview--after" style={{ maxHeight: 380, overflow: "auto", padding: 14, color: "#334155", fontSize: 13, lineHeight: 1.7 }} dangerouslySetInnerHTML={{ __html: preview.preview.afterHtml || "<em style='color:#94a3b8'>No hyperlink generated.</em>" }} />
                 </div>
               </div>
             ) : <p style={{ padding: 14, color: "#b91c1c" }}>This content changed after scanning, or the destination is no longer eligible. Run a fresh scan.</p>}
             {preview.suggestion.status === "pending" && (
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
-                <button type="button" style={subtleButton} onClick={() => setPreview(null)}>Close preview</button>
-                <button type="button" style={subtleButton} onClick={() => { startEditingSuggestion(preview.suggestion); setPreview(null); }}><Settings2 size={14} />Edit suggestion</button>
+                <button type="button" style={subtleButton} onClick={() => closePreviewModal()}>Close preview</button>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  onClick={() => {
+                    startEditingSuggestion(preview.suggestion);
+                    setOrphanOppsModal(null);
+                    setOrphanOppsContext(null);
+                    closePreviewModal(false);
+                    selectTab("opportunities");
+                  }}
+                >
+                  <Settings2 size={14} />Edit suggestion
+                </button>
                 <button
                   type="button"
                   style={{ ...primaryButton, opacity: (busy || !preview.preview?.valid) ? 0.55 : 1, cursor: (busy || !preview.preview?.valid) ? "not-allowed" : "pointer" }}
@@ -2575,11 +3688,17 @@ export default function InternalLinksManager() {
             )}
           </section>
         </div>
-      )}
+        );
+      })()}
 
       {importModalOpen && (
-        <div role="dialog" aria-modal="true" aria-label="Import keyword mappings from Excel or CSV" onClick={() => !importBusy && setImportModalOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
-          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1080px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+        <div role="dialog" aria-modal="true" aria-label="Import keyword mappings from Excel or CSV" onClick={() => { if (!importBusy) { pushNextHistoryRef.current = true; setImportModalOpen(false); } }} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section
+            ref={importModalScrollRef}
+            onScroll={(event) => handleModalScroll("import", event.currentTarget.scrollTop)}
+            onClick={(event) => event.stopPropagation()}
+            style={{ ...cardStyle, width: "min(1080px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>Bulk Import Keyword Mappings (Excel / CSV)</h2>
@@ -2587,7 +3706,7 @@ export default function InternalLinksManager() {
                   Columns: <code>keyword</code>, <code>anchor_variations</code> (comma-separated), <code>category</code>, <code>destination_url</code>. Destinations resolve against the unified registry.
                 </p>
               </div>
-              <button type="button" onClick={() => !importBusy && setImportModalOpen(false)} style={{ ...subtleButton, padding: 7 }} aria-label="Close import modal"><X size={16} /></button>
+              <button type="button" onClick={() => { if (!importBusy) { pushNextHistoryRef.current = true; setImportModalOpen(false); } }} style={{ ...subtleButton, padding: 7 }} aria-label="Close import modal"><X size={16} /></button>
             </div>
 
             <div style={{ marginTop: 14, padding: 14, border: "1px dashed #94a3b8", borderRadius: 9, background: "#f8fafc", display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -2705,7 +3824,7 @@ export default function InternalLinksManager() {
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-                  <button type="button" style={subtleButton} disabled={importBusy} onClick={() => setImportModalOpen(false)}>Cancel</button>
+                  <button type="button" style={subtleButton} disabled={importBusy} onClick={() => { pushNextHistoryRef.current = true; setImportModalOpen(false); }}>Cancel</button>
                   <button
                     type="button"
                     style={primaryButton}
