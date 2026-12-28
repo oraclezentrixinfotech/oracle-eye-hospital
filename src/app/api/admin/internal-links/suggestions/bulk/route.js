@@ -31,7 +31,7 @@ export async function POST(request) {
     }
     if (body.action === "reject") {
       const result = await prisma.internalLinkSuggestion.updateMany({
-        where: { id: { in: ids }, status: "pending" },
+        where: { id: { in: ids }, status: { in: ["pending", "needs_review", "invalid"] } },
         data: { status: "rejected" },
       });
       invalidateOrphanDirectoryCache();

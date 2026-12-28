@@ -19,9 +19,17 @@ import {
   findBestReverseMatchInSnapshot,
   normalizeInternalPath,
   phrasesForDestination,
-  scoreContentRelevance,
   transformHtmlWithLink,
 } from "@/lib/internalLinkingCore.mjs";
+import {
+  DEFAULT_SCORING_CONFIG,
+  evaluateSuggestionRelevance,
+  stripHtmlToText,
+} from "@/lib/internalLinkingRelevance.mjs";
+import {
+  enrichSuggestionWithAnalysis,
+  getScoringConfig,
+} from "@/lib/internalLinkingService";
 import {
   classifyDestination,
   ensureDestinationsBootstrapped,
@@ -1775,6 +1783,7 @@ const ORPHAN_SUGGESTION_SELECT = {
   sourcePageId: true,
   targetPageId: true,
   destinationId: true,
+  ruleId: true,
   matchedPhrase: true,
   anchorText: true,
   location: true,
@@ -1782,17 +1791,43 @@ const ORPHAN_SUGGESTION_SELECT = {
   status: true,
   createdAt: true,
   sourcePage: { select: { id: true, slug: true, h1Title: true, status: true, noindex: true } },
-  targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, status: true, noindex: true } },
-  destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, category: true, isEligible: true } },
+  targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, keywords: true, status: true, noindex: true } },
+  destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, keywords: true, category: true, sourceType: true, isEligible: true } },
 };
 
-function findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }) {
+function attachOrphanAnalysisAndCounts(suggestions, dir, seoSourcesById = null, scoringConfig = DEFAULT_SCORING_CONFIG) {
+  return (suggestions || []).map((sug) => {
+    const destEntry = sug.destinationId
+      ? dir.pageByDestId?.get(sug.destinationId)
+      : sug.targetPageId
+      ? dir.pageBySeoId?.get(sug.targetPageId)
+      : null;
+    const fullSource = seoSourcesById?.get(sug.sourcePageId) || null;
+    const analysis = enrichSuggestionWithAnalysis(sug, { fullSource, scoringConfig });
+    return {
+      ...sug,
+      analysis,
+      destinationInboundLinks: destEntry?.inboundLinks ?? 0,
+    };
+  });
+}
+
+function findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConfig = DEFAULT_SCORING_CONFIG }) {
   const matches = [];
   if (!phrases.length || !publishedBlogs.length) return matches;
 
   for (const blog of publishedBlogs) {
     const blogPath = stripTrailingSlashes(`/blog/${blog.slug}`);
     if (blogPath === target.path) continue;
+    const blogSource = {
+      title: blog.title,
+      h1Title: blog.title,
+      slug: `blog/${blog.slug}`,
+      path: blogPath,
+      keywords: blog.category || "",
+      category: "blog",
+      sourceType: "blog",
+    };
     const locations = getBlogLocations(blog);
     let alreadyLinkedInBlog = false;
     let firstBlogMatch = null;
@@ -1806,30 +1841,38 @@ function findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }
       });
       if (alreadyLinkedInBlog) break;
       if (!firstBlogMatch) {
+        const paragraphText = $.root().text().replace(/\s+/g, " ").trim() || stripHtmlToText(loc.html);
         for (const entry of phrases) {
+          const evalRes = evaluateSuggestionRelevance({
+            source: blogSource,
+            destination: target,
+            anchorPhrase: entry.phrase,
+            paragraphText,
+            sectionHeading: loc.sectionName || "",
+            matchType: entry.matchType || (entry.isRuleMatch ? "explicit_rule" : "title_topic"),
+            isRuleMatch: Boolean(entry.isRuleMatch || entry.ruleId),
+            scoringConfig,
+          });
+          if (!evalRes.valid) continue;
+
           const tx = transformHtmlWithLink(loc.html, entry.phrase, target.canonicalUrl);
           if (tx.ok) {
-            const rel = scoreContentRelevance(target, { title: blog.title, keywords: blog.category }, entry.phrase, {
-              baseRelevance: entry.baseRelevance,
-              isRuleMatch: Boolean(entry.ruleId),
-            });
-            if (rel >= threshold) {
-              firstBlogMatch = {
-                postId: blog.id,
-                blogTitle: blog.title,
-                blogUrl: `${SITE_URL}${blogPath}`,
-                blogPath,
-                destinationTitle: target.title,
-                destinationUrl: target.canonicalUrl,
-                sectionName: loc.sectionName,
-                matchedPhrase: entry.phrase,
-                anchorText: tx.matchedText || entry.phrase,
-                relevance: rel,
-                beforeHtml: loc.html,
-                afterHtml: tx.html,
-              };
-              break;
-            }
+            firstBlogMatch = {
+              postId: blog.id,
+              blogTitle: blog.title,
+              blogUrl: `${SITE_URL}${blogPath}`,
+              blogPath,
+              destinationTitle: target.title,
+              destinationUrl: target.canonicalUrl,
+              sectionName: loc.sectionName,
+              matchedPhrase: entry.phrase,
+              anchorText: tx.matchedText || entry.phrase,
+              relevance: evalRes.relevance,
+              analysis: evalRes,
+              beforeHtml: loc.html,
+              afterHtml: tx.html,
+            };
+            break;
           }
         }
       }
@@ -1860,6 +1903,7 @@ export async function getExistingIncomingOpportunitiesForDestinations({
       destinationSummaries: [],
       suggestions: [],
       blogMatches: [],
+      noRelevantSourceMessage: null,
     };
   }
 
@@ -1867,8 +1911,8 @@ export async function getExistingIncomingOpportunitiesForDestinations({
   const seoTargetIds = orderedTargets.map((t) => t.seoPageId).filter(Boolean);
   const shouldInspectBlogs = Boolean(includeBlogs && orderedTargets.length <= 15);
 
-  const [settingsRow, activeRules, savedSuggestions, publishedBlogs] = await Promise.all([
-    prisma.internalLinkSettings.findUnique({ where: { id: 1 } }),
+  const [scoringConfig, activeRules, savedSuggestionsRaw, publishedBlogs] = await Promise.all([
+    getScoringConfig(),
     shouldInspectBlogs && (destIds.length || seoTargetIds.length)
       ? prisma.internalLinkRule.findMany({
           where: {
@@ -1883,7 +1927,7 @@ export async function getExistingIncomingOpportunitiesForDestinations({
     destIds.length || seoTargetIds.length
       ? prisma.internalLinkSuggestion.findMany({
           where: {
-            status: "pending",
+            status: { in: ["pending", "needs_review"] },
             OR: [
               ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
               ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
@@ -1902,7 +1946,16 @@ export async function getExistingIncomingOpportunitiesForDestinations({
       : [],
   ]);
 
-  const threshold = Number(settingsRow?.relevanceThreshold ?? 0.55);
+  const savedSourceIds = [...new Set(savedSuggestionsRaw.map((s) => s.sourcePageId))];
+  const fullSources = savedSourceIds.length
+    ? await prisma.seoPage.findMany({
+        where: { id: { in: savedSourceIds } },
+        select: { id: true, slug: true, h1Title: true, keywords: true, canonicalUrl: true, sections: true, faqs: true },
+      })
+    : [];
+  const seoSourcesById = new Map(fullSources.map((s) => [s.id, s]));
+  const savedSuggestions = attachOrphanAnalysisAndCounts(savedSuggestionsRaw, dir, seoSourcesById, scoringConfig);
+
   const destinationSummaries = orderedTargets.slice(0, 60).map((target) => ({
     key: target.key,
     title: target.title,
@@ -1923,7 +1976,7 @@ export async function getExistingIncomingOpportunitiesForDestinations({
         (r) => (target.destinationId && r.destinationId === target.destinationId) || (target.seoPageId && r.targetPageId === target.seoPageId)
       );
       const phrases = phrasesForDestination(target, matchingRules, { includeSynonyms: true });
-      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }));
+      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConfig }));
     }
   }
 
@@ -1934,6 +1987,10 @@ export async function getExistingIncomingOpportunitiesForDestinations({
     destinationSummaries,
     suggestions: savedSuggestions,
     blogMatches: blogMatches.slice(0, 30),
+    noRelevantSourceMessage:
+      !savedSuggestions.length && !blogMatches.length
+        ? "No relevant source paragraph found. Content improvement or a new supporting page may be required."
+        : null,
   };
 }
 
@@ -1961,6 +2018,7 @@ export async function findIncomingOpportunitiesForDestinations({
       destinationSummaries: [],
       suggestions: [],
       blogMatches: [],
+      noRelevantSourceMessage: null,
     };
   }
 
@@ -1994,8 +2052,9 @@ export async function findIncomingOpportunitiesForDestinations({
   const destIds = batchTargets.map((t) => t.destinationId).filter(Boolean);
   const seoTargetIds = batchTargets.map((t) => t.seoPageId).filter(Boolean);
 
-  const [settingsRow, publishedSeoSources, activeRules, existingSuggestions, publishedBlogs] = await Promise.all([
+  const [settingsRow, scoringConfig, publishedSeoSources, activeRules, existingSuggestions, publishedBlogs] = await Promise.all([
     prisma.internalLinkSettings.findUnique({ where: { id: 1 } }),
+    getScoringConfig(),
     prisma.seoPage.findMany({
       where: { status: "published", noindex: false },
       select: {
@@ -2036,13 +2095,18 @@ export async function findIncomingOpportunitiesForDestinations({
       : [],
   ]);
 
-  const settings = settingsRow || { maxLinksPerPage: 5, relevanceThreshold: 0.55 };
-  const threshold = Number(settings.relevanceThreshold ?? 0.55);
+  const settings = settingsRow || { maxLinksPerPage: 5, relevanceThreshold: 0.8 };
   const maxLinksPerPage = Math.max(1, Number(settings.maxLinksPerPage ?? 5));
+  const minThreshold = Math.max(scoringConfig.reviewMin ?? 80, Math.round(Number(settings.relevanceThreshold ?? 0.8) * 100));
+  const effectiveScoring = {
+    ...scoringConfig,
+    reviewMin: minThreshold,
+  };
 
-  // Pre-build snapshots for all published SEO sources once
+  const seoSourcesById = new Map();
   const seoSourceSnapshots = [];
   for (const src of publishedSeoSources) {
+    seoSourcesById.set(src.id, src);
     if (!canonicalTarget(src, SITE_URL)) continue;
     const snap = extractPageScanSnapshot(src, SITE_URL);
     if (snap.currentInternalCount >= maxLinksPerPage) continue;
@@ -2053,16 +2117,14 @@ export async function findIncomingOpportunitiesForDestinations({
     });
   }
 
-  // Group rules & existing keys
   const existingKeys = new Set(existingSuggestions.map((s) => s.dedupeKey));
   const pendingPairs = new Set(
     existingSuggestions
-      .filter((s) => s.status === "pending" || s.status === "applied")
+      .filter((s) => ["pending", "needs_review", "applied"].includes(s.status))
       .map((s) => `${s.sourcePageId}:${s.destinationId || s.targetPageId}`)
   );
 
   const newSuggestionRecords = [];
-  const createdCandidates = [];
   const destinationSummaries = [];
   const blogMatches = [];
 
@@ -2100,14 +2162,12 @@ export async function findIncomingOpportunitiesForDestinations({
               snap.existingInternalPaths.has(`/services/${cleanSlug}`)));
         if (alreadyLinked) continue;
 
-        const best = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrases);
-        if (!best) continue;
-
-        const relevance = scoreContentRelevance(target, src, best.matchedPhrase, {
-          baseRelevance: best.relevance,
-          isRuleMatch: Boolean(best.ruleId),
+        const best = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrases, {
+          source: src,
+          destination: target,
+          scoringConfig: effectiveScoring,
         });
-        if (relevance < threshold) continue;
+        if (!best || !best.evaluation?.valid) continue;
 
         const dedupeKey = digest([
           src.id,
@@ -2127,19 +2187,17 @@ export async function findIncomingOpportunitiesForDestinations({
           matchedPhrase: best.matchedPhrase.slice(0, 160),
           anchorText: best.anchorText.slice(0, 200),
           location: best.location,
-          relevance,
+          relevance: best.evaluation.relevance,
           ruleId: best.ruleId ?? null,
           scanId: null,
           dedupeKey,
-          status: "pending",
+          status: best.evaluation.recommendedStatus || "pending",
         };
         newSuggestionRecords.push(record);
-        createdCandidates.push({ dedupeKey, target, src });
         targetGenerated += 1;
       }
 
-      // Also inspect published Blog posts as contextual source candidates (read-only guidance + preview)
-      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, threshold }));
+      blogMatches.push(...findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConfig: effectiveScoring }));
     }
 
     destinationSummaries.push({
@@ -2148,7 +2206,12 @@ export async function findIncomingOpportunitiesForDestinations({
       path: target.path,
       generatedCount: targetGenerated,
       conflictWarning: target.conflictWarning || null,
-      skippedReason: targetGenerated === 0 && !phrases.length ? "No matchable title or keywords configured." : null,
+      skippedReason:
+        targetGenerated === 0
+          ? !phrases.length
+            ? "No topic-validated anchor phrases configured for this destination."
+            : "No relevant source paragraph found. Content improvement or a new supporting page may be required."
+          : null,
     });
   }
 
@@ -2164,9 +2227,9 @@ export async function findIncomingOpportunitiesForDestinations({
   }
 
   if (destIds.length) {
-    savedSuggestions = await prisma.internalLinkSuggestion.findMany({
+    const rawSaved = await prisma.internalLinkSuggestion.findMany({
       where: {
-        status: "pending",
+        status: { in: ["pending", "needs_review"] },
         OR: [
           { destinationId: { in: destIds } },
           ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
@@ -2176,6 +2239,7 @@ export async function findIncomingOpportunitiesForDestinations({
       orderBy: [{ relevance: "desc" }, { id: "desc" }],
       take: 60,
     });
+    savedSuggestions = attachOrphanAnalysisAndCounts(rawSaved, dir, seoSourcesById, effectiveScoring);
   }
 
   const nextOffset = safeOffset + batchTargets.length;
@@ -2188,5 +2252,9 @@ export async function findIncomingOpportunitiesForDestinations({
     destinationSummaries,
     suggestions: savedSuggestions,
     blogMatches: blogMatches.slice(0, 30),
+    noRelevantSourceMessage:
+      !savedSuggestions.length && !blogMatches.length
+        ? "No relevant source paragraph found. Content improvement or a new supporting page may be required."
+        : null,
   };
 }

@@ -20,6 +20,12 @@ import {
   scoreContentRelevance,
   setHtmlAtLocation,
 } from "../src/lib/internalLinkingCore.mjs";
+import {
+  buildDestinationTopicProfile,
+  buildValidatedDestinationPhrases,
+  evaluateSuggestionRelevance,
+  rankAndSelectBestCandidates,
+} from "../src/lib/internalLinkingRelevance.mjs";
 
 const origin = "https://www.oracleeyehospital.com";
 
@@ -51,7 +57,11 @@ test("anchor insertion wraps matching text without nesting or changing existing 
 });
 
 test("suggestion generation excludes self, unpublished, noindex, duplicate, and over-limit targets", () => {
-  const source = seoPage({ sections: [{ id: "body", content: "<p>Cataract surgery and eye examination are available.</p>" }] });
+  const source = seoPage({
+    h1Title: "Cataract and Modern Lens Care in Moradabad",
+    keywords: "cataract surgery, phacoemulsification",
+    sections: [{ id: "body", content: "<p>Patients receive advanced cataract surgery with fast recovery and modern intraocular lens evaluation in Moradabad.</p>" }],
+  });
   const targets = [
     source,
     seoPage({ id: 2, slug: "cataract-surgery", h1Title: "Cataract Surgery", canonicalUrl: `${origin}/cataract-surgery` }),
@@ -59,10 +69,11 @@ test("suggestion generation excludes self, unpublished, noindex, duplicate, and 
     seoPage({ id: 4, slug: "retina-care", h1Title: "Retina Care", canonicalUrl: `${origin}/retina-care`, status: "draft" }),
   ];
   const rules = [{ id: 8, targetPageId: 2, active: true, keyword: "cataract surgery", anchorVariations: ["cataract treatment"] }];
-  const suggestions = generateSuggestions(source, targets, rules, { siteOrigin: origin, maxLinksPerPage: 4, relevanceThreshold: 0.6 });
+  const suggestions = generateSuggestions(source, targets, rules, { siteOrigin: origin, maxLinksPerPage: 4, relevanceThreshold: 0.8 });
   assert.equal(suggestions.length, 1);
   assert.equal(suggestions[0].targetPageId, 2);
   assert.equal(suggestions[0].ruleId, 8);
+  assert.ok(suggestions[0].relevance >= 0.9);
 
   const alreadyLinked = seoPage({
     sections: [{ id: "body", content: `<p><a href="${origin}/cataract-surgery?ref=manual">Cataract Surgery</a> and eye examination.</p>` }],
@@ -190,7 +201,182 @@ test("reverse opportunity phrases and relevance matching find contextual paragra
   const snap = extractPageScanSnapshot(source, origin);
   const match = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrases);
   assert.ok(match);
-  assert.equal(match.matchedPhrase.toLowerCase(), "cataract surgery in moradabad");
-  const score = scoreContentRelevance(dest, source, match.matchedPhrase, { baseRelevance: match.relevance });
-  assert.ok(score >= 0.85 && score <= 0.99);
+  // Explicit rule ("cataract surgery") takes priority over auto title match
+  assert.equal(match.matchedPhrase.toLowerCase(), "cataract surgery");
+  const titleOnlyMatch = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrasesForDestination(dest, []));
+  assert.ok(titleOnlyMatch);
+  assert.equal(titleOnlyMatch.matchedPhrase.toLowerCase(), "cataract surgery in moradabad");
+  const score = scoreContentRelevance(dest, source, match.matchedPhrase, {
+    paragraphText: "Patients benefit from modern cataract surgery in Moradabad with quick phaco lens recovery.",
+  });
+  assert.ok(score >= 0.85 && score <= 1);
+});
+
+test("negative regression: rejects mismatched topics, generic brands, reviews, checkups, and sub-condition confusions", () => {
+  const genericSource = seoPage({
+    slug: "best-retina-specialist-in-moradabad",
+    h1Title: "Best Retina Specialist in Moradabad",
+    keywords: "retina specialist, diabetic retinopathy",
+  });
+
+  const negativeCases = [
+    {
+      anchor: "Oracle Eye Hospital",
+      dest: { path: "/blog/understanding-cataract-symptoms-phaco-surgery", title: "Understanding Cataract: Causes, Symptoms, and Modern Phaco Surgery", category: "blog", sourceType: "blog", keywords: "cataract, oracle eye hospital" },
+      para: "At Oracle Eye Hospital, modern eye care specialists evaluate cloudy lenses and surgical timing safely.",
+    },
+    {
+      anchor: "Dr. Rachana",
+      dest: { path: "/sujata-tomar", title: "Dr. Sujata Tomar — Consultant Ophthalmologist", category: "doctor", sourceType: "static_page", keywords: "doctor, consultant ophthalmologist" },
+      para: "Book your retinal consultation with Dr. Rachana for specialized diabetic eye assessment.",
+    },
+    {
+      anchor: "Oracle Eye Hospital",
+      dest: { path: "/blog/winter-eye-care-how-to-protect-your-eyes-during-cold-weather", title: "Winter Eye Care", category: "blog", sourceType: "blog", keywords: "Eye Care, Oracle Eye Hospital" },
+      para: "At Oracle Eye Hospital, patients receive comprehensive eye examinations and seasonal protection tips throughout winter.",
+    },
+    {
+      anchor: "laser vision correction",
+      dest: { path: "/white-spot-in-eye-treatment-in-moradabad", title: "White Spot in Eye Treatment in Moradabad", category: "seo_page", keywords: "white spot in eye treatment, cornea specialist" },
+      para: "Patients exploring laser vision correction undergo detailed corneal mapping and refractive thickness evaluation before treatment.",
+    },
+    {
+      anchor: "laser vision correction",
+      dest: { path: "/keratoconus-treatment-moradabad", title: "Keratoconus Treatment in Moradabad", category: "seo_page", keywords: "keratoconus treatment, cornea specialist" },
+      para: "Modern laser vision correction and LASIK techniques help reshape the cornea accurately for clear specs-free distance vision.",
+    },
+    {
+      anchor: "laser vision correction",
+      dest: { path: "/bostonsight-scleral-lens-moradabad", title: "BostonSight Scleral Lens in Moradabad", category: "other", keywords: "scleral lens, irregular cornea treatment" },
+      para: "Custom laser vision correction evaluations determine flap suitability and refractive laser safety margins for eligible adults.",
+    },
+    {
+      anchor: "cataract surgery",
+      dest: { path: "/eye-hospital-reviews", title: "Eye Hospital Reviews in Moradabad", category: "seo_page", keywords: "eye hospital reviews, patient testimonials" },
+      para: "Micro-incision cataract surgery replaces the cloudy natural lens using phacoemulsification with rapid visual rehabilitation.",
+    },
+    {
+      anchor: "cataract surgery",
+      dest: { path: "/senior-citizen-eye-checkup-in-moradabad", title: "Senior Citizen Eye Checkup in Moradabad", category: "seo_page", keywords: "senior citizen eye checkup, cataract screening" },
+      para: "Blade-free cataract surgery removes cloudy lenses safely and restores sharp vision with foldable intraocular implants.",
+    },
+    {
+      anchor: "dry eyes",
+      dest: { path: "/watery-eyes-treatment-in-moradabad", title: "Watery Eyes Treatment in Moradabad", category: "seo_page", keywords: "watery eyes treatment, epiphora, dry eye treatment" },
+      para: "Persistent dry eyes cause burning sensations, tear film instability, and discomfort after prolonged digital screen exposure.",
+    },
+    {
+      anchor: "diabetic retinopathy",
+      dest: { path: "/eye-care-centre-in-moradabad", title: "Eye Care Centre in Moradabad", category: "seo_page", keywords: "eye care centre, diabetic eye screening, cataract surgery" },
+      para: "Early detection of diabetic retinopathy prevents retinal bleeding, macular swelling, and irreversible diabetic vision loss.",
+    },
+    {
+      anchor: "cataract surgery",
+      dest: { path: "/cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad", category: "seo_page", keywords: "cataract surgery, phaco surgery" },
+      para: "Book an Appointment: Call +919458422606 for cataract surgery.",
+    },
+  ];
+
+  for (const tc of negativeCases) {
+    const res = evaluateSuggestionRelevance({
+      source: genericSource,
+      destination: { canonicalUrl: `${origin}${tc.dest.path}`, ...tc.dest },
+      anchorPhrase: tc.anchor,
+      paragraphText: tc.para,
+      isRuleMatch: true,
+    });
+    assert.equal(res.valid, false, `Expected rejection for "${tc.anchor}" -> "${tc.dest.title}", got score=${res.score} (${res.explanation})`);
+
+    const phrases = buildValidatedDestinationPhrases({ canonicalUrl: `${origin}${tc.dest.path}`, ...tc.dest }, [], { includeSynonyms: true });
+    if (tc.anchor !== "cataract surgery" || !tc.para.startsWith("Book an Appointment")) {
+      const hasBadPhrase = phrases.some((p) => p.phrase.toLowerCase() === tc.anchor.toLowerCase());
+      assert.equal(hasBadPhrase, false, `Expected "${tc.anchor}" not to be generated for "${tc.dest.title}"`);
+    }
+  }
+});
+
+test("positive regression: accepts semantically aligned ophthalmology anchors and ranks best canonical destination", () => {
+  const positiveCases = [
+    {
+      source: { h1Title: "Comprehensive Vision Care in Moradabad", slug: "vision-care", keywords: "cataract, lens care" },
+      anchor: "cataract surgery",
+      dest: { path: "/cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad", category: "seo_page", keywords: "cataract surgery, phaco" },
+      para: "Modern micro-incision cataract surgery removes the clouded natural lens safely through phacoemulsification with rapid vision recovery.",
+    },
+    {
+      source: { h1Title: "Specs Removal & Laser Guide", slug: "specs-removal-guide", keywords: "lasik, refractive" },
+      anchor: "laser vision correction",
+      dest: { path: "/cornea-refractive-service", title: "LASIK & Laser Vision Correction Service", category: "service", keywords: "laser vision correction, lasik surgery" },
+      para: "Safe laser vision correction reshapes the cornea using excimer lasers to reduce dependence on eyeglasses and contact lenses.",
+    },
+    {
+      source: { h1Title: "Computer Vision & Tear Film Care", slug: "tear-film-care", keywords: "dry eyes, burning eyes" },
+      anchor: "dry eyes",
+      dest: { path: "/dry-eye-treatment-in-moradabad", title: "Dry Eye Treatment in Moradabad", category: "seo_page", keywords: "dry eye treatment, meibomian gland" },
+      para: "Chronic dry eyes cause stinging, grittiness, and blurry vision when tear film evaporation increases during computer use.",
+    },
+    {
+      source: { h1Title: "Tear Duct & Epiphora Guide", slug: "epiphora-guide", keywords: "watery eyes, tear duct" },
+      anchor: "watery eyes",
+      dest: { path: "/watery-eyes-treatment-in-moradabad", title: "Watery Eyes Treatment in Moradabad", category: "seo_page", keywords: "watery eyes treatment, epiphora, dcr surgery" },
+      para: "Blocked tear ducts often cause persistent watery eyes and tearing that require targeted evaluation and epiphora treatment.",
+    },
+    {
+      source: { h1Title: "Corneal Ectasia Overview", slug: "corneal-ectasia", keywords: "keratoconus, cross linking" },
+      anchor: "keratoconus",
+      dest: { path: "/keratoconus-treatment-moradabad", title: "Keratoconus Treatment in Moradabad", category: "seo_page", keywords: "keratoconus treatment, cxl" },
+      para: "Progressive keratoconus thins and bulges the cornea outward, making early corneal cross-linking essential to stabilize vision.",
+    },
+    {
+      source: { h1Title: "Vision Correction Options", slug: "vision-options", keywords: "contact lenses, glasses" },
+      anchor: "contact lenses",
+      dest: { path: "/contact-lens-service", title: "Contact Lens Service", category: "service", keywords: "contact lens fitting, contact lenses" },
+      para: "Precision-fitted contact lenses provide crisp peripheral vision and comfortable daily wear after an optometry evaluation.",
+    },
+    {
+      source: { h1Title: "Intraocular Lens Options After Cataract", slug: "iol-guide", keywords: "cataract, monofocal iol" },
+      anchor: "monofocal IOL",
+      dest: { path: "/monofocal-iol-moradabad", title: "Monofocal IOL in Moradabad", category: "seo_page", keywords: "monofocal iol, cataract lens" },
+      para: "During cataract lens implantation, a monofocal IOL delivers sharp single-distance focus with minimal nighttime glare or halos.",
+    },
+    {
+      source: { h1Title: "Spectacle Prescription Guide", slug: "spectacle-guide", keywords: "spectacle prescription, vision test" },
+      anchor: "spectacle prescription",
+      dest: { path: "/spectacle-prescription-moradabad", title: "Spectacle Prescription in Moradabad", category: "seo_page", keywords: "spectacle prescription, refraction test" },
+      para: "An accurate spectacle prescription measured through cycloplegic and subjective refraction ensures comfortable reading and distance clarity.",
+    },
+    {
+      source: { h1Title: "Best Retina Specialist in Moradabad", slug: "best-retina-specialist-in-moradabad", keywords: "retina care, eye hospital" },
+      anchor: "Oracle Eye Hospital",
+      dest: { path: "/", title: "Home — Oracle Eye Hospital", category: "homepage", sourceType: "static_page", keywords: "oracle eye hospital" },
+      para: "Patients visit Oracle Eye Hospital in Moradabad for comprehensive sub-specialty retinal diagnostics and compassionate vision care.",
+    },
+  ];
+
+  for (const tc of positiveCases) {
+    const res = evaluateSuggestionRelevance({
+      source: tc.source,
+      destination: { canonicalUrl: `${origin}${tc.dest.path}`, ...tc.dest },
+      anchorPhrase: tc.anchor,
+      paragraphText: tc.para,
+      matchType: "exact_primary",
+    });
+    assert.equal(res.valid, true, `Expected positive match for "${tc.anchor}" -> "${tc.dest.title}", rejected: ${res.rejectionReason}`);
+    assert.ok(res.score >= 88, `Expected high score (>=88) for "${tc.anchor}", got ${res.score}`);
+  }
+
+  // Competing destinations ranking: prefer canonical primary Cataract Surgery over alias or cost page on same occurrence
+  const source = seoPage({
+    h1Title: "Understanding Lens Surgery",
+    keywords: "cataract surgery, phaco",
+    sections: [{ id: "main", content: "<p>Modern phacoemulsification cataract surgery safely removes cloudy lenses with quick visual recovery in Moradabad.</p>" }],
+  });
+  const competingDests = [
+    { id: 10, canonicalUrl: `${origin}/cataract-surgery-cost-in-moradabad`, path: "/cataract-surgery-cost-in-moradabad", slug: "cataract-surgery-cost-in-moradabad", title: "Cataract Surgery Cost in Moradabad", keywords: "cataract surgery cost", category: "seo_page", sourceType: "sitemap_only", isEligible: true, isPublished: true, isIndexable: true },
+    { id: 11, canonicalUrl: `${origin}/services/cataract-service`, path: "/services/cataract-service", slug: "services/cataract-service", title: "Cataract Service", keywords: "cataract surgery", category: "service", sourceType: "static_page", isEligible: true, isPublished: true, isIndexable: true },
+    { id: 12, canonicalUrl: `${origin}/cataract-surgery-in-moradabad`, path: "/cataract-surgery-in-moradabad", slug: "cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad", keywords: "cataract surgery, phaco", category: "seo_page", sourceType: "sitemap_only", isEligible: true, isPublished: true, isIndexable: true },
+  ];
+  const rankedSuggestions = generateSuggestions(source, [], [], { siteOrigin: origin, destinations: competingDests });
+  assert.equal(rankedSuggestions.length, 1);
+  assert.equal(rankedSuggestions[0].destinationId, 12);
 });

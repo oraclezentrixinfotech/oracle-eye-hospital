@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
-import { getInternalLinkSettings } from "@/lib/internalLinkingService";
+import { getInternalLinkSettings, getScoringConfig, saveScoringConfig } from "@/lib/internalLinkingService";
 import { getOrphanThresholdSettings, saveOrphanThresholdSettings } from "@/lib/internalLinkingOrphans";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
@@ -10,13 +10,15 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   if (!isAdmin()) return unauthorized();
   try {
-    const [settings, thresholds] = await Promise.all([
+    const [settings, thresholds, scoringConfig] = await Promise.all([
       getInternalLinkSettings(),
       getOrphanThresholdSettings(),
+      getScoringConfig(),
     ]);
     return NextResponse.json({
       ...settings,
       ...thresholds,
+      scoringConfig,
     });
   } catch (error) {
     return handleInternalLinkApiError("GET /api/admin/internal-links/settings", error, "Failed to load linking settings.");
@@ -52,18 +54,20 @@ export async function PUT(request) {
       return NextResponse.json({ error: "Moderately linked max must be greater than low limit and at most 30." }, { status: 400 });
     }
 
-    const [settings, thresholds] = await Promise.all([
+    const [settings, thresholds, scoringConfig] = await Promise.all([
       prisma.internalLinkSettings.upsert({
         where: { id: 1 },
         update: { maxLinksPerPage, relevanceThreshold, batchSize },
         create: { id: 1, maxLinksPerPage, relevanceThreshold, batchSize },
       }),
       saveOrphanThresholdSettings({ lowIncomingMax, moderateIncomingMax }),
+      body.scoringConfig ? saveScoringConfig(body.scoringConfig) : getScoringConfig(),
     ]);
 
     return NextResponse.json({
       ...settings,
       ...thresholds,
+      scoringConfig,
     });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });

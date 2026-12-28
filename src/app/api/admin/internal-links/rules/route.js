@@ -4,6 +4,7 @@ import { isAdmin, unauthorized } from "@/lib/auth";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 import { SITE_URL } from "@/lib/siteUrl";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
+import { buildDestinationTopicProfile, checkAnchorDestinationCompatibility } from "@/lib/internalLinkingRelevance.mjs";
 import {
   ensureDestinationsBootstrapped,
   resolveRuleDestinationInput,
@@ -90,6 +91,17 @@ export async function POST(request) {
     });
     if (!resolved.ok) {
       return NextResponse.json({ error: resolved.error }, { status: resolved.status || 400 });
+    }
+    const destProfile = buildDestinationTopicProfile(resolved.destination);
+    const compat = checkAnchorDestinationCompatibility(keyword, destProfile, { isRuleMatch: true });
+    if (!compat.compatible) {
+      return NextResponse.json({ error: compat.reason }, { status: 422 });
+    }
+    for (const variation of anchorVariations) {
+      const varCompat = checkAnchorDestinationCompatibility(variation, destProfile, { isRuleMatch: true });
+      if (!varCompat.compatible) {
+        return NextResponse.json({ error: `Anchor variation "${variation}": ${varCompat.reason}` }, { status: 422 });
+      }
     }
     const rule = await prisma.internalLinkRule.create({
       data: {

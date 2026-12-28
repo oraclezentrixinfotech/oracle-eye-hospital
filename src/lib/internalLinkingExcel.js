@@ -1,6 +1,10 @@
 import * as XLSX from "xlsx";
 import { prisma } from "@/lib/prisma";
 import {
+  buildDestinationTopicProfile,
+  checkAnchorDestinationCompatibility,
+} from "@/lib/internalLinkingRelevance.mjs";
+import {
   ensureDestinationsBootstrapped,
   normalizeDestinationUrl,
   validateAndUpsertCustomDestination,
@@ -189,8 +193,15 @@ export async function analyzeImportedRuleRows(rawRows, { allowLiveLookup = false
           resolvedDest.error ||
             `Destination "${urlNorm.path}" is ineligible (${resolvedDest.validationStatus || "unpublished/noindex"}).`
         );
-      } else if (resolvedDest.needsReview) {
-        warnings.push(resolvedDest.reviewReason || "Destination flagged for review.");
+      } else {
+        if (resolvedDest.needsReview) {
+          warnings.push(resolvedDest.reviewReason || "Destination flagged for review.");
+        }
+        const destProfile = buildDestinationTopicProfile(resolvedDest);
+        const kwCompat = checkAnchorDestinationCompatibility(keyword, destProfile, { isRuleMatch: true });
+        if (!kwCompat.compatible) {
+          issues.push(kwCompat.reason);
+        }
       }
     }
 

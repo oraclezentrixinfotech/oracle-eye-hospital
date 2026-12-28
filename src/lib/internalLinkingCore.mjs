@@ -1,4 +1,14 @@
 import { load } from "cheerio";
+import {
+  buildDestinationTopicProfile,
+  buildValidatedDestinationPhrases,
+  cleanTitleForMatching,
+  DEFAULT_SCORING_CONFIG,
+  evaluateSuggestionRelevance,
+  rankAndSelectBestCandidates,
+} from "./internalLinkingRelevance.mjs";
+
+export { cleanTitleForMatching };
 
 const RESERVED_SEO_SLUGS = new Set([
   "admin",
@@ -159,18 +169,28 @@ function visitDocumentText($, callback) {
   return true;
 }
 
-function findPhrase(text, phrase) {
+function findPhraseOccurrences(text, phrase) {
   const tokens = String(phrase || "").trim().split(/\s+/).filter(Boolean);
-  if (!tokens.length) return null;
+  if (!tokens.length) return [];
   const escapedPattern = tokens
     .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("\\s+");
-  const match = new RegExp(`(^|[^\\p{L}\\p{N}])(${escapedPattern})(?=$|[^\\p{L}\\p{N}])`, "iu").exec(String(text || ""));
-  if (!match) return null;
-  return {
-    index: match.index + match[1].length,
-    text: match[2],
-  };
+  const re = new RegExp(`(^|[^\\p{L}\\p{N}])(${escapedPattern})(?=$|[^\\p{L}\\p{N}])`, "giu");
+  const matches = [];
+  let match;
+  while ((match = re.exec(String(text || ""))) !== null) {
+    matches.push({
+      index: match.index + match[1].length,
+      text: match[2],
+    });
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  return matches;
+}
+
+function findPhrase(text, phrase) {
+  const hits = findPhraseOccurrences(text, phrase);
+  return hits.length ? hits[0] : null;
 }
 
 export function findPhraseInHtml(html, phrases) {
@@ -485,9 +505,14 @@ export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracle
       offset += text.length;
     });
 
+    const paragraphText = $.root().text().replace(/\s+/g, " ").trim();
+    const { sectionName } = describeContentLocation(source, location);
+
     blockSnapshots.push({
       location,
       locationKey: JSON.stringify(location),
+      sectionHeading: sectionName || "",
+      paragraphText,
       textNodes,
     });
   }
@@ -500,42 +525,63 @@ export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracle
   };
 }
 
-function findBestPhraseInSnapshot(blockSnapshots, phrases) {
-  let best = null;
+function collectValidTargetMatchesInSnapshot(source, target, destProfile, blockSnapshots, phrases, scoringConfig) {
+  const matches = [];
   for (const block of blockSnapshots) {
     for (const node of block.textNodes) {
       for (const entry of phrases) {
-        const match = findPhrase(node.data, entry.phrase);
-        if (!match) continue;
-        if (
-          !best ||
-          entry.phrase.length > best.matchedPhrase.length ||
-          (entry.phrase.length === best.matchedPhrase.length && entry.relevance > best.relevance)
-        ) {
-          best = {
+        const occurrences = findPhraseOccurrences(node.data, entry.phrase);
+        if (!occurrences.length) continue;
+
+        for (const match of occurrences) {
+          const spanStart = node.startOffset + match.index;
+          const spanEnd = spanStart + match.text.length;
+          const evaluation = evaluateSuggestionRelevance({
+            source,
+            destination: target,
+            anchorPhrase: entry.phrase,
+            paragraphText: block.paragraphText || node.data,
+            sectionHeading: block.sectionHeading || "",
+            matchType: entry.matchType || (entry.isRuleMatch ? "explicit_rule" : "title_topic"),
+            isRuleMatch: Boolean(entry.isRuleMatch || entry.ruleId),
+            scoringConfig,
+          });
+          if (!evaluation.valid) continue;
+          matches.push({
             location: block.location,
             locationKey: block.locationKey,
+            sectionHeading: block.sectionHeading || "",
+            paragraphText: block.paragraphText || node.data,
             matchedPhrase: entry.phrase,
             anchorText: match.text,
-            relevance: entry.relevance,
-            ruleId: entry.ruleId,
-            span: {
-              start: node.startOffset + match.index,
-              end: node.startOffset + match.index + match.text.length,
-            },
-          };
+            relevance: evaluation.relevance,
+            recommendedStatus: evaluation.recommendedStatus,
+            evaluation,
+            destProfile,
+            ruleId: entry.ruleId ?? null,
+            occurrenceKey: `${block.locationKey}:${spanStart}:${spanEnd}`,
+            span: { start: spanStart, end: spanEnd },
+          });
         }
-        break;
       }
     }
   }
-  return best;
+  return matches;
 }
 
 export function generateSuggestions(source, targets, rules, options = {}) {
   const siteOrigin = options.siteOrigin || "https://www.oracleeyehospital.com";
-  const threshold = Number(options.relevanceThreshold ?? 0.55);
   const maxLinks = Math.max(0, Number(options.maxLinksPerPage ?? 5));
+  const scoringConfig = options.scoringConfig || DEFAULT_SCORING_CONFIG;
+  const minScore = Number(
+    options.scoringConfig?.reviewMin ??
+      Math.max(DEFAULT_SCORING_CONFIG.reviewMin, Math.round(Number(options.relevanceThreshold ?? 0.8) * 100))
+  );
+  const effectiveScoring = {
+    ...DEFAULT_SCORING_CONFIG,
+    ...scoringConfig,
+    reviewMin: minScore,
+  };
   const destinations = Array.isArray(options.destinations) ? options.destinations : [];
   const snapshot = options.snapshot || extractPageScanSnapshot(source, siteOrigin);
   const remaining = Math.max(0, maxLinks - snapshot.currentInternalCount);
@@ -559,7 +605,6 @@ export function generateSuggestions(source, targets, rules, options = {}) {
   const seenTargetPaths = new Set();
   const normalizedTargets = [];
 
-  // 1. Unified destinations (preferred registry when supplied)
   for (const dest of destinations) {
     if (!dest || !dest.isEligible || dest.isPublished === false || dest.isIndexable === false) continue;
     const destPath = String(dest.path || "").toLowerCase() || "/";
@@ -572,27 +617,21 @@ export function generateSuggestions(source, targets, rules, options = {}) {
     if (dest.seoPageId) {
       for (const r of rulesByTargetId.get(dest.seoPageId) || []) matchedRules.set(r.id, r);
     }
-    const destRules = Array.from(matchedRules.values());
     normalizedTargets.push({
       targetPageId: dest.seoPageId ?? null,
       destinationId: dest.id,
       slug: dest.slug || "",
       path: destPath,
       canonicalUrl: dest.canonicalUrl,
+      title: dest.title || "",
       h1Title: dest.title || "",
       keywords: dest.keywords || "",
-      skipAutoTitleMatch:
-        destRules.length === 0 &&
-        !dest.seoPageId &&
-        (dest.sourceType === "sitemap_only" ||
-          ["homepage", "info", "other"].includes(dest.category) ||
-          String(dest.title || "").trim().split(/\s+/).length < 2),
-      skipAutoKeywordMatch: !dest.seoPageId && (dest.sourceType === "sitemap_only" || ["homepage", "info", "other"].includes(dest.category)),
-      rules: destRules,
+      category: dest.category || "seo_page",
+      sourceType: dest.sourceType || "sitemap_only",
+      rules: Array.from(matchedRules.values()),
     });
   }
 
-  // 2. Fallback / direct DB SeoPage targets not already covered by unified destinations
   for (const target of targets || []) {
     if (!target || target.id === source.id || target.status !== "published" || target.noindex) continue;
     const canonical = canonicalTarget(target, siteOrigin);
@@ -606,191 +645,86 @@ export function generateSuggestions(source, targets, rules, options = {}) {
       slug: target.slug,
       path: targetPath,
       canonicalUrl: canonical.href,
+      title: target.h1Title || "",
       h1Title: target.h1Title || "",
       keywords: target.keywords || "",
-      skipAutoTitleMatch: false,
-      skipAutoKeywordMatch: false,
+      category: "seo_page",
+      sourceType: "db_seo_page",
       rules: rulesByTargetId.get(target.id) || [],
     });
   }
 
-  const candidates = [];
+  const allCandidates = [];
   for (const target of normalizedTargets) {
     const cleanSlug = String(target.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
     const targetPathLower = target.path.toLowerCase();
+    const canonicalSlugKey = cleanSlug.replace(/^services\//, "");
     const alreadyLinked =
       snapshot.existingInternalPaths.has(targetPathLower) ||
-      (cleanSlug &&
-        (snapshot.existingInternalPaths.has(`/${cleanSlug}`) ||
-          snapshot.existingInternalPaths.has(`/services/${cleanSlug}`)));
+      (canonicalSlugKey &&
+        (snapshot.existingInternalPaths.has(`/${canonicalSlugKey}`) ||
+          snapshot.existingInternalPaths.has(`/services/${canonicalSlugKey}`)));
     if (alreadyLinked) continue;
 
-    const phrases = phrasesForTarget(target, target.rules).filter((entry) => entry.relevance >= threshold);
+    const phrases = buildValidatedDestinationPhrases(target, target.rules, { includeSynonyms: true });
     if (!phrases.length) continue;
 
-    const bestMatch = findBestPhraseInSnapshot(snapshot.blockSnapshots, phrases);
-    if (bestMatch) {
-      candidates.push({
+    const destProfile = buildDestinationTopicProfile(target);
+    const matches = collectValidTargetMatchesInSnapshot(
+      source,
+      target,
+      destProfile,
+      snapshot.blockSnapshots,
+      phrases,
+      effectiveScoring
+    );
+    for (const match of matches) {
+      allCandidates.push({
         targetPageId: target.targetPageId,
         destinationId: target.destinationId,
         canonicalUrl: target.canonicalUrl,
         targetPath: target.path,
-        ...bestMatch,
+        canonicalSlugKey,
+        ...match,
       });
     }
   }
 
-  // Prioritize longer & higher-relevance phrases and prevent overlapping spans on the same block
-  candidates.sort(
-    (a, b) =>
-      b.matchedPhrase.length - a.matchedPhrase.length ||
-      b.relevance - a.relevance
-  );
-
-  const accepted = [];
-  const usedSpansByLocation = new Map();
-  for (const cand of candidates) {
-    if (accepted.length >= remaining) break;
-    const spans = usedSpansByLocation.get(cand.locationKey) || [];
-    const overlaps =
-      cand.span &&
-      spans.some((existing) => cand.span.start < existing.end && cand.span.end > existing.start);
-    if (overlaps) continue;
-    if (cand.span) {
-      spans.push(cand.span);
-      usedSpansByLocation.set(cand.locationKey, spans);
-    }
-    const { locationKey, span, targetPath, ...cleanCandidate } = cand;
-    accepted.push(cleanCandidate);
-  }
-  return accepted;
-}
-
-const OPHTHALMOLOGY_SYNONYM_GROUPS = [
-  {
-    trigger: /\bcataract\b|\bphaco\b/i,
-    phrases: ["cataract surgery", "phacoemulsification", "cataract operation", "blade-free cataract surgery"],
-  },
-  {
-    trigger: /\bglaucoma\b/i,
-    phrases: ["glaucoma treatment", "glaucoma care", "optic nerve care", "eye pressure treatment"],
-  },
-  {
-    trigger: /\bdry[\s-]*eyes?\b/i,
-    phrases: ["dry eye treatment", "dry eyes clinic", "dry eye syndrome", "dry eyes"],
-  },
-  {
-    trigger: /\blasik\b|\bcornea\b|\brefractive\b/i,
-    phrases: ["LASIK eye surgery", "cornea treatment", "refractive surgery", "laser vision correction"],
-  },
-  {
-    trigger: /\bretina\b|\bvitreoretinal\b|\bdiabetic\b/i,
-    phrases: ["retina specialist", "retinal treatment", "vitreoretinal service", "diabetic retinopathy"],
-  },
-  {
-    trigger: /\bpediatric\b|\bsquint\b|\bchild\b/i,
-    phrases: ["pediatric eye care", "child eye specialist", "squint surgery", "squint treatment"],
-  },
-  {
-    trigger: /\bmyopia\b/i,
-    phrases: ["myopia clinic", "myopia control", "nearsightedness treatment"],
-  },
-  {
-    trigger: /\borthoptics\b/i,
-    phrases: ["orthoptics service", "binocular vision care", "vision therapy"],
-  },
-  {
-    trigger: /\bcontact[\s-]*lens\b/i,
-    phrases: ["contact lens service", "contact lenses"],
-  },
-  {
-    trigger: /\bcomputer[\s-]*vision\b/i,
-    phrases: ["computer vision syndrome", "digital eye strain"],
-  },
-];
-
-const STOPWORDS = new Set([
-  "the", "and", "for", "with", "from", "into", "that", "this", "your", "best", "near", "hospital", "oracle", "eye", "care",
-]);
-
-export function cleanTitleForMatching(rawTitle) {
-  return String(rawTitle || "")
-    .replace(/\s*[|\-–—]\s*Oracle Eye Hospital.*$/i, "")
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-function tokenizeKeywords(text) {
-  return String(text || "")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/i)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+  const accepted = rankAndSelectBestCandidates(allCandidates, remaining);
+  return accepted.map(({ locationKey, span, targetPath, canonicalSlugKey, occurrenceKey, destProfile, sectionHeading, paragraphText, ...cleanCandidate }) => ({
+    ...cleanCandidate,
+    status: cleanCandidate.ambiguousAlternatives?.length ? "needs_review" : cleanCandidate.recommendedStatus,
+  }));
 }
 
 export function phrasesForDestination(destination, rules = [], { includeSynonyms = true } = {}) {
-  const phrases = [];
-  for (const rule of rules || []) {
-    if (!rule?.active) continue;
-    const values = [rule.keyword, ...(Array.isArray(rule.anchorVariations) ? rule.anchorVariations : [])];
-    for (const phrase of values) {
-      const cleaned = String(phrase || "").trim().replace(/\s+/g, " ");
-      if (cleaned.length >= 3) {
-        phrases.push({ phrase: cleaned, baseRelevance: 0.96, ruleId: rule.id, isRuleMatch: true });
-      }
-    }
-  }
-
-  const cleanTitle = cleanTitleForMatching(destination?.title || destination?.h1Title || "");
-  if (cleanTitle && cleanTitle.split(/\s+/).length >= 2) {
-    phrases.push({ phrase: cleanTitle, baseRelevance: 0.92, ruleId: null, isRuleMatch: false });
-    const withoutCity = cleanTitle.replace(/\s+in\s+[a-z\s]+$/i, "").trim();
-    if (withoutCity && withoutCity !== cleanTitle && withoutCity.split(/\s+/).length >= 2) {
-      phrases.push({ phrase: withoutCity, baseRelevance: 0.84, ruleId: null, isRuleMatch: false });
-    }
-  }
-
-  const keywords = String(destination?.keywords || "")
-    .split(/[,;\n]+/)
-    .map((p) => p.trim().replace(/\s+/g, " "))
-    .filter((p) => p.length >= 4 && p.split(/\s+/).length <= 8);
-  for (const phrase of keywords) {
-    phrases.push({ phrase, baseRelevance: 0.8, ruleId: null, isRuleMatch: false });
-  }
-
-  if (includeSynonyms) {
-    const contextText = `${cleanTitle} ${destination?.slug || ""} ${destination?.keywords || ""}`;
-    for (const group of OPHTHALMOLOGY_SYNONYM_GROUPS) {
-      if (group.trigger.test(contextText)) {
-        for (const syn of group.phrases) {
-          phrases.push({ phrase: syn, baseRelevance: 0.72, ruleId: null, isRuleMatch: false });
-        }
-      }
-    }
-  }
-
-  const seen = new Set();
-  return phrases
-    .sort((a, b) => b.phrase.length - a.phrase.length || b.baseRelevance - a.baseRelevance)
-    .filter((entry) => {
-      const key = entry.phrase.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+  return buildValidatedDestinationPhrases(destination, rules, { includeSynonyms }).map((entry) => ({
+    ...entry,
+    baseRelevance:
+      entry.matchType === "explicit_rule"
+        ? 0.96
+        : entry.matchType === "exact_primary"
+        ? 0.93
+        : entry.matchType === "title_topic"
+        ? 0.91
+        : entry.matchType === "medical_synonym"
+        ? 0.88
+        : 0.82,
+  }));
 }
 
-export function scoreContentRelevance(destination, source, matchedPhrase, { baseRelevance = 0.78, isRuleMatch = false } = {}) {
-  const destTokens = new Set(tokenizeKeywords(`${destination?.title || ""} ${destination?.keywords || ""}`));
-  const sourceTokens = new Set(tokenizeKeywords(`${source?.h1Title || source?.title || ""} ${source?.keywords || ""}`));
-  let overlapCount = 0;
-  for (const token of destTokens) {
-    if (sourceTokens.has(token)) overlapCount += 1;
-  }
-  const overlapBoost = Math.min(0.06, overlapCount * 0.02);
-  const lengthBoost = matchedPhrase.split(/\s+/).length >= 3 ? 0.02 : 0;
-  const raw = (isRuleMatch ? Math.max(0.9, baseRelevance) : baseRelevance) + overlapBoost + lengthBoost;
-  return Number(Math.min(0.99, Math.max(0.55, raw)).toFixed(2));
+export function scoreContentRelevance(destination, source, matchedPhrase, options = {}) {
+  const evaluation = evaluateSuggestionRelevance({
+    source,
+    destination,
+    anchorPhrase: matchedPhrase,
+    paragraphText: options.paragraphText || `${source?.h1Title || source?.title || ""} ${matchedPhrase} ${source?.keywords || ""}`,
+    sectionHeading: options.sectionHeading || "",
+    matchType: options.matchType || (options.isRuleMatch ? "explicit_rule" : "title_topic"),
+    isRuleMatch: Boolean(options.isRuleMatch),
+    scoringConfig: options.scoringConfig || DEFAULT_SCORING_CONFIG,
+  });
+  return evaluation.relevance;
 }
 
 export function classifyOrphanStatus({
@@ -969,13 +903,48 @@ export function extractRenderedHtmlLinks(html, pageUrl, siteOrigin = "https://ww
   };
 }
 
-export function findBestReverseMatchInSnapshot(blockSnapshots, phrases) {
-  return findBestPhraseInSnapshot(blockSnapshots, phrases.map((p) => ({
-    phrase: p.phrase,
-    relevance: p.baseRelevance,
-    ruleId: p.ruleId ?? null,
-    isRuleMatch: Boolean(p.isRuleMatch),
-  })));
+export function findBestReverseMatchInSnapshot(blockSnapshots, phrases, context = {}) {
+  if (!context?.source || !context?.destination) {
+    // Fallback compatibility when called in unit tests with simple phrases list
+    for (const block of blockSnapshots) {
+      for (const node of block.textNodes) {
+        for (const entry of phrases) {
+          const match = findPhrase(node.data, entry.phrase);
+          if (!match) continue;
+          return {
+            location: block.location,
+            locationKey: block.locationKey,
+            sectionHeading: block.sectionHeading || "",
+            paragraphText: block.paragraphText || node.data,
+            matchedPhrase: entry.phrase,
+            anchorText: match.text,
+            relevance: entry.baseRelevance ?? 0.9,
+            matchType: entry.matchType || (entry.isRuleMatch ? "explicit_rule" : "title_topic"),
+            ruleId: entry.ruleId ?? null,
+            isRuleMatch: Boolean(entry.isRuleMatch),
+            span: {
+              start: node.startOffset + match.index,
+              end: node.startOffset + match.index + match.text.length,
+            },
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  const destProfile = buildDestinationTopicProfile(context.destination);
+  const candidates = collectValidTargetMatchesInSnapshot(
+    context.source,
+    context.destination,
+    destProfile,
+    blockSnapshots,
+    phrases,
+    context.scoringConfig || DEFAULT_SCORING_CONFIG
+  );
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.evaluation.score - a.evaluation.score || b.matchedPhrase.length - a.matchedPhrase.length);
+  return candidates[0];
 }
 
 

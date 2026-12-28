@@ -770,10 +770,20 @@ export default function InternalLinksManager() {
 
   const [suggestions, setSuggestions] = useState([]);
   const [suggestionPagination, setSuggestionPagination] = useState(null);
+  const [suggestionSummary, setSuggestionSummary] = useState(null);
+  const [suggestionFilterOptions, setSuggestionFilterOptions] = useState(null);
   const [suggestionStatus, setSuggestionStatus] = useState("pending");
   const [suggestionSearch, setSuggestionSearch] = useState("");
   const [committedSuggestionSearch, setCommittedSuggestionSearch] = useState("");
+  const [suggestionMinScore, setSuggestionMinScore] = useState("all");
+  const [suggestionSourceId, setSuggestionSourceId] = useState("all");
+  const [suggestionDestId, setSuggestionDestId] = useState("all");
+  const [suggestionTopic, setSuggestionTopic] = useState("all");
+  const [suggestionIntent, setSuggestionIntent] = useState("all");
+  const [suggestionMatchType, setSuggestionMatchType] = useState("all");
   const [suggestionPage, setSuggestionPage] = useState(1);
+  const [revalidateSummary, setRevalidateSummary] = useState(null);
+  const [appliedAuditReport, setAppliedAuditReport] = useState(null);
   const [selectedSuggestions, setSelectedSuggestions] = useState([]);
   const [previewedSuggestions, setPreviewedSuggestions] = useState([]);
   const [preview, setPreview] = useState(null);
@@ -798,10 +808,17 @@ export default function InternalLinksManager() {
   const [audit, setAudit] = useState([]);
   const [settingsForm, setSettingsForm] = useState({
     maxLinksPerPage: 5,
-    relevanceThreshold: 0.55,
+    relevanceThreshold: 0.8,
     batchSize: 10,
     lowIncomingMax: 2,
     moderateIncomingMax: 5,
+    highConfidenceMin: 90,
+    reviewMin: 80,
+    wPrimaryTopic: 35,
+    wParagraphContext: 25,
+    wIntentCompatibility: 20,
+    wSourceRelationship: 10,
+    wTitleSlugRelevance: 10,
   });
 
   const orphanOppsScrollRef = useRef(null);
@@ -874,10 +891,17 @@ export default function InternalLinksManager() {
       setDashboardError("");
       setSettingsForm({
         maxLinksPerPage: data.settings.maxLinksPerPage,
-        relevanceThreshold: data.settings.relevanceThreshold,
+        relevanceThreshold: Math.max(0.8, Number(data.settings.relevanceThreshold ?? 0.8)),
         batchSize: data.settings.batchSize,
         lowIncomingMax: data.orphanThresholds?.lowIncomingMax ?? 2,
         moderateIncomingMax: data.orphanThresholds?.moderateIncomingMax ?? 5,
+        highConfidenceMin: data.scoringConfig?.highConfidenceMin ?? 90,
+        reviewMin: data.scoringConfig?.reviewMin ?? 80,
+        wPrimaryTopic: data.scoringConfig?.weights?.primaryTopic ?? 35,
+        wParagraphContext: data.scoringConfig?.weights?.paragraphContext ?? 25,
+        wIntentCompatibility: data.scoringConfig?.weights?.intentCompatibility ?? 20,
+        wSourceRelationship: data.scoringConfig?.weights?.sourceRelationship ?? 10,
+        wTitleSlugRelevance: data.scoringConfig?.weights?.titleSlugRelevance ?? 10,
       });
       if (data.orphanStats) setPageOrphanStats(data.orphanStats);
       if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
@@ -921,24 +945,43 @@ export default function InternalLinksManager() {
       page: String(suggestionPage),
       pageSize: "20",
     });
+    if (suggestionMinScore !== "all") params.set("minScore", suggestionMinScore);
+    if (suggestionSourceId !== "all") params.set("sourcePageId", suggestionSourceId);
+    if (suggestionDestId !== "all") params.set("destinationId", suggestionDestId);
+    if (suggestionTopic !== "all") params.set("topic", suggestionTopic);
+    if (suggestionIntent !== "all") params.set("intent", suggestionIntent);
+    if (suggestionMatchType !== "all") params.set("matchType", suggestionMatchType);
     if (selectedSuggestionsRef.current.length > 0) {
       params.set("checkIds", selectedSuggestionsRef.current.slice(0, 200).join(","));
     }
     const data = await request(`${API}/suggestions?${params}`);
     setSuggestions(data.rows);
     setSuggestionPagination(data.pagination);
+    if (data.summary) setSuggestionSummary(data.summary);
+    if (data.filterOptions) setSuggestionFilterOptions(data.filterOptions);
     if (Array.isArray(data.validSelectedIds)) {
       const validSet = new Set(data.validSelectedIds);
       setSelectedSuggestions((curr) => {
         const next = curr.filter((id) => validSet.has(id));
         return next.length === curr.length ? curr : next;
       });
-    } else if (suggestionStatus !== "pending") {
+    } else if (!["pending", "needs_review"].includes(suggestionStatus)) {
       setSelectedSuggestions([]);
     }
     loadedTabsRef.current.add("opportunities");
     if (tabRef.current === "opportunities") scheduleTabScrollRestore();
-  }, [committedSuggestionSearch, suggestionStatus, suggestionPage, scheduleTabScrollRestore]);
+  }, [
+    committedSuggestionSearch,
+    suggestionStatus,
+    suggestionMinScore,
+    suggestionSourceId,
+    suggestionDestId,
+    suggestionTopic,
+    suggestionIntent,
+    suggestionMatchType,
+    suggestionPage,
+    scheduleTabScrollRestore,
+  ]);
 
   const loadRules = useCallback(async () => {
     const data = await request(`${API}/rules`);
@@ -1025,14 +1068,14 @@ export default function InternalLinksManager() {
     }
     try {
       const data = await request(`${API}/suggestions/${id}`);
-      const isPending = data?.suggestion?.status === "pending";
+      const isActionable = ["pending", "needs_review"].includes(data?.suggestion?.status);
       setPreview(data);
       setPreviewedSuggestions((current) =>
-        isPending && data.preview?.valid
+        isActionable && data.preview?.valid
           ? (current.includes(id) ? current : [...current, id])
           : current.filter((itemId) => itemId !== id)
       );
-      if (!isPending) {
+      if (!isActionable) {
         setSelectedSuggestions((current) => current.filter((itemId) => itemId !== id));
         setOrphanOppsModal((prev) =>
           prev
@@ -1872,12 +1915,21 @@ export default function InternalLinksManager() {
     }
   }
 
-  async function suggestionAction(id, action) {
-    if (action === "approve" && !previewedSuggestions.includes(id)) {
+  async function suggestionAction(id, action, { openNext = false } = {}) {
+    if (action === "approve" && !openNext && !previewedSuggestions.includes(id)) {
       await openPreview(id);
       notify("Review the before-and-after preview before applying this link.");
       return;
     }
+    const queue = orphanOppsModalRef.current?.suggestions?.length
+      ? orphanOppsModalRef.current.suggestions
+      : suggestions;
+    const currentIdx = queue.findIndex((item) => item.id === id);
+    const nextCandidate = currentIdx >= 0
+      ? (queue[currentIdx + 1] || queue[currentIdx - 1] || null)
+      : (queue[0] || null);
+    const nextId = nextCandidate && nextCandidate.id !== id ? nextCandidate.id : null;
+
     const savedOppsScroll = orphanOppsScrollRef.current ? orphanOppsScrollRef.current.scrollTop : null;
     const savedPageScroll = getPageScrollTop();
     pendingRestoreRef.current.tabScroll = savedPageScroll;
@@ -1894,7 +1946,7 @@ export default function InternalLinksManager() {
         await request(`${API}/suggestions/${id}`, { method: "DELETE" });
         notify("Suggestion removed.");
       }
-      if (previewRef.current?.suggestion?.id === id) {
+      if (previewRef.current?.suggestion?.id === id && (!openNext || !nextId)) {
         pushNextHistoryRef.current = true;
         setPreview(null);
       }
@@ -1917,6 +1969,9 @@ export default function InternalLinksManager() {
         reloadAffectedData(),
         ...(tabRef.current === "pages" || linkDetailsModalRef.current ? [loadPages().catch(() => {})] : []),
       ]);
+      if (openNext && nextId) {
+        await openPreview(nextId, { pushHistory: false });
+      }
     } catch (reason) {
       notify(reason.message, true);
     } finally {
@@ -1925,6 +1980,37 @@ export default function InternalLinksManager() {
       if (savedOppsScroll !== null && orphanOppsModalRef.current) {
         scheduleModalScrollRestore("orphanOppsScroll", orphanOppsScrollRef, savedOppsScroll);
       }
+    }
+  }
+
+  async function revalidateOpportunities() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const summary = await request(`${API}/suggestions/revalidate`, { method: "POST", body: JSON.stringify({ batchSize: 500 }) });
+      setRevalidateSummary(summary);
+      notify(`Revalidated ${summary.totalEvaluated} pending suggestion(s): ${summary.validHighConfidence} high-confidence, ${summary.needsReview} manual review, ${summary.invalidated} invalidated.`);
+      await reloadAffectedData();
+    } catch (reason) {
+      notify(reason.message || "Failed to revalidate pending opportunities.", true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runAppliedLinksAudit() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const report = await request(`${API}/audit/review?limit=200`);
+      setAppliedAuditReport(report);
+      notify(`Audited ${report.totalAudited} applied link(s): ${report.flaggedCount} flagged for manual review.`);
+    } catch (reason) {
+      notify(reason.message || "Failed to audit applied links.", true);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -2304,6 +2390,17 @@ export default function InternalLinksManager() {
           batchSize: Number(settingsForm.batchSize),
           lowIncomingMax: Number(settingsForm.lowIncomingMax),
           moderateIncomingMax: Number(settingsForm.moderateIncomingMax),
+          scoringConfig: {
+            highConfidenceMin: Number(settingsForm.highConfidenceMin),
+            reviewMin: Number(settingsForm.reviewMin),
+            weights: {
+              primaryTopic: Number(settingsForm.wPrimaryTopic),
+              paragraphContext: Number(settingsForm.wParagraphContext),
+              intentCompatibility: Number(settingsForm.wIntentCompatibility),
+              sourceRelationship: Number(settingsForm.wSourceRelationship),
+              titleSlugRelevance: Number(settingsForm.wTitleSlugRelevance),
+            },
+          },
         }),
       });
       setSettingsForm({
@@ -2312,6 +2409,13 @@ export default function InternalLinksManager() {
         batchSize: saved.batchSize,
         lowIncomingMax: saved.lowIncomingMax ?? 2,
         moderateIncomingMax: saved.moderateIncomingMax ?? 5,
+        highConfidenceMin: saved.scoringConfig?.highConfidenceMin ?? 90,
+        reviewMin: saved.scoringConfig?.reviewMin ?? 80,
+        wPrimaryTopic: saved.scoringConfig?.weights?.primaryTopic ?? 35,
+        wParagraphContext: saved.scoringConfig?.weights?.paragraphContext ?? 25,
+        wIntentCompatibility: saved.scoringConfig?.weights?.intentCompatibility ?? 20,
+        wSourceRelationship: saved.scoringConfig?.weights?.sourceRelationship ?? 10,
+        wTitleSlugRelevance: saved.scoringConfig?.weights?.titleSlugRelevance ?? 10,
       });
       notify("Linking settings saved.");
       await loadDashboard();
@@ -2528,19 +2632,138 @@ export default function InternalLinksManager() {
         <section style={{ ...cardStyle, padding: 18 }}>
           <PanelTitle
             title="Internal linking opportunities"
-            description="Suggestions are generated from page titles, keywords, and active mappings. Existing anchors are preserved."
-            action={<span style={{ color: "#64748b", fontSize: 12 }}>{suggestionPagination?.total ?? 0} items</span>}
+            description="Topic-classified, paragraph-validated suggestions with explainable 100-point relevance scoring. Generic or mismatched links are automatically excluded."
+            action={
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <button type="button" style={subtleButton} disabled={busy} onClick={revalidateOpportunities}>
+                  {busy ? <Loader2 size={13} className="adt-spin" /> : <RefreshCw size={13} />}
+                  Revalidate Pending Opportunities
+                </button>
+                <span style={{ color: "#64748b", fontSize: 12 }}>{suggestionPagination?.total ?? 0} items</span>
+              </div>
+            }
           />
-          <div style={{ display: "flex", gap: 9, marginBottom: 14, flexWrap: "wrap" }}>
-            <div style={{ position: "relative", flex: "1 1 240px" }}>
+
+          {revalidateSummary && (
+            <div style={{ marginBottom: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", fontSize: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ color: "#0f766e" }}>
+                  Revalidation Complete ({revalidateSummary.totalEvaluated} evaluated)
+                </strong>
+                <button type="button" style={{ border: 0, background: "transparent", color: "#475569", cursor: "pointer", fontSize: 12 }} onClick={() => setRevalidateSummary(null)}>Dismiss</button>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+                <Pill color="green">High confidence (90+): {revalidateSummary.validHighConfidence}</Pill>
+                <Pill color="amber">Manual review (80–89): {revalidateSummary.needsReview}</Pill>
+                <Pill color="red">Invalidated (&lt;80 / mismatch): {revalidateSummary.invalidated}</Pill>
+                <Pill color="gray">Stale / content changed: {revalidateSummary.stale}</Pill>
+              </div>
+              {revalidateSummary.samples?.length > 0 && (
+                <div style={{ marginTop: 8, display: "grid", gap: 4, maxHeight: 150, overflow: "auto", color: "#334155" }}>
+                  {revalidateSummary.samples.slice(0, 8).map((s) => (
+                    <div key={s.id} style={{ fontSize: 11.5 }}>
+                      <Pill color={s.newStatus === "invalid" ? "red" : "amber"}>{s.newStatus.replace("_", " ")} ({s.score}/100)</Pill>{" "}
+                      “{s.anchorText}” → <strong>{s.destinationTitle}</strong>: {s.reason}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {suggestionSummary && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(140px,1fr))", gap: 8, marginBottom: 14 }}>
+              {[
+                { label: "High-confidence (pending)", val: suggestionSummary.highConfidenceCount, color: "#15803d", st: "pending" },
+                { label: "Manual review (80–89)", val: suggestionSummary.manualReviewCount, color: "#b45309", st: "needs_review" },
+                { label: "Invalidated / rejected", val: (suggestionSummary.invalidCount || 0) + (suggestionSummary.rejectedCount || 0), color: "#b91c1c", st: "invalid" },
+                { label: "Unique source pages", val: suggestionSummary.uniqueSourcesCount, color: "#0f766e", st: null },
+                { label: "Unique destinations", val: suggestionSummary.uniqueDestinationsCount, color: "#1d4ed8", st: null },
+              ].map((kpi) => (
+                <button
+                  key={kpi.label}
+                  type="button"
+                  onClick={() => {
+                    if (!kpi.st) return;
+                    setSuggestionStatus(kpi.st);
+                    setSuggestionPage(1);
+                    setSelectedSuggestions([]);
+                  }}
+                  style={{
+                    textAlign: "left",
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    border: `1px solid ${suggestionStatus === kpi.st ? "#0d9488" : "#e2e8f0"}`,
+                    background: suggestionStatus === kpi.st ? "#f0fdfa" : "#f8fafc",
+                    cursor: kpi.st ? "pointer" : "default",
+                  }}
+                >
+                  <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{kpi.label}</div>
+                  <div style={{ marginTop: 2, fontSize: 17, fontWeight: 850, color: kpi.color }}>{kpi.val ?? 0}</div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+            <div style={{ position: "relative", flex: "1 1 210px" }}>
               <Search size={15} style={{ position: "absolute", left: 10, top: 12, color: "#94a3b8" }} />
               <input value={suggestionSearch} onChange={(event) => { setSuggestionSearch(event.target.value); setSuggestionPage(1); }} placeholder="Search phrase, source, or destination" style={{ ...inputStyle, paddingLeft: 32 }} />
             </div>
-            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); setSelectedSuggestions([]); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
-              {["pending", "applied", "rejected", "stale", "rolled_back", "all"].map((value) => <option key={value} value={value}>{value === "all" ? "All statuses" : value.replace("_", " ")}</option>)}
+            <select value={suggestionStatus} onChange={(event) => { setSuggestionStatus(event.target.value); setSuggestionPage(1); setSelectedSuggestions([]); }} style={{ ...inputStyle, width: "auto", minWidth: 135 }}>
+              {[
+                ["pending", "High confidence (pending)"],
+                ["needs_review", "Manual review"],
+                ["invalid", "Invalidated"],
+                ["applied", "Applied"],
+                ["rejected", "Rejected"],
+                ["stale", "Stale"],
+                ["rolled_back", "Rolled back"],
+                ["all", "All statuses"],
+              ].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
+            <select value={suggestionMinScore} onChange={(event) => { setSuggestionMinScore(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 135 }}>
+              <option value="all">Min score: All</option>
+              <option value="90">90+ High confidence</option>
+              <option value="85">85+ Strong</option>
+              <option value="80">80+ Qualified</option>
+            </select>
+            <select value={suggestionTopic} onChange={(event) => { setSuggestionTopic(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 155 }}>
+              <option value="all">All medical topics</option>
+              {(suggestionFilterOptions?.topics || []).map((t) => (
+                <option key={t.id} value={t.id}>{t.label}</option>
+              ))}
+            </select>
+            <select value={suggestionIntent} onChange={(event) => { setSuggestionIntent(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 155 }}>
+              <option value="all">All search intents</option>
+              {(suggestionFilterOptions?.intents || []).map((i) => (
+                <option key={i.id} value={i.id}>{i.label}</option>
+              ))}
+            </select>
+            <select value={suggestionMatchType} onChange={(event) => { setSuggestionMatchType(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", minWidth: 155 }}>
+              <option value="all">All match types</option>
+              {(suggestionFilterOptions?.matchTypes || []).map((m) => (
+                <option key={m.id} value={m.id}>{m.label}</option>
+              ))}
+            </select>
+            {suggestionFilterOptions?.sources?.length > 0 && (
+              <select value={suggestionSourceId} onChange={(event) => { setSuggestionSourceId(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", maxWidth: 210 }}>
+                <option value="all">All source pages</option>
+                {suggestionFilterOptions.sources.map((s) => (
+                  <option key={s.id} value={String(s.id)}>{s.h1Title}</option>
+                ))}
+              </select>
+            )}
+            {suggestionFilterOptions?.destinations?.length > 0 && (
+              <select value={suggestionDestId} onChange={(event) => { setSuggestionDestId(event.target.value); setSuggestionPage(1); }} style={{ ...inputStyle, width: "auto", maxWidth: 220 }}>
+                <option value="all">All destinations</option>
+                {suggestionFilterOptions.destinations.map((d) => (
+                  <option key={d.id} value={String(d.id)}>{d.title}</option>
+                ))}
+              </select>
+            )}
           </div>
-          {suggestionStatus === "pending" && suggestions.length > 0 && (
+          {["pending", "needs_review"].includes(suggestionStatus) && suggestions.length > 0 && (
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 12, padding: "9px 11px", borderRadius: 8, background: "#f8fafc" }}>
               <label style={{ display: "flex", alignItems: "center", gap: 7, color: "#475569", fontSize: 12, fontWeight: 650 }}>
                 <input type="checkbox" checked={allVisibleSuggestionsSelected} onChange={(event) => setSelectedSuggestions(event.target.checked ? [...new Set([...selectedSuggestions, ...suggestions.map((row) => row.id)])] : selectedSuggestions.filter((id) => !suggestions.some((row) => row.id === id)))} />
@@ -2558,16 +2781,23 @@ export default function InternalLinksManager() {
           <div style={{ display: "grid", gap: 10 }}>
             {suggestions.map((item) => {
               const target = getSuggestionTargetDisplay(item);
+              const analysis = item.analysis || null;
+              const scoreNum = analysis?.score ?? Math.round((item.relevance || 0) * 100);
+              const inboundCount = item.destinationInboundLinks ?? item.targetPage?.internalLinkMetric?.inboundLinks ?? 0;
               return (
-              <article key={item.id} style={{ padding: 14, border: "1px solid #e2e8f0", borderRadius: 9, background: "#fff" }}>
+              <article key={item.id} style={{ padding: 14, border: `1px solid ${analysis?.hardRejected || item.status === "invalid" ? "#fecaca" : item.status === "needs_review" ? "#fde68a" : "#e2e8f0"}`, borderRadius: 9, background: "#fff" }}>
                 <div style={{ display: "flex", gap: 11, alignItems: "flex-start" }}>
-                  {item.status === "pending" && <input type="checkbox" checked={selectedSuggestions.includes(item.id)} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} aria-label={`Select suggestion ${item.id}`} style={{ marginTop: 4 }} />}
+                  {["pending", "needs_review"].includes(item.status) && <input type="checkbox" checked={selectedSuggestions.includes(item.id)} onChange={(event) => setSelectedSuggestions((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} aria-label={`Select suggestion ${item.id}`} style={{ marginTop: 4 }} />}
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7 }}>
-                      <Pill color={item.status === "pending" ? "amber" : item.status === "applied" ? "green" : item.status === "stale" ? "red" : "gray"}>{item.status.replace("_", " ")}</Pill>
-                      <Pill>{Math.round(item.relevance * 100)}% relevance</Pill>
-                      {item.targetPage?.internalLinkMetric?.inboundLinks === 0 && <Pill color="amber">Orphan destination</Pill>}
-                      {item.destination?.category && <Pill color="gray">{item.destination.category.replace("_", " ")}</Pill>}
+                    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <Pill color={item.status === "pending" ? "green" : item.status === "needs_review" ? "amber" : item.status === "applied" ? "teal" : ["invalid", "stale"].includes(item.status) ? "red" : "gray"}>
+                        {item.status === "pending" ? "High confidence" : item.status.replace("_", " ")}
+                      </Pill>
+                      <Pill color={scoreNum >= 90 ? "green" : scoreNum >= 80 ? "amber" : "red"}>{scoreNum}/100 relevance</Pill>
+                      {analysis?.matchType && <Pill color="blue">{analysis.matchType.replaceAll("_", " ")}</Pill>}
+                      {analysis?.destinationTopic && <Pill color="gray">Topic: {analysis.destinationTopic.replaceAll("_", " ")}</Pill>}
+                      {analysis?.destinationIntent && <Pill color="gray">Intent: {analysis.destinationIntent.replaceAll("_", " ")}</Pill>}
+                      <Pill color={inboundCount === 0 ? "amber" : "teal"}>{inboundCount} in</Pill>
                     </div>
                     <div style={{ marginTop: 8, color: "#0f172a", fontSize: 14, fontWeight: 750 }}>
                       <a href={`/${item.sourcePage.slug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>{item.sourcePage.h1Title}</a>
@@ -2576,6 +2806,9 @@ export default function InternalLinksManager() {
                     </div>
                     <div style={{ marginTop: 5, color: "#64748b", fontSize: 12 }}>
                       Link <strong style={{ color: "#334155" }}>{item.matchedPhrase}</strong> as “{item.anchorText}” ·{" "}
+                      {analysis?.destinationPrimaryKeyword && (
+                        <>Primary KW: <strong style={{ color: "#334155" }}>{analysis.destinationPrimaryKeyword}</strong> · </>
+                      )}
                       {target.url ? (
                         <a href={target.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>
                           <code>{target.url}</code>
@@ -2584,10 +2817,15 @@ export default function InternalLinksManager() {
                         <code>{target.href}</code>
                       )}
                     </div>
+                    {analysis?.explanation && (
+                      <div style={{ marginTop: 6, padding: "6px 9px", borderRadius: 6, background: analysis.hardRejected ? "#fef2f2" : "#f8fafc", color: analysis.hardRejected ? "#991b1b" : "#475569", fontSize: 11.5 }}>
+                        <strong>{analysis.hardRejected ? "Flag / Rejection reason:" : "Why selected:"}</strong> {analysis.rejectionReason || analysis.explanation}
+                      </div>
+                    )}
                     <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 11 }}>
                       <button type="button" style={subtleButton} onClick={() => openPreview(item.id)}><FileText size={13} />Preview</button>
-                      {item.status === "pending" && <>
-                        <button type="button" style={primaryButton} disabled={busy} onClick={() => suggestionAction(item.id, "approve")}><Check size={14} />Approve</button>
+                      {["pending", "needs_review"].includes(item.status) && <>
+                        <button type="button" style={{ ...primaryButton, opacity: (busy || analysis?.hardRejected) ? 0.5 : 1 }} disabled={busy || Boolean(analysis?.hardRejected)} onClick={() => suggestionAction(item.id, "approve")}><Check size={14} />Approve</button>
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => editingSuggestion?.id === item.id ? setEditingSuggestion(null) : startEditingSuggestion(item)}><Settings2 size={13} />{editingSuggestion?.id === item.id ? "Close edit" : "Edit"}</button>
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(item.id, "reject")}><X size={14} />Reject</button>
                       </>}
@@ -3213,7 +3451,46 @@ export default function InternalLinksManager() {
 
       {tab === "history" && (
         <section style={{ ...cardStyle, padding: 18 }}>
-          <PanelTitle title="Change history & rollback" description="Rollbacks only proceed when the page content still matches the exact state created by the original operation." />
+          <PanelTitle
+            title="Change history &amp; rollback"
+            description="Rollbacks only proceed when the page content still matches the exact state created by the original operation."
+            action={
+              <button type="button" style={subtleButton} disabled={busy} onClick={runAppliedLinksAudit}>
+                {busy ? <Loader2 size={13} className="adt-spin" /> : <AlertTriangle size={13} />}
+                Audit Applied Links (Read-Only)
+              </button>
+            }
+          />
+          {appliedAuditReport && (
+            <div style={{ marginBottom: 16, padding: 13, borderRadius: 9, border: `1px solid ${appliedAuditReport.flaggedCount ? "#fde68a" : "#99f6e4"}`, background: appliedAuditReport.flaggedCount ? "#fffbeb" : "#f0fdfa" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 13, color: "#0f172a" }}>
+                  Read-Only Applied Links Audit: {appliedAuditReport.totalAudited} link(s) checked · {appliedAuditReport.flaggedCount} flagged for manual review
+                </strong>
+                <button type="button" style={{ border: 0, background: "transparent", color: "#475569", cursor: "pointer", fontSize: 12 }} onClick={() => setAppliedAuditReport(null)}>Close</button>
+              </div>
+              {appliedAuditReport.rows?.filter((r) => r.flagged).length > 0 ? (
+                <div style={{ marginTop: 8, display: "grid", gap: 6, maxHeight: 240, overflow: "auto" }}>
+                  {appliedAuditReport.rows.filter((r) => r.flagged).map((r) => (
+                    <div key={r.id} style={{ padding: 9, background: "#fff", borderRadius: 7, border: "1px solid #fde68a", fontSize: 12 }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <Pill color="red">Flagged ({r.currentScore}/100)</Pill>
+                        <a href={`/${r.sourceSlug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700 }}>{r.sourceTitle}</a>
+                        <span>→</span>
+                        <a href={r.destinationPath || "#"} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700 }}>{r.destinationTitle}</a>
+                        <Pill color="gray">{r.sourceTopic} → {r.destinationTopic}</Pill>
+                      </div>
+                      <div style={{ marginTop: 4, color: "#92400e" }}>
+                        Anchor “{r.anchorText}”: {r.reason} (Manual Undo available in history below if needed.)
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ marginTop: 6, fontSize: 12, color: "#0f766e" }}>All audited applied links passed topic &amp; search-intent compatibility checks.</div>
+              )}
+            </div>
+          )}
           <div style={{ display: "grid", gap: 8 }}>
             {audit.map((item) => (
               <div key={item.id} style={{ display: "flex", gap: 12, alignItems: "center", padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, flexWrap: "wrap" }}>
@@ -3248,8 +3525,8 @@ export default function InternalLinksManager() {
               <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Counts existing internal anchors before suggesting more.</small>
             </label>
             <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>Minimum relevance
-              <input type="number" step="0.01" min="0.30" max="0.98" required value={settingsForm.relevanceThreshold} onChange={(event) => setSettingsForm({ ...settingsForm, relevanceThreshold: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
-              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Range 0.30–0.98. Keyword mappings receive a high match score.</small>
+              <input type="number" step="0.01" min="0.65" max="0.98" required value={settingsForm.relevanceThreshold} onChange={(event) => setSettingsForm({ ...settingsForm, relevanceThreshold: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
+              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 0.80 (80/100). Below 80/100 is rejected.</small>
             </label>
             <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>Pages per scan batch
               <input type="number" min="1" max="100" required value={settingsForm.batchSize} onChange={(event) => setSettingsForm({ ...settingsForm, batchSize: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
@@ -3263,6 +3540,31 @@ export default function InternalLinksManager() {
               <input type="number" min={Number(settingsForm.lowIncomingMax || 2) + 1} max="30" required value={settingsForm.moderateIncomingMax} onChange={(event) => setSettingsForm({ ...settingsForm, moderateIncomingMax: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
               <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 5 (above {settingsForm.moderateIncomingMax} incoming links is Well-linked).</small>
             </label>
+            <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>High confidence threshold (0–100)
+              <input type="number" min="75" max="98" required value={settingsForm.highConfidenceMin} onChange={(event) => setSettingsForm({ ...settingsForm, highConfidenceMin: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
+              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 90. Suggestions below this go to Manual Review.</small>
+            </label>
+            <label style={{ color: "#475569", fontSize: 12, fontWeight: 700 }}>Manual review floor (0–100)
+              <input type="number" min="65" max={Number(settingsForm.highConfidenceMin || 90)} required value={settingsForm.reviewMin} onChange={(event) => setSettingsForm({ ...settingsForm, reviewMin: event.target.value })} style={{ ...inputStyle, marginTop: 5 }} />
+              <small style={{ display: "block", marginTop: 4, color: "#94a3b8", fontWeight: 400 }}>Default 80. Suggestions below {settingsForm.reviewMin} are rejected.</small>
+            </label>
+          </div>
+          <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid #e2e8f0" }}>
+            <div style={{ fontSize: 12.5, fontWeight: 800, color: "#0f172a", marginBottom: 10 }}>Relevance Scoring Weights (sum target: 100 pts)</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))", gap: 10 }}>
+              {[
+                ["wPrimaryTopic", "Primary Topic", 10, 50],
+                ["wParagraphContext", "Paragraph Context", 10, 40],
+                ["wIntentCompatibility", "Search Intent", 5, 35],
+                ["wSourceRelationship", "Source Relation", 0, 25],
+                ["wTitleSlugRelevance", "Title & Slug", 0, 25],
+              ].map(([key, label, min, max]) => (
+                <label key={key} style={{ color: "#475569", fontSize: 11.5, fontWeight: 700 }}>
+                  {label}
+                  <input type="number" min={min} max={max} required value={settingsForm[key]} onChange={(event) => setSettingsForm({ ...settingsForm, [key]: event.target.value })} style={{ ...inputStyle, marginTop: 4, minHeight: 36 }} />
+                </label>
+              ))}
+            </div>
           </div>
           <button type="submit" style={{ ...primaryButton, marginTop: 18 }} disabled={busy}><Check size={14} />Save settings</button>
         </form>
@@ -3510,11 +3812,15 @@ export default function InternalLinksManager() {
                     <div style={{ display: "grid", gap: 9 }}>
                       {orphanOppsModal.suggestions.map((sug) => {
                         const sugTarget = getSuggestionTargetDisplay(sug);
+                        const sugAnalysis = sug.analysis || null;
+                        const sugScore = sugAnalysis?.score ?? Math.round((sug.relevance || 0) * 100);
                         return (
                         <div key={sug.id} style={{ padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                              <Pill>{Math.round((sug.relevance || 0) * 100)}% relevance</Pill>
+                              <Pill color={sugScore >= 90 ? "green" : "amber"}>{sugScore}/100 relevance</Pill>
+                              {sugAnalysis?.destinationTopic && <Pill color="gray">{sugAnalysis.destinationTopic.replaceAll("_", " ")}</Pill>}
+                              {sugAnalysis?.matchType && <Pill color="blue">{sugAnalysis.matchType.replaceAll("_", " ")}</Pill>}
                               <span style={{ fontSize: 12.5, fontWeight: 700, color: "#0f172a" }}>
                                 {sug.sourcePage?.slug ? (
                                   <a href={`/${sug.sourcePage.slug}`} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
@@ -3533,6 +3839,9 @@ export default function InternalLinksManager() {
                                 <> · <a href={sugTarget.url} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>Visit Page</a></>
                               )}
                             </div>
+                            {sugAnalysis?.explanation && (
+                              <div style={{ marginTop: 4, fontSize: 11.5, color: "#475569" }}>{sugAnalysis.explanation}</div>
+                            )}
                           </div>
                           <div style={{ display: "flex", gap: 6 }}>
                             <button type="button" style={subtleButton} onClick={() => openPreview(sug.id)}><FileText size={13} />Preview</button>
@@ -3580,8 +3889,11 @@ export default function InternalLinksManager() {
                 )}
 
                 {!orphanOppsModal.suggestions.length && !orphanOppsModal.blogMatches.length && (
-                  <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
-                    No new matching paragraphs were found in currently scanned published SEO pages or blogs (or matching sources already link to this page). Add keyword mappings in the Keyword Mappings tab to widen anchor variations.
+                  <div style={{ padding: 24, textAlign: "center", color: "#475569", fontSize: 13 }}>
+                    <strong>No relevant source paragraph found. Content improvement or a new supporting page may be required.</strong>
+                    <div style={{ marginTop: 6, fontSize: 12, color: "#64748b" }}>
+                      Orphan priority never overrides semantic relevance or search intent. Add supporting clinical paragraphs on source pages or map exact approved phrases in Keyword Mappings.
+                    </div>
                   </div>
                 )}
               </>
@@ -3593,21 +3905,26 @@ export default function InternalLinksManager() {
       {preview && (() => {
         const previewTarget = getSuggestionTargetDisplay(preview.suggestion);
         const sourceHref = preview.suggestion.sourcePage?.slug ? `/${preview.suggestion.sourcePage.slug}` : "#";
+        const ra = preview.preview?.relevanceAnalysis || null;
+        const canApprovePreview = ["pending", "needs_review"].includes(preview.suggestion.status);
         return (
         <div role="dialog" aria-modal="true" aria-label="Internal link content preview" onClick={() => closePreviewModal()} style={{ position: "fixed", inset: 0, zIndex: 1200, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
           <section
             ref={previewModalScrollRef}
             onScroll={(event) => handleModalScroll("preview", event.currentTarget.scrollTop)}
             onClick={(event) => event.stopPropagation()}
-            style={{ ...cardStyle, width: "min(1050px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
+            style={{ ...cardStyle, width: "min(1080px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>Before &amp; after content preview</h2>
-                  {preview.suggestion.status !== "pending" && (
-                    <Pill color={preview.suggestion.status === "applied" ? "green" : "gray"}>
-                      {preview.suggestion.status.replace("_", " ")}
+                  <Pill color={preview.suggestion.status === "pending" ? "green" : preview.suggestion.status === "needs_review" ? "amber" : preview.suggestion.status === "applied" ? "teal" : "gray"}>
+                    {preview.suggestion.status === "pending" ? "High confidence" : preview.suggestion.status.replace("_", " ")}
+                  </Pill>
+                  {ra && (
+                    <Pill color={ra.score >= 90 ? "green" : ra.score >= 80 ? "amber" : "red"}>
+                      Score: {ra.score}/100
                     </Pill>
                   )}
                 </div>
@@ -3619,18 +3936,19 @@ export default function InternalLinksManager() {
                   <a href={previewTarget.href} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700, textDecoration: "underline" }}>
                     {previewTarget.title}
                   </a>
-                  {previewTarget.url && (
-                    <a href={previewTarget.url} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, padding: "2px 8px", fontSize: 11, textDecoration: "none" }}>
-                      Visit Page ↗
-                    </a>
-                  )}
+                  <a href={sourceHref} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, padding: "2px 8px", fontSize: 11, textDecoration: "none" }}>
+                    Visit Source ↗
+                  </a>
+                  <a href={previewTarget.url || previewTarget.href} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, padding: "2px 8px", fontSize: 11, textDecoration: "none" }}>
+                    Visit Destination ↗
+                  </a>
                   {preview.preview?.sectionName ? <span>· {preview.preview.sectionName}</span> : null}
                   {preview.preview?.paragraphLabel ? <span>({preview.preview.paragraphLabel})</span> : null}
                 </p>
                 {preview.preview && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
                     <Pill color={preview.preview.matchFound ? "green" : "red"}>
-                      {preview.preview.matchFound ? `Match found: "${preview.preview.matchedText}"` : "Keyword not found"}
+                      {preview.preview.matchFound ? `Anchor: "${preview.suggestion.anchorText}"` : "Keyword not found"}
                     </Pill>
                     <Pill color={preview.preview.destinationValid ? "green" : "red"}>
                       {preview.preview.destinationValid ? "Destination valid" : "Destination invalid"}
@@ -3638,11 +3956,41 @@ export default function InternalLinksManager() {
                     <Pill color={preview.preview.hyperlinkGenerated ? "teal" : "red"}>
                       {preview.preview.hyperlinkGenerated ? "Hyperlink generated" : "No hyperlink"}
                     </Pill>
+                    {ra?.matchType && <Pill color="blue">Match: {ra.matchType.replaceAll("_", " ")}</Pill>}
+                    {ra?.sourceTopic && <Pill color="gray">Source topic: {ra.sourceTopic.replaceAll("_", " ")}</Pill>}
+                    {ra?.destinationTopic && <Pill color="gray">Dest topic: {ra.destinationTopic.replaceAll("_", " ")}</Pill>}
+                    {ra?.searchIntentCompatibility && <Pill color={ra.hardRejected ? "red" : "teal"}>{ra.searchIntentCompatibility}</Pill>}
                   </div>
                 )}
               </div>
               <button type="button" onClick={() => closePreviewModal()} style={{ ...subtleButton, padding: 7 }} aria-label="Close preview"><X size={16} /></button>
             </div>
+
+            {ra && (
+              <div style={{ marginTop: 12, padding: 12, borderRadius: 9, border: "1px solid #e2e8f0", background: "#f8fafc", display: "grid", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 12, color: "#334155" }}>
+                  <span><strong>Destination URL:</strong> <a href={previewTarget.url || previewTarget.href} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}><code>{previewTarget.url || previewTarget.href}</code></a></span>
+                  <span><strong>Explanation:</strong> {ra.explanation}</span>
+                </div>
+                {ra.breakdown && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(145px,1fr))", gap: 7 }}>
+                    {[
+                      ["Primary Topic", ra.breakdown.primaryTopic],
+                      ["Paragraph Context", ra.breakdown.paragraphContext],
+                      ["Search Intent", ra.breakdown.intentCompatibility],
+                      ["Source Relation", ra.breakdown.sourceRelationship],
+                      ["Title & Slug", ra.breakdown.titleSlugRelevance],
+                    ].map(([label, part]) => (
+                      <div key={label} style={{ padding: "6px 9px", borderRadius: 7, background: "#fff", border: "1px solid #e2e8f0" }}>
+                        <div style={{ fontSize: 10.5, color: "#64748b", fontWeight: 650 }}>{label}</div>
+                        <div style={{ fontSize: 14, fontWeight: 800, color: "#0f172a", marginTop: 2 }}>{part?.score ?? 0} / {part?.max ?? 0}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {preview.preview && !preview.preview.valid && preview.preview.blockingReason && (
               <div role="alert" style={{ marginTop: 12, padding: "9px 12px", borderRadius: 8, border: "1px solid #fecaca", background: "#fef2f2", color: "#991b1b", fontSize: 12.5 }}>
                 {preview.preview.blockingReason}
@@ -3660,32 +4008,42 @@ export default function InternalLinksManager() {
                 </div>
               </div>
             ) : <p style={{ padding: 14, color: "#b91c1c" }}>This content changed after scanning, or the destination is no longer eligible. Run a fresh scan.</p>}
-            {preview.suggestion.status === "pending" && (
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
-                <button type="button" style={subtleButton} onClick={() => closePreviewModal()}>Close preview</button>
-                <button
-                  type="button"
-                  style={subtleButton}
-                  onClick={() => {
-                    startEditingSuggestion(preview.suggestion);
-                    setOrphanOppsModal(null);
-                    setOrphanOppsContext(null);
-                    closePreviewModal(false);
-                    selectTab("opportunities");
-                  }}
-                >
-                  <Settings2 size={14} />Edit suggestion
-                </button>
-                <button
-                  type="button"
-                  style={{ ...primaryButton, opacity: (busy || !preview.preview?.valid) ? 0.55 : 1, cursor: (busy || !preview.preview?.valid) ? "not-allowed" : "pointer" }}
-                  disabled={busy || !preview.preview?.valid}
-                  onClick={() => suggestionAction(preview.suggestion.id, "approve")}
-                >
-                  <Check size={14} />Approve this link
-                </button>
-              </div>
-            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap", marginTop: 16 }}>
+              <button type="button" style={subtleButton} onClick={() => closePreviewModal()}>Close preview</button>
+              {canApprovePreview && (
+                <>
+                  <button
+                    type="button"
+                    style={subtleButton}
+                    onClick={() => {
+                      startEditingSuggestion(preview.suggestion);
+                      setOrphanOppsModal(null);
+                      setOrphanOppsContext(null);
+                      closePreviewModal(false);
+                      selectTab("opportunities");
+                    }}
+                  >
+                    <Settings2 size={14} />Edit suggestion
+                  </button>
+                  <button
+                    type="button"
+                    style={subtleButton}
+                    disabled={busy}
+                    onClick={() => suggestionAction(preview.suggestion.id, "reject", { openNext: true })}
+                  >
+                    <X size={14} />Reject &amp; Next
+                  </button>
+                  <button
+                    type="button"
+                    style={{ ...primaryButton, opacity: (busy || !preview.preview?.valid) ? 0.55 : 1, cursor: (busy || !preview.preview?.valid) ? "not-allowed" : "pointer" }}
+                    disabled={busy || !preview.preview?.valid}
+                    onClick={() => suggestionAction(preview.suggestion.id, "approve", { openNext: true })}
+                  >
+                    <CheckCheck size={14} />Approve &amp; Next
+                  </button>
+                </>
+              )}
+            </div>
           </section>
         </div>
         );

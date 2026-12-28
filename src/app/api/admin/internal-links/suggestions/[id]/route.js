@@ -13,9 +13,9 @@ import { handleInternalLinkApiError, sanitizeErrorMessage } from "@/lib/internal
 export const dynamic = "force-dynamic";
 
 const SUGGESTION_INCLUDE = {
-  sourcePage: { select: { id: true, slug: true, h1Title: true } },
-  targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, status: true, noindex: true } },
-  destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, isEligible: true, category: true, sourceType: true, needsReview: true, reviewReason: true } },
+  sourcePage: { select: { id: true, slug: true, h1Title: true, keywords: true } },
+  targetPage: { select: { id: true, slug: true, h1Title: true, canonicalUrl: true, keywords: true, status: true, noindex: true } },
+  destination: { select: { id: true, path: true, slug: true, title: true, canonicalUrl: true, keywords: true, isEligible: true, category: true, sourceType: true, needsReview: true, reviewReason: true } },
 };
 
 export async function GET(request, { params }) {
@@ -28,8 +28,18 @@ export async function GET(request, { params }) {
       include: SUGGESTION_INCLUDE,
     });
     if (!suggestion) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
-    const preview = await getInternalLinkPreview(suggestion);
-    return NextResponse.json({ suggestion, preview });
+    const [preview, inboundCount] = await Promise.all([
+      getInternalLinkPreview(suggestion),
+      suggestion.destinationId
+        ? prisma.internalLinkEdge.count({ where: { destinationId: suggestion.destinationId } })
+        : suggestion.targetPageId
+        ? prisma.internalLinkEdge.count({ where: { targetPageId: suggestion.targetPageId } })
+        : Promise.resolve(0),
+    ]);
+    return NextResponse.json({
+      suggestion: { ...suggestion, destinationInboundLinks: inboundCount },
+      preview,
+    });
   } catch (error) {
     return handleInternalLinkApiError(`GET /api/admin/internal-links/suggestions/${id}`, error, "Failed to load suggestion preview.");
   }
@@ -49,7 +59,9 @@ export async function PATCH(request, { params }) {
       include: SUGGESTION_INCLUDE,
     });
     if (!current) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
-    if (current.status !== "pending") return NextResponse.json({ error: "Only pending suggestions can be edited or rejected." }, { status: 409 });
+    if (!["pending", "needs_review"].includes(current.status)) {
+      return NextResponse.json({ error: "Only pending or manual-review suggestions can be edited or rejected." }, { status: 409 });
+    }
     if (body.status === "rejected") {
       const updatedRejected = await prisma.internalLinkSuggestion.update({ where: { id }, data: { status: "rejected" }, include: SUGGESTION_INCLUDE });
       invalidateOrphanDirectoryCache();
@@ -125,7 +137,9 @@ export async function POST(request, { params }) {
     if (body && typeof body === "object" && (body.matchedPhrase !== undefined || body.anchorText !== undefined || body.destinationId !== undefined || body.destinationUrl !== undefined)) {
       const current = await prisma.internalLinkSuggestion.findUnique({ where: { id } });
       if (!current) return NextResponse.json({ error: "Suggestion not found." }, { status: 404 });
-      if (current.status !== "pending") return NextResponse.json({ error: "Only pending suggestions can be edited and approved." }, { status: 409 });
+      if (!["pending", "needs_review"].includes(current.status)) {
+        return NextResponse.json({ error: "Only pending or manual-review suggestions can be edited and approved." }, { status: 409 });
+      }
 
       const matchedPhrase = body.matchedPhrase === undefined ? current.matchedPhrase : String(body.matchedPhrase || "").trim();
       const draftAnchorText = body.anchorText === undefined ? current.anchorText : String(body.anchorText || "").trim();

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
 import { getInternalLinkSettings } from "@/lib/internalLinkingService";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
+import { DEFAULT_SCORING_CONFIG } from "@/lib/internalLinkingRelevance.mjs";
 import { SITE_URL } from "@/lib/siteUrl";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
@@ -68,6 +69,7 @@ export async function GET() {
             in: [
               "internal_linking_orphan_thresholds",
               "internal_linking_orphan_snapshot",
+              "internal_linking_scoring_config",
             ],
           },
         },
@@ -78,6 +80,7 @@ export async function GET() {
     const [
       internalLinks,
       pendingSuggestions,
+      manualReviewSuggestions,
       brokenLinks,
       activeRules,
       completedFullScan,
@@ -134,6 +137,20 @@ export async function GET() {
       if (snapRow?.value) snapshot = JSON.parse(snapRow.value);
     } catch {
       snapshot = null;
+    }
+    let scoringConfig = { ...DEFAULT_SCORING_CONFIG, weights: { ...DEFAULT_SCORING_CONFIG.weights } };
+    try {
+      const scRow = settingsMap.get("internal_linking_scoring_config");
+      if (scRow?.value) {
+        const parsed = JSON.parse(scRow.value);
+        scoringConfig = {
+          highConfidenceMin: Number(parsed?.highConfidenceMin) || DEFAULT_SCORING_CONFIG.highConfidenceMin,
+          reviewMin: Number(parsed?.reviewMin) || DEFAULT_SCORING_CONFIG.reviewMin,
+          weights: { ...DEFAULT_SCORING_CONFIG.weights, ...(parsed?.weights || {}) },
+        };
+      }
+    } catch {
+      // use defaults
     }
 
     // Fallback DB-only orphan metrics when Pages & Scan sitewide snapshot has not been generated yet
@@ -218,11 +235,14 @@ export async function GET() {
         orphanPages: snapshot?.stats?.totalOrphanPages ?? (completedFullScan ? Math.max(0, indexablePages - inboundTargets.length) : 0),
         scannedPages: completedFullScan ? indexablePages : scannedSeoCount,
         brokenLinks,
-        opportunities: pendingSuggestions,
+        opportunities: pendingSuggestions + manualReviewSuggestions,
+        highConfidenceOpportunities: pendingSuggestions,
+        manualReviewOpportunities: manualReviewSuggestions,
         activeRules,
       },
       orphanStats,
       orphanThresholds,
+      scoringConfig,
       scanCoverage,
       settings,
       scans: latestScans,
