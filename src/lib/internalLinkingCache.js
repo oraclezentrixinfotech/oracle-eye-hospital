@@ -3,6 +3,8 @@ const store = {
   directoryCacheExpiresAt: 0,
   staticLinksCache: null,
   staticLinksCacheExpiresAt: 0,
+  staticParagraphSourcesCache: null,
+  staticParagraphSourcesExpiresAt: 0,
   blogLinksCache: null,
   publicCrawlCacheMemory: null,
 };

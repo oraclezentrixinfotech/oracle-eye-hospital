@@ -792,7 +792,14 @@ export default function InternalLinksManager() {
   const [editingSuggestion, setEditingSuggestion] = useState(null);
   const [editPreview, setEditPreview] = useState(null);
   const [editPreviewLoading, setEditPreviewLoading] = useState(false);
+  const [alternativesModal, setAlternativesModal] = useState(null);
+  const [alternativesProgress, setAlternativesProgress] = useState(null);
+  const [copiedSnippetId, setCopiedSnippetId] = useState("");
+  const [orphanCoverageReport, setOrphanCoverageReport] = useState(null);
+  const [orphanCoverageFilter, setOrphanCoverageFilter] = useState("all");
+  const [orphanCoverageLoading, setOrphanCoverageLoading] = useState(false);
   const revalidatingRef = useRef(false);
+  const findingAlternativesRef = useRef(false);
 
   const [rules, setRules] = useState([]);
   const [selectedDestination, setSelectedDestination] = useState(null);
@@ -2134,6 +2141,141 @@ export default function InternalLinksManager() {
     }
   }
 
+  async function runAlternativeSourceFinder({ suggestionId = null, destinationId = null, title = "Alternative Linking Sources" } = {}) {
+    if (busy || findingAlternativesRef.current) return;
+    findingAlternativesRef.current = true;
+    setBusy(true);
+    setError("");
+    setAlternativesModal({ loading: true, title, totalBlockedCount: 0, totalUniqueDestinations: 0, summary: null, results: [] });
+
+    const isSingle = Boolean(suggestionId || destinationId);
+    let offset = 0;
+    let done = false;
+    let totalBlockedCount = 0;
+    let totalUniqueDestinations = 0;
+    let processedCount = 0;
+    const allResults = [];
+    const aggSummary = {
+      destinationsWithAlternatives: 0,
+      destinationsNoSuitableSource: 0,
+      editableAlternativesCount: 0,
+      readOnlyAlternativesCount: 0,
+    };
+
+    try {
+      while (!done) {
+        const batch = await request(`${API}/alternatives`, {
+          method: "POST",
+          body: JSON.stringify(
+            suggestionId
+              ? { suggestionId }
+              : destinationId
+              ? { destinationId }
+              : { offset, batchSize: 5 }
+          ),
+        });
+        totalBlockedCount = Number(batch.totalBlockedCount || 0);
+        totalUniqueDestinations = Number(batch.totalUniqueDestinations || 0);
+        processedCount += Number(batch.processedCount || 0);
+        aggSummary.destinationsWithAlternatives += Number(batch.summary?.destinationsWithAlternatives || 0);
+        aggSummary.destinationsNoSuitableSource += Number(batch.summary?.destinationsNoSuitableSource || 0);
+        aggSummary.editableAlternativesCount += Number(batch.summary?.editableAlternativesCount || 0);
+        aggSummary.readOnlyAlternativesCount += Number(batch.summary?.readOnlyAlternativesCount || 0);
+        for (const r of batch.results || []) allResults.push(r);
+
+        if (!isSingle && totalUniqueDestinations > 0) {
+          setAlternativesProgress({
+            processed: Math.min(processedCount, totalUniqueDestinations),
+            total: totalUniqueDestinations,
+            withAlts: aggSummary.destinationsWithAlternatives,
+            contentOpps: aggSummary.destinationsNoSuitableSource,
+          });
+        }
+        offset = Number(batch.nextOffset || 0);
+        done = isSingle || Boolean(batch.done) || Number(batch.processedCount || 0) === 0;
+      }
+
+      setAlternativesModal({
+        loading: false,
+        title,
+        totalBlockedCount,
+        totalUniqueDestinations,
+        summary: aggSummary,
+        results: allResults,
+      });
+      notify(
+        `Scanned sources for ${allResults.length} destination(s): ${aggSummary.destinationsWithAlternatives} with alternatives (${aggSummary.editableAlternativesCount} editable SEO, ${aggSummary.readOnlyAlternativesCount} blog/static), ${aggSummary.destinationsNoSuitableSource} needing new content.`
+      );
+    } catch (reason) {
+      setAlternativesModal(null);
+      notify(reason.message || "Failed to find alternative linking sources.", true);
+    } finally {
+      findingAlternativesRef.current = false;
+      setAlternativesProgress(null);
+      setBusy(false);
+    }
+  }
+
+  async function queueEditableAlternative(alt) {
+    if (busy || !alt?.editable || !alt?.seoPageId) return;
+    setBusy(true);
+    try {
+      const res = await request(`${API}/alternatives`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: "queue",
+          sourcePageId: alt.seoPageId,
+          destinationId: alt.destinationId,
+          targetPageId: alt.targetPageId,
+          matchedPhrase: alt.matchedPhrase,
+          anchorText: alt.anchorText,
+          location: alt.location,
+        }),
+      });
+      const queuedId = res?.suggestion?.id;
+      setAlternativesModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              results: (prev.results || []).map((group) => ({
+                ...group,
+                alternatives: (group.alternatives || []).map((a) =>
+                  a.id === alt.id ? { ...a, queuedSuggestionId: queuedId || true } : a
+                ),
+              })),
+            }
+          : null
+      );
+      notify(`Queued editable alternative on "${alt.sourceTitle}" (${res?.authoritative?.badgeLabel || "Pending"}) — ready for preview & approval.`);
+      await reloadAffectedData();
+    } catch (reason) {
+      notify(reason.message || "Failed to queue alternative suggestion.", true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function copyAlternativeSnippet(id, text) {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    setCopiedSnippetId(id);
+    window.setTimeout(() => setCopiedSnippetId((curr) => (curr === id ? "" : curr)), 2200);
+  }
+
+  async function loadOrphanCoverageReport() {
+    if (orphanCoverageLoading) return;
+    setOrphanCoverageLoading(true);
+    try {
+      const report = await request(`${API}/orphans/coverage-report`);
+      setOrphanCoverageReport(report);
+    } catch (reason) {
+      notify(reason.message || "Failed to load orphan destination coverage report.", true);
+    } finally {
+      setOrphanCoverageLoading(false);
+    }
+  }
+
   async function runAppliedLinksAudit() {
     if (busy) return;
     setBusy(true);
@@ -2964,6 +3106,14 @@ export default function InternalLinksManager() {
               <button type="button" style={subtleButton} disabled={exportBusy || !(suggestionActionableIds?.invalidIds?.length)} onClick={exportInvalidOpportunities}>
                 <Download size={13} />{exportBusy ? "Exporting…" : "Export invalid opportunities"}
               </button>
+              <button
+                type="button"
+                style={{ ...subtleButton, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
+                disabled={busy || !(suggestionActionableIds?.invalidIds?.length)}
+                onClick={() => runAlternativeSourceFinder({ title: "Alternative Sources for All Blocked Opportunities" })}
+              >
+                <Sparkles size={13} />Find Alternatives for All Blocked ({suggestionActionableIds?.invalidIds?.length ?? 0})
+              </button>
               {selectedSuggestions.length > 0 && <>
                 <span style={{ color: "#64748b", fontSize: 12 }}>{selectedSuggestions.length} selected</span>
                 <button type="button" style={{ border: 0, background: "transparent", color: "#0f766e", fontSize: 12, fontWeight: 650, cursor: "pointer", padding: "2px 4px" }} disabled={busy} onClick={() => setSelectedSuggestions([])}>Clear</button>
@@ -3030,6 +3180,21 @@ export default function InternalLinksManager() {
                       <button type="button" style={subtleButton} onClick={() => openPreview(item.id)}><FileText size={13} />Preview</button>
                       {isActionableOpen && <>
                         <button type="button" style={{ ...primaryButton, opacity: (busy || !canApproveItem) ? 0.5 : 1, cursor: (busy || !canApproveItem) ? "not-allowed" : "pointer" }} disabled={busy || !canApproveItem} onClick={() => suggestionAction(item.id, "approve")}><Check size={14} />Approve</button>
+                        {!canApproveItem && (
+                          <button
+                            type="button"
+                            style={{ ...subtleButton, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
+                            disabled={busy}
+                            onClick={() =>
+                              runAlternativeSourceFinder({
+                                suggestionId: item.id,
+                                title: `Alternative Sources → ${target.title}`,
+                              })
+                            }
+                          >
+                            <Sparkles size={13} />Find Alternative Sources
+                          </button>
+                        )}
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => editingSuggestion?.id === item.id ? setEditingSuggestion(null) : startEditingSuggestion(item)}><Settings2 size={13} />{editingSuggestion?.id === item.id ? "Close edit" : "Edit"}</button>
                         <button type="button" style={subtleButton} disabled={busy} onClick={() => suggestionAction(item.id, "reject")}><X size={14} />Reject</button>
                       </>}
@@ -3295,6 +3460,15 @@ export default function InternalLinksManager() {
                 >
                   {crawlProgress ? <Loader2 size={14} className="adt-spin" /> : <Globe size={14} />}
                   {crawlProgress ? "Crawling HTML…" : "Crawl Production HTML"}
+                </button>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  disabled={busy || orphanCoverageLoading}
+                  onClick={loadOrphanCoverageReport}
+                >
+                  {orphanCoverageLoading ? <Loader2 size={14} className="adt-spin" /> : <Activity size={14} />}
+                  Orphan Coverage Report
                 </button>
                 <button
                   type="button"
@@ -3633,6 +3807,99 @@ export default function InternalLinksManager() {
             </table>
           </div>
           <Pager pagination={pagePagination} onPage={setPageNumber} />
+
+          {orphanCoverageReport && (
+            <div style={{ marginTop: 18, padding: 15, borderRadius: 10, border: "1px solid #cbd5e1", background: "#f8fafc" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: "#0f172a" }}>Orphan Destination Coverage Report</h3>
+                  <p style={{ margin: "2px 0 0", fontSize: 12, color: "#64748b" }}>
+                    Mutually exclusive destination readiness across all {orphanCoverageReport.summary?.totalEligiblePublished ?? 0} published eligible pages.
+                  </p>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="button" style={subtleButton} disabled={orphanCoverageLoading} onClick={loadOrphanCoverageReport}><RefreshCw size={12} />Refresh Report</button>
+                  <button type="button" style={subtleButton} onClick={() => setOrphanCoverageReport(null)}>Close</button>
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))", gap: 8, marginBottom: 12 }}>
+                {[
+                  { key: "with_valid_opportunities", label: "With valid opportunities", val: orphanCoverageReport.summary?.withValidOpportunities, color: "#15803d" },
+                  { key: "requiring_alternative_sources", label: "Requiring alternative sources", val: orphanCoverageReport.summary?.requiringAlternativeSources, color: "#b45309" },
+                  { key: "requiring_new_content", label: "Requiring new content", val: orphanCoverageReport.summary?.requiringNewContent, color: "#b91c1c" },
+                  { key: "already_resolved", label: "Already resolved", val: orphanCoverageReport.summary?.alreadyResolved, color: "#0f766e" },
+                ].map((c) => (
+                  <button
+                    key={c.key}
+                    type="button"
+                    onClick={() => setOrphanCoverageFilter((curr) => (curr === c.key ? "all" : c.key))}
+                    style={{
+                      textAlign: "left",
+                      padding: "9px 11px",
+                      borderRadius: 8,
+                      border: `1px solid ${orphanCoverageFilter === c.key ? "#0d9488" : "#e2e8f0"}`,
+                      background: orphanCoverageFilter === c.key ? "#f0fdfa" : "#fff",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: 11, color: "#64748b", fontWeight: 650 }}>{c.label}</div>
+                    <div style={{ marginTop: 3, fontSize: 18, fontWeight: 850, color: c.color }}>{c.val ?? 0}</div>
+                  </button>
+                ))}
+              </div>
+              <div style={{ maxHeight: 340, overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 8, background: "#fff" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 720 }}>
+                  <thead>
+                    <tr style={{ background: "#f1f5f9", color: "#475569", textAlign: "left" }}>
+                      <th style={{ padding: 8 }}>Destination</th>
+                      <th style={{ padding: 8 }}>Coverage Status</th>
+                      <th style={{ padding: 8 }}>Inbound</th>
+                      <th style={{ padding: 8 }}>Valid / Blocked Opps</th>
+                      <th style={{ padding: 8, textAlign: "right" }}>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(orphanCoverageReport.items || [])
+                      .filter((it) => orphanCoverageFilter === "all" || it.coverageStatus === orphanCoverageFilter)
+                      .slice(0, 120)
+                      .map((it) => (
+                        <tr key={it.key} style={{ borderTop: "1px solid #e2e8f0" }}>
+                          <td style={{ padding: 8 }}>
+                            <a href={it.path || "/"} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 700, color: "#0f172a", textDecoration: "none" }}>{it.title}</a>
+                            <div style={{ fontSize: 11, color: "#64748b" }}><code>{it.path}</code></div>
+                          </td>
+                          <td style={{ padding: 8 }}>
+                            <Pill color={it.coverageStatus === "already_resolved" ? "teal" : it.coverageStatus === "with_valid_opportunities" ? "green" : it.coverageStatus === "requiring_alternative_sources" ? "amber" : "red"}>
+                              {it.coverageStatus.replaceAll("_", " ")}
+                            </Pill>
+                          </td>
+                          <td style={{ padding: 8 }}>{it.inboundLinks}</td>
+                          <td style={{ padding: 8 }}>{it.validOpportunitiesCount} valid · {it.blockedOpportunitiesCount} blocked</td>
+                          <td style={{ padding: 8, textAlign: "right" }}>
+                            {(it.coverageStatus === "requiring_alternative_sources" || it.coverageStatus === "requiring_new_content") && (it.firstBlockedSuggestionId || it.destinationId) && (
+                              <button
+                                type="button"
+                                style={{ ...subtleButton, padding: "4px 9px", fontSize: 11, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
+                                disabled={busy}
+                                onClick={() =>
+                                  runAlternativeSourceFinder({
+                                    suggestionId: it.firstBlockedSuggestionId || null,
+                                    destinationId: it.firstBlockedSuggestionId ? null : it.destinationId,
+                                    title: `Alternative Sources → ${it.title}`,
+                                  })
+                                }
+                              >
+                                <Sparkles size={12} />Find Alternative Sources
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -4126,6 +4393,153 @@ export default function InternalLinksManager() {
                   </div>
                 )}
               </>
+            )}
+          </section>
+        </div>
+      )}
+
+      {alternativesModal && (
+        <div role="dialog" aria-modal="true" aria-label="Alternative internal linking sources" onClick={() => !busy && setAlternativesModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1220, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section onClick={(event) => event.stopPropagation()} style={{ ...cardStyle, width: "min(1120px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>{alternativesModal.title}</h2>
+                {!alternativesModal.loading && alternativesModal.summary && (
+                  <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginTop: 8 }}>
+                    <Pill color="gray">Destinations checked: {alternativesModal.results?.length ?? 0}</Pill>
+                    <Pill color="green">With alternatives: {alternativesModal.summary.destinationsWithAlternatives}</Pill>
+                    <Pill color="teal">Editable DB SEO matches: {alternativesModal.summary.editableAlternativesCount}</Pill>
+                    <Pill color="blue">Blog / Static read-only matches: {alternativesModal.summary.readOnlyAlternativesCount}</Pill>
+                    <Pill color="amber">Content opportunities (no source): {alternativesModal.summary.destinationsNoSuitableSource}</Pill>
+                  </div>
+                )}
+              </div>
+              <button type="button" onClick={() => !busy && setAlternativesModal(null)} style={{ ...subtleButton, padding: 7 }} aria-label="Close alternative sources"><X size={16} /></button>
+            </div>
+
+            {alternativesModal.loading ? (
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                <Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />
+                {alternativesProgress
+                  ? `Searching diverse sources for blocked destinations: ${alternativesProgress.processed}/${alternativesProgress.total} (${alternativesProgress.withAlts} found, ${alternativesProgress.contentOpps} content opportunities)…`
+                  : "Searching all published SEO pages, blogs, static service pages, and crawled pages…"}
+              </div>
+            ) : (
+              <div style={{ display: "grid", gap: 16, marginTop: 16 }}>
+                {(alternativesModal.results || []).map((group) => (
+                  <div key={group.destKey} style={{ padding: 14, border: "1px solid #cbd5e1", borderRadius: 10, background: "#f8fafc" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      <div>
+                        <div style={{ fontSize: 14.5, fontWeight: 800, color: "#0f172a" }}>
+                          Destination:{" "}
+                          <a href={group.destination?.canonicalUrl || group.destination?.path || "#"} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "underline" }}>
+                            {group.destination?.title}
+                          </a>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
+                          <code>{group.destination?.path}</code> · Topic: <strong>{group.destination?.topicCluster?.replaceAll("_", " ")}</strong> · Primary KW: <strong>{group.destination?.primaryKeyword}</strong>
+                        </div>
+                      </div>
+                      <Pill color={group.noSuitableSource ? "amber" : "green"}>
+                        {group.noSuitableSource ? "Content opportunity — no suitable source found" : `${group.alternatives.length} diverse alternative(s)`}
+                      </Pill>
+                    </div>
+
+                    {group.blockedItems?.length > 0 && (
+                      <div style={{ marginTop: 8, padding: "7px 10px", borderRadius: 7, background: "#fef2f2", border: "1px solid #fecaca", fontSize: 11.5, color: "#991b1b" }}>
+                        <strong>Originally blocked ({group.blockedItems.length}):</strong>{" "}
+                        {group.blockedItems.slice(0, 3).map((b) => `“${b.anchorText}” on ${b.sourceTitle} (${b.reason})`).join(" · ")}
+                      </div>
+                    )}
+
+                    {group.alternatives?.length > 0 ? (
+                      <div style={{ display: "grid", gap: 10, marginTop: 12 }}>
+                        {group.alternatives.map((alt) => (
+                          <div key={alt.id} style={{ padding: 12, borderRadius: 8, border: "1px solid #e2e8f0", background: "#fff" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+                              <div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  <Pill color={alt.editable ? "teal" : alt.sourceMode === "db_blog" ? "blue" : "amber"}>
+                                    {alt.sourceLabel}
+                                  </Pill>
+                                  <Pill color={alt.badgeColor || "green"}>{alt.score}/100 ({alt.confidenceBadge})</Pill>
+                                  <Pill color="gray">{alt.sourceCurrentLinks}/{alt.sourceMaxLinks} links used</Pill>
+                                  <Pill color="blue">{alt.matchType?.replaceAll("_", " ")}</Pill>
+                                </div>
+                                <div style={{ marginTop: 6, fontSize: 13.5, fontWeight: 750, color: "#0f172a" }}>
+                                  <a href={alt.sourceUrl || alt.sourcePath} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                    {alt.sourceTitle}
+                                  </a>
+                                  {" → "}
+                                  <a href={alt.destinationUrl || alt.destinationPath} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", textDecoration: "none" }}>
+                                    {alt.destinationTitle}
+                                  </a>
+                                </div>
+                                <div style={{ marginTop: 3, fontSize: 12, color: "#475569" }}>
+                                  Section: <strong>{alt.sectionHeading}</strong> · Anchor text: “<strong>{alt.anchorText}</strong>”
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {alt.editable ? (
+                                  alt.queuedSuggestionId ? (
+                                    <Pill color="green">Queued in Opportunities</Pill>
+                                  ) : (
+                                    <button type="button" style={primaryButton} disabled={busy} onClick={() => queueEditableAlternative(alt)}>
+                                      <Plus size={13} />Queue for Approval
+                                    </button>
+                                  )
+                                ) : (
+                                  <>
+                                    {alt.manualRecommendation?.editHref && (
+                                      <Link href={alt.manualRecommendation.editHref} target="_blank" rel="noopener noreferrer" style={{ ...subtleButton, textDecoration: "none" }}>
+                                        Edit Blog Post ↗
+                                      </Link>
+                                    )}
+                                    <button
+                                      type="button"
+                                      style={subtleButton}
+                                      onClick={() => copyAlternativeSnippet(alt.id, alt.manualRecommendation?.snippetHtml || `<a href="${alt.destinationUrl}">${alt.anchorText}</a>`)}
+                                    >
+                                      {copiedSnippetId === alt.id ? "Copied!" : `Copy ${alt.manualRecommendation?.snippetLabel || "Snippet"}`}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div style={{ marginTop: 7, fontSize: 11.5, color: "#475569", background: "#f8fafc", padding: "6px 9px", borderRadius: 6 }}>
+                              <strong>Validation:</strong> {alt.validationReason}
+                            </div>
+
+                            {alt.manualRecommendation && (
+                              <div style={{ marginTop: 7, fontSize: 11.5, color: "#92400e", background: "#fffbeb", border: "1px solid #fde68a", padding: "7px 9px", borderRadius: 6 }}>
+                                <strong>Manual implementation recommendation:</strong> {alt.manualRecommendation.instruction}
+                                <div style={{ marginTop: 4 }}><code>{alt.manualRecommendation.snippetHtml}</code></div>
+                              </div>
+                            )}
+
+                            <div style={{ marginTop: 8, padding: 10, borderRadius: 7, border: "1px solid #e2e8f0", background: "#f8fafc", fontSize: 12.5, lineHeight: 1.6 }} onClick={handlePreviewHtmlClick} className="seo-link-preview seo-link-preview--after" dangerouslySetInnerHTML={{ __html: alt.afterHtml || alt.paragraphPreview }} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : group.contentOpportunity ? (
+                      <div style={{ marginTop: 10, padding: 12, borderRadius: 8, border: "1px solid #fde68a", background: "#fffbeb", fontSize: 12, color: "#78350f", display: "grid", gap: 6 }}>
+                        <div><strong>{group.contentOpportunity.statusLabel}</strong></div>
+                        <div><strong>Recommended paragraph addition:</strong> {group.contentOpportunity.recommendedSectionTarget}</div>
+                        <div style={{ padding: 9, background: "#fff", borderRadius: 6, border: "1px solid #fde68a", color: "#334155" }}>
+                          “{group.contentOpportunity.recommendedParagraph}”
+                        </div>
+                        <div><strong>Recommended supporting blog topic:</strong> {group.contentOpportunity.recommendedBlogTopic}</div>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+                {!alternativesModal.results?.length && (
+                  <div style={{ padding: 24, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                    No blocked opportunities found to search alternatives for.
+                  </div>
+                )}
+              </div>
             )}
           </section>
         </div>
