@@ -28,6 +28,11 @@ import {
   evaluateSuggestionRelevance,
   rankAndSelectBestCandidates,
 } from "../src/lib/internalLinkingRelevance.mjs";
+import {
+  classifyPageMultiDimensional,
+  DEFAULT_TOPIC_CATEGORIES,
+  isEligiblePillarCandidate,
+} from "../src/lib/topicClustersCore.mjs";
 
 const origin = "https://www.oracleeyehospital.com";
 
@@ -513,4 +518,46 @@ test("authoritative confidence buckets prevent false high-confidence on invalid/
   assert.equal(res.ok, false);
   assert.equal(res.alreadyAnchoredText, true);
   assert.match(res.reason, /already linked/i);
+});
+
+test("topic clusters multi-dimensional classifier preserves page type, detects locations & clinical dimensions, and rejects off-domain pages", () => {
+  assert.equal(DEFAULT_TOPIC_CATEGORIES.length, 18);
+
+  const bijnorCataract = classifyPageMultiDimensional({
+    path: "/cataract-surgery-in-bijnor",
+    title: "Best Cataract Surgery in Bijnor",
+    pageType: "seo_page",
+    keywords: "phaco surgery, cataract lens",
+  });
+  assert.equal(bijnorCataract.primaryCategory, "cataract");
+  assert.ok(bijnorCataract.secondaryCategories.includes("locations"));
+  assert.equal(bijnorCataract.location, "Bijnor");
+  assert.equal(bijnorCataract.treatmentType, "Surgical Procedure");
+  assert.ok(bijnorCataract.confidence >= 88);
+
+  const dailyLens = classifyPageMultiDimensional({
+    path: "/daily-disposable-contact-lenses",
+    title: "Daily Disposable Contact Lenses in Moradabad",
+    pageType: "seo_page",
+    keywords: "daily disposable contact lenses",
+  });
+  assert.equal(dailyLens.primaryCategory, "contact_lens");
+  assert.equal(dailyLens.subcategory, "Daily Disposable Contact Lenses");
+  assert.equal(dailyLens.location, "Moradabad");
+
+  // Non-ophthalmology pages MUST NOT be forced into medical clusters
+  for (const weird of [
+    { path: "/gastric-bypass-surgery-in-moradabad", title: "Gastric Bypass Surgery in Moradabad", pageType: "seo_page" },
+    { path: "/nuclear-medicine-center-in-moradabad", title: "Nuclear Medicine Center in Moradabad", pageType: "seo_page" },
+    { path: "/cholesterol-and-diabetes-the-hidden-connection", title: "Cholesterol and Diabetes: The Hidden Connection", pageType: "seo_page" },
+  ]) {
+    const out = classifyPageMultiDimensional(weird);
+    assert.equal(out.primaryCategory, null, `Expected "${weird.title}" to stay uncategorized`);
+    assert.equal(out.confidenceLevel, "uncertain");
+  }
+
+  // Canonical pillar validation
+  assert.equal(isEligiblePillarCandidate({ path: "/services/cataract-service", isPublished: true, isIndexable: true, isEligible: true }).eligible, false);
+  assert.equal(isEligiblePillarCandidate({ path: "/cataract-service", isPublished: true, isIndexable: false, isEligible: false }).eligible, false);
+  assert.equal(isEligiblePillarCandidate({ path: "/cataract-service", isPublished: true, isIndexable: true, isEligible: true }).eligible, true);
 });

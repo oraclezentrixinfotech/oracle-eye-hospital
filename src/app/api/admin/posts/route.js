@@ -23,6 +23,7 @@ import {
   getCustomSitemapEntries,
   saveCustomSitemapEntries,
 } from "@/lib/sitemapDb";
+import { autoClassifyPublishedPage } from "@/lib/topicClustersService";
 
 async function syncBlogPostToSitemap(post) {
   if (!post || post.type !== "BLOG") return;
@@ -220,6 +221,18 @@ export async function POST(req) {
     revalidatePath("/admin/news");
   } else {
     await syncBlogPostToSitemap(post);
+    if (post.published) {
+      await autoClassifyPublishedPage({
+        slug: `blog/${post.slug}`,
+        path: `/blog/${post.slug}`,
+        title: post.title,
+        pageType: "blog",
+        sourceType: "blog",
+        keywords: Array.isArray(post.tags) ? post.tags.join(", ") : "",
+        headingsText: post.subtitle || "",
+        bodySnippet: post.excerpt || "",
+      });
+    }
     revalidatePath("/blog");
     revalidatePath(`/blog/${slug}`);
     revalidatePath("/admin/blog");

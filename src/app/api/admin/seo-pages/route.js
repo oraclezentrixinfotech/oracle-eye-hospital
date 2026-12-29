@@ -12,6 +12,7 @@ import {
   queueAutomaticInternalLinkScan,
   scanSeoPageForInternalLinks,
 } from "@/lib/internalLinkingService";
+import { autoClassifyPublishedPage } from "@/lib/topicClustersService";
 
 export const dynamic = "force-dynamic";
 
@@ -133,6 +134,15 @@ export async function POST(req) {
     });
 
     if (status === "published" && !noindex) {
+      await autoClassifyPublishedPage({
+        slug: page.slug,
+        title: page.h1Title,
+        pageType: "seo_page",
+        sourceType: "db_seo_page",
+        keywords: page.keywords || "",
+        headingsText: page.heroSubtitle || "",
+        bodySnippet: page.metaDescription || "",
+      });
       try {
         await scanSeoPageForInternalLinks(page.id);
       } catch (scanErr) {

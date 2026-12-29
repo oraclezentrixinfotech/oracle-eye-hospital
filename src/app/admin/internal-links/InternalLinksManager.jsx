@@ -16,6 +16,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  FolderTree,
   Globe,
   Link2,
   Loader2,
@@ -32,6 +33,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import TopicClustersTab from "./TopicClustersTab";
 import "../admin.css";
 
 const API = "/api/admin/internal-links";
@@ -39,6 +41,7 @@ const UI_STATE_STORAGE_KEY = "oeh_internal_links_ui_v1";
 const TABS = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "opportunities", label: "Opportunities", icon: Sparkles },
+  { id: "clusters", label: "Topic clusters", icon: FolderTree },
   { id: "mappings", label: "Keyword mappings", icon: Link2 },
   { id: "pages", label: "Pages & scan", icon: FileText },
   { id: "issues", label: "Broken links", icon: AlertTriangle },
@@ -3901,6 +3904,15 @@ export default function InternalLinksManager() {
             </div>
           )}
         </section>
+      )}
+
+      {tab === "clusters" && (
+        <TopicClustersTab
+          onNotify={notify}
+          onFindPageOpportunities={runOrphanOpportunityDiscovery}
+          onOpenLinkDetails={openPageLinkDetails}
+          globalBusy={busy}
+        />
       )}
 
       {tab === "issues" && (
