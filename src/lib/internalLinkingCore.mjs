@@ -350,9 +350,13 @@ export function getAnchorLocations(page) {
   for (const { location, html } of getContentLocations(page)) {
     const $ = load(String(html || ""), null, false);
     $("a").each((anchorIndex, element) => {
+      const $el = $(element);
+      const href = String($el.attr("href") || "").trim();
+      const anchorText = $el.text().trim();
       anchors.push({
-        href: String($(element).attr("href") || "").trim(),
-        anchorText: $(element).text().trim(),
+        href,
+        anchorText,
+        nonContextual: isNonContextualAnchorElement($el, href, anchorText),
         location: { ...location, anchorIndex },
       });
     });
@@ -501,23 +505,137 @@ function phrasesForTarget(target, rules) {
     });
 }
 
-export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracleeyehospital.com") {
+export const DEFAULT_ADAPTIVE_TIERS = [
+  { maxWords: 299, limit: 3, label: "Below 300 words" },
+  { maxWords: 600, limit: 5, label: "300–600 words" },
+  { maxWords: 1000, limit: 8, label: "601–1000 words" },
+  { maxWords: 1500, limit: 10, label: "1001–1500 words" },
+  { maxWords: 2000, limit: 12, label: "1501–2000 words" },
+  { maxWords: 3000, limit: 15, label: "2001–3000 words" },
+  { maxWords: null, limit: 20, label: "Above 3000 words" },
+];
+
+export const DEFAULT_CAPACITY_POLICY = {
+  mode: "fixed", // Remains "fixed" until administrator explicitly enables "adaptive"
+  fixedMaxLinks: 5,
+  excludeNonContextualFromLimit: true,
+  tiers: DEFAULT_ADAPTIVE_TIERS,
+  perPageOverrides: {},
+};
+
+const NON_CONTEXTUAL_CTA_TEXT_RE = /^(?:book\s+(?:an?\s+)?appointment|schedule\s+(?:a\s+)?visit|get\s+appointment|call\s+(?:now|us)|view\s+all|explore\s+services)$/i;
+const NON_CONTEXTUAL_CLASS_RE = /\b(?:btn|button|cta|nav-link|menu-item|breadcrumb|footer-link|header-link|seo-btn|action-btn)\b/i;
+
+export function isNonContextualAnchorElement($el, href = "", anchorText = "") {
+  if (!$el) return false;
+  const cleanHref = String(href || "").trim();
+  if (!cleanHref || cleanHref.startsWith("#") || /^(?:mailto:|tel:|sms:|javascript:)/i.test(cleanHref)) {
+    return true;
+  }
+  if ($el.closest('nav, header, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], .breadcrumb, .related-links, [aria-label="Related eye care pages"]').length > 0) {
+    return true;
+  }
+  const roleAttr = String($el.attr("role") || "").toLowerCase();
+  const classAttr = String($el.attr("class") || "");
+  if (roleAttr === "button" || NON_CONTEXTUAL_CLASS_RE.test(classAttr)) {
+    return true;
+  }
+  const cleanText = String(anchorText || "").trim();
+  if (cleanText && NON_CONTEXTUAL_CTA_TEXT_RE.test(cleanText) && /\/(?:appointment|contact-us)\/?$/i.test(cleanHref)) {
+    return true;
+  }
+  return false;
+}
+
+export function countPageMainContentWords(page) {
+  const locations = getContentLocations(page);
+  let totalWords = 0;
+  for (const { html } of locations) {
+    const $ = load(String(html || ""), null, false);
+    $("script, style, noscript, template").remove();
+    const text = $.root().text().replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    totalWords += text.split(/\s+/).filter(Boolean).length;
+  }
+  return totalWords;
+}
+
+export function resolvePageLinkCapacity(page, policyOrLimit = DEFAULT_CAPACITY_POLICY, snapshot = null) {
+  const isNumeric = typeof policyOrLimit === "number" || typeof policyOrLimit === "string";
+  const policy = isNumeric
+    ? { ...DEFAULT_CAPACITY_POLICY, mode: "fixed", fixedMaxLinks: Math.max(0, Number(policyOrLimit) || 5) }
+    : { ...DEFAULT_CAPACITY_POLICY, ...(policyOrLimit || {}) };
+
+  const slug = String(page?.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
+  const pathKey = slug ? `/${slug}` : String(page?.path || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  const overrides = policy.perPageOverrides && typeof policy.perPageOverrides === "object" ? policy.perPageOverrides : {};
+  const overrideVal = overrides[pathKey] ?? overrides[slug];
+
+  const wordCount = typeof snapshot?.wordCount === "number" ? snapshot.wordCount : countPageMainContentWords(page);
+  const tiers = Array.isArray(policy.tiers) && policy.tiers.length ? policy.tiers : DEFAULT_ADAPTIVE_TIERS;
+  const matchedTier =
+    tiers.find((t) => t.maxWords == null || wordCount <= Number(t.maxWords)) || tiers[tiers.length - 1];
+  const adaptiveLimit = Math.max(1, Number(matchedTier?.limit ?? 5));
+  const fixedLimit = Math.max(0, Number(policy.fixedMaxLinks ?? 5));
+
+  let maxLinks = policy.mode === "adaptive" ? adaptiveLimit : fixedLimit;
+  let effectiveMode = policy.mode === "adaptive" ? "adaptive" : "fixed";
+  const hasOverride = Number.isInteger(Number(overrideVal)) && Number(overrideVal) >= 0;
+  if (hasOverride) {
+    maxLinks = Number(overrideVal);
+    effectiveMode = "override";
+  }
+
+  return {
+    maxLinks,
+    fixedLimit,
+    adaptiveLimit,
+    adaptiveTierLabel: matchedTier?.label || "",
+    effectiveMode,
+    hasOverride,
+    wordCount,
+  };
+}
+
+export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracleeyehospital.com", options = {}) {
+  const excludeNonContextual = options.excludeNonContextualFromLimit !== false;
   const locations = getContentLocations(source);
   const existingInternalPaths = new Set();
   const anchors = [];
   let currentInternalCount = 0;
+  let allInternalCount = 0;
+  let nonContextualCount = 0;
+  let wordCount = 0;
   const blockSnapshots = [];
 
   for (const { location, html } of locations) {
     const $ = load(String(html || ""), null, false);
+    const bodyClone = load(String(html || ""), null, false);
+    bodyClone("script, style, noscript, template").remove();
+    const cleanWordText = bodyClone.root().text().replace(/\s+/g, " ").trim();
+    if (cleanWordText) {
+      wordCount += cleanWordText.split(/\s+/).filter(Boolean).length;
+    }
+
     $("a").each((anchorIndex, element) => {
-      const href = String($(element).attr("href") || "").trim();
-      const anchorText = $(element).text().trim();
-      anchors.push({ href, anchorText, location: { ...location, anchorIndex } });
+      const $el = $(element);
+      const href = String($el.attr("href") || "").trim();
+      const anchorText = $el.text().trim();
+      const nonContextual = isNonContextualAnchorElement($el, href, anchorText);
+      anchors.push({ href, anchorText, nonContextual, location: { ...location, anchorIndex } });
       const normPath = normalizeInternalPath(href, siteOrigin);
       if (normPath) {
-        existingInternalPaths.add(normPath);
-        currentInternalCount += 1;
+        allInternalCount += 1;
+        if (nonContextual) {
+          nonContextualCount += 1;
+          if (!excludeNonContextual) {
+            existingInternalPaths.add(normPath);
+            currentInternalCount += 1;
+          }
+        } else {
+          existingInternalPaths.add(normPath);
+          currentInternalCount += 1;
+        }
       }
     });
 
@@ -545,6 +663,9 @@ export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracle
     anchors,
     existingInternalPaths,
     currentInternalCount,
+    allInternalCount,
+    nonContextualCount,
+    wordCount,
     blockSnapshots,
   };
 }
@@ -595,7 +716,11 @@ function collectValidTargetMatchesInSnapshot(source, target, destProfile, blockS
 
 export function generateSuggestions(source, targets, rules, options = {}) {
   const siteOrigin = options.siteOrigin || "https://www.oracleeyehospital.com";
-  const maxLinks = Math.max(0, Number(options.maxLinksPerPage ?? 5));
+  const capacityPolicy = options.capacityPolicy || {
+    mode: "fixed",
+    fixedMaxLinks: Math.max(0, Number(options.maxLinksPerPage ?? 5)),
+    excludeNonContextualFromLimit: options.excludeNonContextualFromLimit !== false,
+  };
   const scoringConfig = options.scoringConfig || DEFAULT_SCORING_CONFIG;
   const minScore = Number(
     options.scoringConfig?.reviewMin ??
@@ -607,7 +732,13 @@ export function generateSuggestions(source, targets, rules, options = {}) {
     reviewMin: minScore,
   };
   const destinations = Array.isArray(options.destinations) ? options.destinations : [];
-  const snapshot = options.snapshot || extractPageScanSnapshot(source, siteOrigin);
+  const snapshot =
+    options.snapshot ||
+    extractPageScanSnapshot(source, siteOrigin, {
+      excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit !== false,
+    });
+  const capacity = resolvePageLinkCapacity(source, capacityPolicy, snapshot);
+  const maxLinks = capacity.maxLinks;
   const remaining = Math.max(0, maxLinks - snapshot.currentInternalCount);
   if (!remaining) return [];
 

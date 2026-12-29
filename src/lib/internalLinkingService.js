@@ -5,6 +5,8 @@ import { SITE_URL } from "@/lib/siteUrl";
 import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import {
   canonicalTarget,
+  DEFAULT_ADAPTIVE_TIERS,
+  DEFAULT_CAPACITY_POLICY,
   describeContentLocation,
   extractPageScanSnapshot,
   generateSuggestions,
@@ -13,6 +15,7 @@ import {
   isKnownRedirect,
   isKnownStaticPath,
   normalizeInternalPath,
+  resolvePageLinkCapacity,
   setHtmlAtLocation,
   transformHtmlWithLink,
 } from "./internalLinkingCore.mjs";
@@ -26,6 +29,181 @@ import { resolveRuleDestinationInput } from "./internalLinkingDestinations.js";
 import { invalidateOrphanDirectoryCache } from "./internalLinkingCache.js";
 
 export const SCORING_CONFIG_SETTING_KEY = "internal_linking_scoring_config";
+export const CAPACITY_POLICY_SETTING_KEY = "internal_linking_capacity_policy_v1";
+
+function normalizeCapacityPolicyInput(parsed, fixedFallback = 5) {
+  const fallbackFixed = Math.max(1, Math.min(30, Number(fixedFallback) || 5));
+  const rawTiers = Array.isArray(parsed?.tiers) && parsed.tiers.length ? parsed.tiers : DEFAULT_ADAPTIVE_TIERS;
+  const tiers = DEFAULT_ADAPTIVE_TIERS.map((defTier, idx) => {
+    const src = rawTiers[idx] || {};
+    const limit = Math.max(1, Math.min(40, Math.round(Number(src.limit ?? defTier.limit))));
+    return {
+      maxWords: defTier.maxWords,
+      label: defTier.label,
+      limit,
+    };
+  });
+  const rawOverrides = parsed?.perPageOverrides && typeof parsed.perPageOverrides === "object" ? parsed.perPageOverrides : {};
+  const perPageOverrides = {};
+  for (const [k, v] of Object.entries(rawOverrides)) {
+    const cleanKey = String(k || "").trim().toLowerCase();
+    const num = Number(v);
+    if (cleanKey && Number.isInteger(num) && num >= 0 && num <= 40) {
+      perPageOverrides[cleanKey.startsWith("/") ? cleanKey : `/${cleanKey}`] = num;
+    }
+  }
+  return {
+    mode: parsed?.mode === "adaptive" ? "adaptive" : "fixed",
+    fixedMaxLinks: Math.max(1, Math.min(30, Math.round(Number(parsed?.fixedMaxLinks ?? fallbackFixed)))),
+    excludeNonContextualFromLimit: parsed?.excludeNonContextualFromLimit !== false,
+    tiers,
+    perPageOverrides,
+  };
+}
+
+export async function getCapacityPolicy(db = prisma, settingsOverride = null) {
+  const settings = settingsOverride || (await getInternalLinkSettings(db));
+  try {
+    const row = await db.setting.findUnique({ where: { key: CAPACITY_POLICY_SETTING_KEY } });
+    if (!row?.value) {
+      return normalizeCapacityPolicyInput({ fixedMaxLinks: settings.maxLinksPerPage }, settings.maxLinksPerPage);
+    }
+    const parsed = JSON.parse(row.value);
+    return normalizeCapacityPolicyInput(
+      { ...parsed, fixedMaxLinks: parsed?.fixedMaxLinks ?? settings.maxLinksPerPage },
+      settings.maxLinksPerPage
+    );
+  } catch {
+    return normalizeCapacityPolicyInput({ fixedMaxLinks: settings.maxLinksPerPage }, settings.maxLinksPerPage);
+  }
+}
+
+export async function saveCapacityPolicy(input = {}, db = prisma, fixedLimitSync = null) {
+  const current = await getCapacityPolicy(db);
+  const normalized = normalizeCapacityPolicyInput(
+    {
+      ...current,
+      ...input,
+      fixedMaxLinks: fixedLimitSync ?? input?.fixedMaxLinks ?? current.fixedMaxLinks,
+      perPageOverrides: input?.perPageOverrides !== undefined ? input.perPageOverrides : current.perPageOverrides,
+      tiers: input?.tiers !== undefined ? input.tiers : current.tiers,
+    },
+    fixedLimitSync ?? current.fixedMaxLinks
+  );
+  await db.setting.upsert({
+    where: { key: CAPACITY_POLICY_SETTING_KEY },
+    update: { value: JSON.stringify(normalized) },
+    create: { key: CAPACITY_POLICY_SETTING_KEY, value: JSON.stringify(normalized) },
+  });
+  invalidateOrphanDirectoryCache();
+  return normalized;
+}
+
+export async function computeDryRunCapacityReport(policyOverride = null, db = prisma) {
+  const [settings, savedPolicy, seoSources] = await Promise.all([
+    getInternalLinkSettings(db),
+    getCapacityPolicy(db),
+    db.seoPage.findMany({
+      where: { status: "published", noindex: false },
+      select: SOURCE_SELECT,
+      orderBy: { id: "asc" },
+    }),
+  ]);
+  const activePolicy = policyOverride
+    ? normalizeCapacityPolicyInput({ ...savedPolicy, ...policyOverride }, settings.maxLinksPerPage)
+    : savedPolicy;
+
+  const fixedPolicy = { ...activePolicy, mode: "fixed" };
+  const adaptivePolicy = { ...activePolicy, mode: "adaptive" };
+
+  let fixedPagesWithSpare = 0;
+  let fixedPagesExhausted = 0;
+  let adaptivePagesWithSpare = 0;
+  let adaptivePagesExhausted = 0;
+  let totalWordCount = 0;
+  let totalContextualLinks = 0;
+  let totalAllInternalLinks = 0;
+  let totalNonContextualExcluded = 0;
+  let totalFixedAllowed = 0;
+  let totalAdaptiveAllowed = 0;
+  let totalFixedSpare = 0;
+  let totalAdaptiveSpare = 0;
+  let totalOverAdaptiveLimit = 0;
+
+  const pages = [];
+  for (const src of seoSources) {
+    const snap = extractPageScanSnapshot(src, SITE_URL, {
+      excludeNonContextualFromLimit: activePolicy.excludeNonContextualFromLimit !== false,
+    });
+    const fixedCap = resolvePageLinkCapacity(src, fixedPolicy, snap);
+    const adaptiveCap = resolvePageLinkCapacity(src, adaptivePolicy, snap);
+
+    const fixedSpare = Math.max(0, fixedCap.maxLinks - snap.currentInternalCount);
+    const adaptiveSpare = Math.max(0, adaptiveCap.maxLinks - snap.currentInternalCount);
+
+    totalWordCount += snap.wordCount;
+    totalContextualLinks += snap.currentInternalCount;
+    totalAllInternalLinks += snap.allInternalCount;
+    totalNonContextualExcluded += snap.nonContextualCount;
+    totalFixedAllowed += fixedCap.maxLinks;
+    totalAdaptiveAllowed += adaptiveCap.maxLinks;
+    totalFixedSpare += fixedSpare;
+    totalAdaptiveSpare += adaptiveSpare;
+
+    if (fixedSpare > 0) fixedPagesWithSpare += 1;
+    else fixedPagesExhausted += 1;
+    if (adaptiveSpare > 0) adaptivePagesWithSpare += 1;
+    else adaptivePagesExhausted += 1;
+    if (snap.currentInternalCount > adaptiveCap.maxLinks) totalOverAdaptiveLimit += 1;
+
+    pages.push({
+      id: src.id,
+      slug: src.slug,
+      path: `/${src.slug}`,
+      h1Title: src.h1Title,
+      wordCount: snap.wordCount,
+      contextualLinks: snap.currentInternalCount,
+      allInternalLinks: snap.allInternalCount,
+      nonContextualLinks: snap.nonContextualCount,
+      fixedLimit: fixedCap.maxLinks,
+      fixedSpare,
+      adaptiveLimit: adaptiveCap.maxLinks,
+      adaptiveTier: adaptiveCap.adaptiveTierLabel,
+      adaptiveSpare,
+      hasOverride: adaptiveCap.hasOverride,
+      exceedsAdaptiveLimit: snap.currentInternalCount > adaptiveCap.maxLinks,
+    });
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    activeMode: savedPolicy.mode,
+    excludeNonContextualFromLimit: activePolicy.excludeNonContextualFromLimit !== false,
+    totalEditableSeoPages: seoSources.length,
+    averageWordCount: seoSources.length ? Math.round(totalWordCount / seoSources.length) : 0,
+    totalContextualLinks,
+    totalAllInternalLinks,
+    totalNonContextualExcluded,
+    fixedMode: {
+      fixedLimit: fixedPolicy.fixedMaxLinks,
+      pagesWithSpareCapacity: fixedPagesWithSpare,
+      pagesAtOrOverLimit: fixedPagesExhausted,
+      totalAllowedLinks: totalFixedAllowed,
+      totalSpareSlots: totalFixedSpare,
+    },
+    adaptiveMode: {
+      pagesWithSpareCapacity: adaptivePagesWithSpare,
+      pagesAtOrOverLimit: adaptivePagesExhausted,
+      pagesOverLimitUnchanged: totalOverAdaptiveLimit,
+      totalAllowedLinks: totalAdaptiveAllowed,
+      totalSpareSlots: totalAdaptiveSpare,
+      netAdditionalSpareSlots: Math.max(0, totalAdaptiveSpare - totalFixedSpare),
+    },
+    tiers: activePolicy.tiers,
+    perPageOverrides: activePolicy.perPageOverrides,
+    pages,
+  };
+}
 
 export async function getScoringConfig(db = prisma) {
   try {
@@ -223,11 +401,17 @@ function inspectPageLinks(source, targetByPath, destByPath, scanId, snapshot = n
   return { edges, issues };
 }
 
-function analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, settings, scanId, { includeSuggestions = true, scoringConfig = null } = {}) {
+function analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, settings, scanId, { includeSuggestions = true, scoringConfig = null, capacityPolicy = null } = {}) {
   const targetByPath = createTargetLookup(pages);
   const destByPath = createDestinationLookup(destinations);
   const pageAnalyses = [];
   const effectiveScoring = scoringConfig || DEFAULT_SCORING_CONFIG;
+  const effectivePolicy = capacityPolicy || {
+    mode: "fixed",
+    fixedMaxLinks: Math.max(1, Number(settings?.maxLinksPerPage ?? 5)),
+    excludeNonContextualFromLimit: true,
+    perPageOverrides: {},
+  };
 
   for (const source of sources) {
     const publishedSource = Boolean(
@@ -244,12 +428,15 @@ function analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, s
       continue;
     }
 
-    const snapshot = extractPageScanSnapshot(source, SITE_URL);
+    const snapshot = extractPageScanSnapshot(source, SITE_URL, {
+      excludeNonContextualFromLimit: effectivePolicy.excludeNonContextualFromLimit !== false,
+    });
     let suggestionRecords = [];
     if (includeSuggestions) {
       const suggestions = generateSuggestions(source, pages, rules, {
         siteOrigin: SITE_URL,
         maxLinksPerPage: settings.maxLinksPerPage,
+        capacityPolicy: effectivePolicy,
         relevanceThreshold: Math.max(0.8, Number(settings.relevanceThreshold ?? 0.8)),
         scoringConfig: effectiveScoring,
         destinations,
@@ -463,18 +650,22 @@ export async function getInternalLinkSettings(db = prisma) {
 }
 
 export async function scanSeoPageForInternalLinks(sourcePageId) {
-  const [source, pages, destinations, rules, settings, scoringConfig] = await Promise.all([
+  const [source, pages, destinations, rules, settings, scoringConfig, capacityPolicy] = await Promise.all([
     prisma.seoPage.findUnique({ where: { id: sourcePageId }, select: SOURCE_SELECT }),
     prisma.seoPage.findMany({ select: TARGET_SELECT }),
     prisma.internalDestination.findMany({ select: DESTINATION_SELECT }),
     prisma.internalLinkRule.findMany({ where: { active: true } }),
     getInternalLinkSettings(),
     getScoringConfig(),
+    getCapacityPolicy(),
   ]);
   if (!source) return { suggestions: 0, edges: 0, issues: 0 };
 
   // Run HTML parsing & keyword matching completely outside database transaction
-  const analyses = analyzeSourcesOutsideTransaction([source], pages, destinations, rules, settings, null, { scoringConfig });
+  const analyses = analyzeSourcesOutsideTransaction([source], pages, destinations, rules, settings, null, {
+    scoringConfig,
+    capacityPolicy,
+  });
 
   const txResult = await prisma.$transaction(async (tx) => {
     const result = await persistAnalyzedBatchInTransaction(tx, analyses, null);
@@ -554,7 +745,7 @@ export async function processInternalLinkScanBatch(scanId) {
     ? null
     : selectedIds.slice(scan.processedPages, scan.processedPages + batchSize);
 
-  const [sources, pages, destinations, rules, scoringConfig] = await Promise.all([
+  const [sources, pages, destinations, rules, scoringConfig, capacityPolicy] = await Promise.all([
     scan.isFull
       ? prisma.seoPage.findMany({
           where: { id: { gt: scan.afterPageId } },
@@ -571,6 +762,7 @@ export async function processInternalLinkScanBatch(scanId) {
     prisma.internalDestination.findMany({ select: DESTINATION_SELECT }),
     prisma.internalLinkRule.findMany({ where: { active: true } }),
     getScoringConfig(),
+    getCapacityPolicy(prisma, settings),
   ]);
 
   const processedInBatch = scan.isFull ? sources.length : (nextSelectedIds || []).length;
@@ -579,7 +771,10 @@ export async function processInternalLinkScanBatch(scanId) {
 
   try {
     // Run CPU-intensive HTML parsing, keyword matching & edge checks completely outside the DB transaction
-    const pageAnalyses = analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, settings, scan.id, { scoringConfig });
+    const pageAnalyses = analyzeSourcesOutsideTransaction(sources, pages, destinations, rules, settings, scan.id, {
+      scoringConfig,
+      capacityPolicy,
+    });
 
     const txResult = await prisma.$transaction(async (tx) => {
       const batch = await persistAnalyzedBatchInTransaction(tx, pageAnalyses, scan.id);
@@ -771,6 +966,8 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
   const target = await resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft, options);
 
   const anchors = options.sourceAnchors || getAnchorLocations(source);
+  const capacityPolicy = options.capacityPolicy || (await getCapacityPolicy(db, settings));
+  const excludeNonCtx = capacityPolicy?.excludeNonContextualFromLimit !== false;
   const alreadyLinked = Boolean(
     target.ok &&
       anchors.some(({ href }) => {
@@ -778,8 +975,11 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
         return norm && target.paths.has(norm);
       })
   );
-  const currentInternalCount = anchors.filter(({ href }) => normalizeInternalPath(href, SITE_URL) !== null).length;
-  const linkLimitReached = currentInternalCount >= settings.maxLinksPerPage;
+  const currentInternalCount = anchors.filter(
+    ({ href, nonContextual }) => normalizeInternalPath(href, SITE_URL) !== null && (!excludeNonCtx || !nonContextual)
+  ).length;
+  const resolvedCap = resolvePageLinkCapacity(source, capacityPolicy);
+  const linkLimitReached = currentInternalCount >= resolvedCap.maxLinks;
 
   let transform = { ok: false, reason: "Text to find is required.", html: null, matchedText: null };
   if (!contentChanged && target.href) {
@@ -849,7 +1049,7 @@ export async function evaluateAndTransformSuggestion(db, suggestion, draft = {},
   else if (!target.ok) blockingReason = target.error;
   else if (transform.alreadyAnchoredText) blockingReason = transform.reason;
   else if (alreadyLinked) blockingReason = "This destination URL is already linked on the source page.";
-  else if (linkLimitReached) blockingReason = `Maximum internal links per page (${settings.maxLinksPerPage}) has been reached.`;
+  else if (linkLimitReached) blockingReason = `Maximum internal links per page (${resolvedCap.maxLinks}${resolvedCap.effectiveMode === "adaptive" ? `, ${resolvedCap.wordCount} words` : resolvedCap.effectiveMode === "override" ? ", manual override" : ""}) has been reached.`;
   else if (!transform.ok || !hyperlinkGenerated) blockingReason = transform.reason || "No hyperlink was generated.";
   else if (relevanceAnalysis?.hardRejected) blockingReason = relevanceAnalysis.rejectionReason || "Semantic or search-intent mismatch.";
   else if (unverifiedDestination) blockingReason = "Destination URL validation status is still pending verification.";
@@ -928,7 +1128,11 @@ export async function getInternalLinkPreview(suggestion, draft = {}) {
 export async function applyInternalLinkSuggestions(suggestionIds) {
   const ids = [...new Set((suggestionIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
   if (!ids.length || ids.length > 100) throw new Error("Select between 1 and 100 suggestions.");
-  const [settings, scoringConfig] = await Promise.all([getInternalLinkSettings(), getScoringConfig()]);
+  const [settings, scoringConfig, capacityPolicy] = await Promise.all([
+    getInternalLinkSettings(),
+    getScoringConfig(),
+    getCapacityPolicy(),
+  ]);
   const minApplyRelevance = Math.max(0.8, Number(scoringConfig.reviewMin ?? 80) / 100);
 
   const txResult = await prisma.$transaction(async (tx) => {
@@ -993,7 +1197,7 @@ export async function applyInternalLinkSuggestions(suggestionIds) {
           tx,
           suggestion,
           {},
-          { settings, scoringConfig, existingSource: source, pageById, destinationById }
+          { settings, scoringConfig, capacityPolicy, existingSource: source, pageById, destinationById }
         );
         if (!evaluation.authoritative?.canApprove || !evaluation.valid || !evaluation.rawAfterHtml) {
           const reason = evaluation.blockingReason || evaluation.authoritative?.rejectionReason || "Suggestion failed validation.";
@@ -1139,13 +1343,14 @@ export async function rollbackInternalLinkAudit(auditId) {
  * Authoritative evaluator for a batch of existing DB suggestion rows (list views, counters, exports).
  * Preloads distinct sourcePages & anchors once in memory to guarantee fast O(sources + suggestions) evaluation.
  */
-export async function evaluateSuggestionRowsAuthoritative(rows, { settings = null, scoringConfig = null, allPages = null, allDestinations = null } = {}) {
-  const [effSettings, effScoring] = await Promise.all([
+export async function evaluateSuggestionRowsAuthoritative(rows, { settings = null, scoringConfig = null, capacityPolicy = null, allPages = null, allDestinations = null } = {}) {
+  const [effSettings, effScoring, effPolicy] = await Promise.all([
     settings || getInternalLinkSettings(),
     scoringConfig || getScoringConfig(),
+    capacityPolicy || getCapacityPolicy(),
   ]);
   if (!rows.length) {
-    return { evaluatedRows: [], settings: effSettings, scoringConfig: effScoring };
+    return { evaluatedRows: [], settings: effSettings, scoringConfig: effScoring, capacityPolicy: effPolicy };
   }
 
   const sourceIds = [...new Set(rows.map((r) => r.sourcePageId).filter(Boolean))];
@@ -1171,6 +1376,7 @@ export async function evaluateSuggestionRowsAuthoritative(rows, { settings = nul
       {
         settings: effSettings,
         scoringConfig: effScoring,
+        capacityPolicy: effPolicy,
         existingSource: fullSource,
         sourceAnchors,
         pageById,
@@ -1241,9 +1447,10 @@ export async function revalidatePendingSuggestions({ afterId = 0, batchSize = 40
   const safeAfterId = Math.max(0, Number(afterId) || 0);
   const queueStatuses = ["pending", "needs_review", "invalid"];
 
-  const [settings, scoringConfig, totalInQueue, candidates] = await Promise.all([
+  const [settings, scoringConfig, capacityPolicy, totalInQueue, candidates] = await Promise.all([
     getInternalLinkSettings(),
     getScoringConfig(),
+    getCapacityPolicy(),
     prisma.internalLinkSuggestion.count({ where: { status: { in: queueStatuses } } }),
     prisma.internalLinkSuggestion.findMany({
       where: { status: { in: queueStatuses }, id: { gt: safeAfterId } },
@@ -1324,6 +1531,7 @@ export async function revalidatePendingSuggestions({ afterId = 0, batchSize = 40
         {
           settings,
           scoringConfig,
+          capacityPolicy,
           existingSource: sourcePage,
           sourceAnchors: anchorsBySourceId.get(item.sourcePageId) || [],
           pageById,
@@ -1430,9 +1638,10 @@ export async function revalidatePendingSuggestions({ afterId = 0, batchSize = 40
  * broken/ineligible destination URLs, excessive linking, and irrelevant cross-topic links.
  */
 export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
-  const [settings, scoringConfig, applied, openAudits] = await Promise.all([
+  const [settings, scoringConfig, capacityPolicy, applied, openAudits] = await Promise.all([
     getInternalLinkSettings(),
     getScoringConfig(),
+    getCapacityPolicy(),
     prisma.internalLinkSuggestion.findMany({
       where: { status: "applied" },
       include: {
@@ -1464,6 +1673,7 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
 
   // Analyze outgoing links per distinct source page once to spot duplicates & excessive links accurately
   const sourceStatsById = new Map();
+  const excludeNonCtx = capacityPolicy?.excludeNonContextualFromLimit !== false;
   for (const item of applied) {
     if (!item.sourcePage || sourceStatsById.has(item.sourcePageId)) continue;
     const anchors = getAnchorLocations(item.sourcePage);
@@ -1472,11 +1682,12 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
     for (const a of anchors) {
       const p = normalizeInternalPath(a.href, SITE_URL);
       if (p) {
-        totalInternalLinks += 1;
+        if (!excludeNonCtx || !a.nonContextual) totalInternalLinks += 1;
         pathCounts.set(p, (pathCounts.get(p) || 0) + 1);
       }
     }
-    sourceStatsById.set(item.sourcePageId, { totalInternalLinks, pathCounts });
+    const pageLimit = resolvePageLinkCapacity(item.sourcePage, capacityPolicy).maxLinks;
+    sourceStatsById.set(item.sourcePageId, { totalInternalLinks, pageLimit, pathCounts });
   }
 
   const categoryBreakdown = {
@@ -1520,10 +1731,11 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
       issueDetails.push(`Duplicate internal link (${duplicateCount} links to same destination on source page).`);
     }
 
-    if (totalSourceLinks > settings.maxLinksPerPage) {
+    const effectivePageLimit = srcStats?.pageLimit ?? settings.maxLinksPerPage;
+    if (totalSourceLinks > effectivePageLimit) {
       issueTags.push("excessive_linking");
       categoryBreakdown.excessiveLinking += 1;
-      issueDetails.push(`Source page has ${totalSourceLinks} internal links (limit: ${settings.maxLinksPerPage}).`);
+      issueDetails.push(`Source page has ${totalSourceLinks} contextual links (limit: ${effectivePageLimit}).`);
     }
 
     if (analysis.hardRejected || !analysis.valid) {

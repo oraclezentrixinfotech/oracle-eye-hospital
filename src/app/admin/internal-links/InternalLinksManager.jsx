@@ -37,6 +37,37 @@ import TopicClustersTab from "./TopicClustersTab";
 import "../admin.css";
 
 const API = "/api/admin/internal-links";
+const DEFAULT_ADAPTIVE_TIERS_UI = [
+  { maxWords: 299, limit: 3, label: "Below 300 words" },
+  { maxWords: 600, limit: 5, label: "300–600 words" },
+  { maxWords: 1000, limit: 8, label: "601–1000 words" },
+  { maxWords: 1500, limit: 10, label: "1001–1500 words" },
+  { maxWords: 2000, limit: 12, label: "1501–2000 words" },
+  { maxWords: 3000, limit: 15, label: "2001–3000 words" },
+  { maxWords: null, limit: 20, label: "Above 3000 words" },
+];
+
+function serializeOverridesToText(overrides = {}) {
+  return Object.entries(overrides || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+function parseOverridesFromText(text = "") {
+  const out = {};
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes("=")) continue;
+    const [rawPath, rawLimit] = trimmed.split("=", 2);
+    const key = String(rawPath || "").trim().toLowerCase();
+    const num = Number(String(rawLimit || "").trim());
+    if (key && Number.isInteger(num) && num >= 0 && num <= 40) {
+      out[key.startsWith("/") ? key : `/${key}`] = num;
+    }
+  }
+  return out;
+}
+
 const UI_STATE_STORAGE_KEY = "oeh_internal_links_ui_v1";
 const TABS = [
   { id: "overview", label: "Overview", icon: Activity },
@@ -832,7 +863,24 @@ export default function InternalLinksManager() {
     wIntentCompatibility: 20,
     wSourceRelationship: 10,
     wTitleSlugRelevance: 10,
+    capacityMode: "fixed",
+    excludeNonContextualFromLimit: true,
+    adaptiveTiers: DEFAULT_ADAPTIVE_TIERS_UI,
+    perPageOverridesText: "",
   });
+  const [dryRunReport, setDryRunReport] = useState(null);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [kwGenModalOpen, setKwGenModalOpen] = useState(false);
+  const [kwGenScope, setKwGenScope] = useState("missing_all");
+  const [kwGenCategoryIds, setKwGenCategoryIds] = useState([]);
+  const [kwGenCategoryLabel, setKwGenCategoryLabel] = useState("");
+  const [kwGenLoading, setKwGenLoading] = useState(false);
+  const [kwGenCommitBusy, setKwGenCommitBusy] = useState(false);
+  const [kwGenPreview, setKwGenPreview] = useState(null);
+  const [kwGenFilter, setKwGenFilter] = useState("all");
+  const [kwGenSearch, setKwGenSearch] = useState("");
+  const [kwGenAllowConflicts, setKwGenAllowConflicts] = useState(false);
+  const [kwGenCategories, setKwGenCategories] = useState([]);
 
   const orphanOppsScrollRef = useRef(null);
   const previewModalScrollRef = useRef(null);
@@ -915,6 +963,12 @@ export default function InternalLinksManager() {
         wIntentCompatibility: data.scoringConfig?.weights?.intentCompatibility ?? 20,
         wSourceRelationship: data.scoringConfig?.weights?.sourceRelationship ?? 10,
         wTitleSlugRelevance: data.scoringConfig?.weights?.titleSlugRelevance ?? 10,
+        capacityMode: data.capacityPolicy?.mode === "adaptive" ? "adaptive" : "fixed",
+        excludeNonContextualFromLimit: data.capacityPolicy?.excludeNonContextualFromLimit !== false,
+        adaptiveTiers: Array.isArray(data.capacityPolicy?.tiers) && data.capacityPolicy.tiers.length
+          ? data.capacityPolicy.tiers
+          : DEFAULT_ADAPTIVE_TIERS_UI,
+        perPageOverridesText: serializeOverridesToText(data.capacityPolicy?.perPageOverrides || {}),
       });
       if (data.orphanStats) setPageOrphanStats(data.orphanStats);
       if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
@@ -2698,6 +2752,13 @@ export default function InternalLinksManager() {
               titleSlugRelevance: Number(settingsForm.wTitleSlugRelevance),
             },
           },
+          capacityPolicy: {
+            mode: settingsForm.capacityMode === "adaptive" ? "adaptive" : "fixed",
+            fixedMaxLinks: Number(settingsForm.maxLinksPerPage),
+            excludeNonContextualFromLimit: Boolean(settingsForm.excludeNonContextualFromLimit),
+            tiers: settingsForm.adaptiveTiers,
+            perPageOverrides: parseOverridesFromText(settingsForm.perPageOverridesText),
+          },
         }),
       });
       setSettingsForm({
@@ -2713,14 +2774,134 @@ export default function InternalLinksManager() {
         wIntentCompatibility: saved.scoringConfig?.weights?.intentCompatibility ?? 20,
         wSourceRelationship: saved.scoringConfig?.weights?.sourceRelationship ?? 10,
         wTitleSlugRelevance: saved.scoringConfig?.weights?.titleSlugRelevance ?? 10,
+        capacityMode: saved.capacityPolicy?.mode === "adaptive" ? "adaptive" : "fixed",
+        excludeNonContextualFromLimit: saved.capacityPolicy?.excludeNonContextualFromLimit !== false,
+        adaptiveTiers: saved.capacityPolicy?.tiers || DEFAULT_ADAPTIVE_TIERS_UI,
+        perPageOverridesText: serializeOverridesToText(saved.capacityPolicy?.perPageOverrides || {}),
       });
-      notify("Linking settings saved.");
+      notify("Linking settings & capacity policy saved.");
       await loadDashboard();
       if (tab === "pages") await loadPages();
     } catch (reason) {
       notify(reason.message, true);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function runDryRunCapacityReport() {
+    setDryRunLoading(true);
+    try {
+      const report = await request(`${API}/settings`, {
+        method: "POST",
+        body: JSON.stringify({
+          capacityPolicy: {
+            mode: settingsForm.capacityMode === "adaptive" ? "adaptive" : "fixed",
+            fixedMaxLinks: Number(settingsForm.maxLinksPerPage),
+            excludeNonContextualFromLimit: Boolean(settingsForm.excludeNonContextualFromLimit),
+            tiers: settingsForm.adaptiveTiers,
+            perPageOverrides: parseOverridesFromText(settingsForm.perPageOverridesText),
+          },
+        }),
+      });
+      setDryRunReport(report);
+      notify(`Dry-run complete: ${report.adaptiveMode.pagesWithSpareCapacity}/${report.totalEditableSeoPages} pages gain spare capacity under Adaptive tiers (+${report.adaptiveMode.netAdditionalSpareSlots} slots).`);
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setDryRunLoading(false);
+    }
+  }
+
+  async function runKeywordGeneratorPreview(overrideScope = null, overrideCatIds = null) {
+    setKwGenLoading(true);
+    try {
+      const useScope = overrideScope || kwGenScope;
+      const useCats = overrideCatIds !== null ? overrideCatIds : kwGenCategoryIds;
+      const res = await request(`${API}/rules/generate`, {
+        method: "POST",
+        body: JSON.stringify({
+          mode: "preview",
+          scope: useScope,
+          categoryIds: useCats,
+          limit: 400,
+        }),
+      });
+      setKwGenPreview(res);
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setKwGenLoading(false);
+    }
+  }
+
+  async function openKeywordGeneratorModal({ scope = "missing_all", categoryIds = [], categoryName = "" } = {}) {
+    setKwGenScope(scope);
+    setKwGenCategoryIds(categoryIds);
+    setKwGenCategoryLabel(categoryName || "");
+    setKwGenPreview(null);
+    setKwGenFilter("all");
+    setKwGenSearch("");
+    setKwGenAllowConflicts(false);
+    setKwGenModalOpen(true);
+
+    if (!kwGenCategories.length) {
+      request(`${API}/topic-clusters?page=1&pageSize=1`)
+        .then((res) => { if (Array.isArray(res?.categories)) setKwGenCategories(res.categories); })
+        .catch(() => {});
+    }
+    await runKeywordGeneratorPreview(scope, categoryIds);
+  }
+
+  async function commitGeneratedRules() {
+    if (!kwGenPreview?.candidates?.length || kwGenCommitBusy) return;
+    const toCommit = kwGenPreview.candidates.filter(
+      (c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts))
+    );
+    if (!toCommit.length) {
+      notify("Select at least one valid generated keyword mapping first.", true);
+      return;
+    }
+    setKwGenCommitBusy(true);
+    try {
+      const res = await request(`${API}/rules/generate`, {
+        method: "POST",
+        body: JSON.stringify({
+          mode: "commit",
+          rows: toCommit,
+          allowConflicts: kwGenAllowConflicts,
+        }),
+      });
+      notify(`Activated ${res.insertedCount} keyword rule(s). Skipped: ${res.skippedCount}, Invalid: ${res.failedCount}.`);
+      setKwGenModalOpen(false);
+      await Promise.all([loadRules(), loadDashboard()]);
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setKwGenCommitBusy(false);
+    }
+  }
+
+  async function exportGeneratedRules(format = "xlsx") {
+    if (!kwGenPreview?.candidates?.length) return;
+    try {
+      const resp = await fetch(`${API}/rules/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "export", rows: kwGenPreview.candidates, format }),
+      });
+      if (!resp.ok) throw new Error("Failed to export generated rules.");
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `oracle-eye-generated-keyword-rules.${format === "csv" ? "csv" : "xlsx"}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      notify(err.message, true);
     }
   }
 
@@ -3382,6 +3563,14 @@ export default function InternalLinksManager() {
               description={`${rules.length} mappings · inactive mappings are excluded from suggestions`}
               action={
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    style={{ ...subtleButton, color: "#92400e", borderColor: "#fde68a", background: "#fffbeb" }}
+                    onClick={() => openKeywordGeneratorModal({ scope: "missing_all" })}
+                    disabled={busy}
+                  >
+                    <Sparkles size={14} />Auto Generate Missing Rules
+                  </button>
                   <button type="button" style={primaryButton} onClick={() => { pushNextHistoryRef.current = true; setImportError(""); setImportModalOpen(true); }} disabled={busy}>
                     <Upload size={14} />Import Excel / CSV
                   </button>
@@ -3911,6 +4100,7 @@ export default function InternalLinksManager() {
           onNotify={notify}
           onFindPageOpportunities={runOrphanOpportunityDiscovery}
           onOpenLinkDetails={openPageLinkDetails}
+          onOpenKeywordGenerator={openKeywordGeneratorModal}
           globalBusy={busy}
         />
       )}
@@ -4073,6 +4263,121 @@ export default function InternalLinksManager() {
                 </label>
               ))}
             </div>
+          </div>
+          <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid #e2e8f0" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 800, color: "#0f172a" }}>Content-Length Adaptive Internal Linking Policy</div>
+                <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
+                  Keep Fixed Limit active by default, review the Dry-Run Capacity Report first, then explicitly enable Adaptive tiers if ready. Existing links are never removed when a page exceeds its limit.
+                </div>
+              </div>
+              <button type="button" style={subtleButton} onClick={runDryRunCapacityReport} disabled={dryRunLoading || busy}>
+                {dryRunLoading ? <Loader2 size={14} className="adt-spin" /> : <Activity size={14} />}
+                {dryRunLoading ? "Running Dry-Run…" : "Preview Dry-Run Capacity Report"}
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 12, padding: 11, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 700, color: "#0f172a", cursor: "pointer" }}>
+                <input
+                  type="radio"
+                  name="capacityMode"
+                  checked={settingsForm.capacityMode !== "adaptive"}
+                  onChange={() => setSettingsForm({ ...settingsForm, capacityMode: "fixed" })}
+                />
+                Fixed Limit Mode ({settingsForm.maxLinksPerPage} links/page)
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 700, color: "#0f766e", cursor: "pointer" }}>
+                <input
+                  type="radio"
+                  name="capacityMode"
+                  checked={settingsForm.capacityMode === "adaptive"}
+                  onChange={() => setSettingsForm({ ...settingsForm, capacityMode: "adaptive" })}
+                />
+                Adaptive Word-Count Mode (Explicit opt-in)
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 650, color: "#334155", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settingsForm.excludeNonContextualFromLimit)}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, excludeNonContextualFromLimit: e.target.checked })}
+                />
+                Exclude nav, footer, CTA buttons &amp; non-contextual links from capacity
+              </label>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(145px,1fr))", gap: 8, marginBottom: 12 }}>
+              {(settingsForm.adaptiveTiers || DEFAULT_ADAPTIVE_TIERS_UI).map((tier, idx) => (
+                <label key={tier.label} style={{ color: "#475569", fontSize: 11, fontWeight: 700 }}>
+                  {tier.label}
+                  <input
+                    type="number"
+                    min="1"
+                    max="40"
+                    value={tier.limit}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setSettingsForm((curr) => ({
+                        ...curr,
+                        adaptiveTiers: (curr.adaptiveTiers || DEFAULT_ADAPTIVE_TIERS_UI).map((t, i) =>
+                          i === idx ? { ...t, limit: Number.isFinite(val) ? val : t.limit } : t
+                        ),
+                      }));
+                    }}
+                    style={{ ...inputStyle, marginTop: 4, minHeight: 34 }}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <label style={{ display: "block", color: "#475569", fontSize: 12, fontWeight: 700 }}>
+              Per-Page Manual Capacity Overrides <span style={{ fontWeight: 400 }}>(one per line: <code>/slug=limit</code>, e.g. <code>/best-retina-specialist-in-moradabad=15</code>)</span>
+              <textarea
+                rows={3}
+                value={settingsForm.perPageOverridesText}
+                onChange={(e) => setSettingsForm({ ...settingsForm, perPageOverridesText: e.target.value })}
+                placeholder="/best-retina-specialist-in-moradabad=15"
+                style={{ ...inputStyle, marginTop: 4, fontFamily: "monospace", fontSize: 11.5 }}
+              />
+            </label>
+
+            {dryRunReport && (
+              <div style={{ marginTop: 14, padding: 12, borderRadius: 9, border: "1px solid #99f6e4", background: "#f0fdfa", display: "grid", gap: 10 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 800, color: "#0f766e" }}>
+                  Dry-Run Capacity Report ({dryRunReport.totalEditableSeoPages} editable SEO pages · Avg {dryRunReport.averageWordCount} words · {dryRunReport.totalNonContextualExcluded} non-contextual link(s) excluded)
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 11.5 }}>
+                  <Pill color="amber">Fixed Mode: {dryRunReport.fixedMode.pagesWithSpareCapacity}/{dryRunReport.totalEditableSeoPages} pages spare ({dryRunReport.fixedMode.totalSpareSlots} slots)</Pill>
+                  <Pill color="green">Adaptive Mode: {dryRunReport.adaptiveMode.pagesWithSpareCapacity}/{dryRunReport.totalEditableSeoPages} pages spare ({dryRunReport.adaptiveMode.totalSpareSlots} slots, +{dryRunReport.adaptiveMode.netAdditionalSpareSlots} new slots)</Pill>
+                  <Pill color="gray">Over adaptive limit (untouched): {dryRunReport.adaptiveMode.pagesOverLimitUnchanged}</Pill>
+                </div>
+                <div style={{ overflowX: "auto", maxHeight: 220, border: "1px solid #cbd5e1", borderRadius: 7, background: "#fff" }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+                    <thead>
+                      <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
+                        <th style={{ padding: 7 }}>SEO Page</th>
+                        <th style={{ padding: 7 }}>Words</th>
+                        <th style={{ padding: 7 }}>Ctx Links</th>
+                        <th style={{ padding: 7 }}>Fixed Limit (Spare)</th>
+                        <th style={{ padding: 7 }}>Adaptive Limit (Spare)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(dryRunReport.pages || []).slice(0, 25).map((pg) => (
+                        <tr key={pg.id} style={{ borderTop: "1px solid #e2e8f0" }}>
+                          <td style={{ padding: 7 }}><code>{pg.path}</code></td>
+                          <td style={{ padding: 7 }}>{pg.wordCount}</td>
+                          <td style={{ padding: 7 }}>{pg.contextualLinks}{pg.nonContextualLinks ? ` (+${pg.nonContextualLinks} non-ctx)` : ""}</td>
+                          <td style={{ padding: 7 }}>{pg.fixedLimit} ({pg.fixedSpare})</td>
+                          <td style={{ padding: 7, fontWeight: 700, color: pg.adaptiveSpare > 0 ? "#15803d" : "#64748b" }}>{pg.adaptiveLimit} ({pg.adaptiveSpare}){pg.hasOverride ? " · Override" : ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
           <button type="submit" style={{ ...primaryButton, marginTop: 18 }} disabled={busy}><Check size={14} />Save settings</button>
         </form>
@@ -4850,6 +5155,259 @@ export default function InternalLinksManager() {
                     {importBusy
                       ? `Importing ${importPreview.rows.filter((r) => r.approved && (r.status === "valid" || (r.status === "conflict" && importAllowConflicts))).length} mappings…`
                       : "Import Approved Mappings"}
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+      {kwGenModalOpen && (
+        <div role="dialog" aria-modal="true" aria-label="Auto Generate Missing Keyword Rules" onClick={() => { if (!kwGenCommitBusy) setKwGenModalOpen(false); }} style={{ position: "fixed", inset: 0, zIndex: 1250, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <section onClick={(e) => e.stopPropagation()} style={{ ...cardStyle, width: "min(1100px, 100%)", maxHeight: "92vh", overflow: "auto", padding: 20 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 12, marginBottom: 14 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, color: "#0f172a" }}>
+                  Auto-Generate Missing Keyword Rules {kwGenCategoryLabel ? `— ${kwGenCategoryLabel}` : ""}
+                </h2>
+                <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: 12.5 }}>
+                  Generates specific, collision-checked keyword candidates from existing page titles, slugs, headings, and topic clusters. Existing manual rules are never overwritten.
+                </p>
+              </div>
+              <button type="button" onClick={() => { if (!kwGenCommitBusy) setKwGenModalOpen(false); }} style={{ ...subtleButton, padding: 7 }} aria-label="Close keyword generator"><X size={16} /></button>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: 12, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0", marginBottom: 12 }}>
+              <select
+                value={kwGenScope}
+                onChange={(e) => setKwGenScope(e.target.value)}
+                style={{ ...inputStyle, width: "auto", minWidth: 210 }}
+              >
+                <option value="missing_all">All destinations missing rules</option>
+                <option value="orphans">Orphan pages missing rules</option>
+                <option value="category">Selected medical category</option>
+              </select>
+              {kwGenScope === "category" && (
+                <select
+                  value={kwGenCategoryIds[0] || ""}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setKwGenCategoryIds(id ? [id] : []);
+                    setKwGenCategoryLabel(kwGenCategories.find((c) => c.id === id)?.name || "");
+                  }}
+                  style={{ ...inputStyle, width: "auto", minWidth: 190 }}
+                >
+                  <option value="">All / Pick category…</option>
+                  {kwGenCategories.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name} ({c.missingKeywordRules ?? c.totalPublishedPages} missing)</option>
+                  ))}
+                </select>
+              )}
+              <button type="button" style={primaryButton} disabled={kwGenLoading} onClick={() => runKeywordGeneratorPreview()}>
+                {kwGenLoading ? <Loader2 size={14} className="adt-spin" /> : <Sparkles size={14} />}
+                {kwGenLoading ? "Generating…" : "Refresh Preview"}
+              </button>
+              {kwGenPreview?.candidates?.length > 0 && (
+                <button type="button" style={subtleButton} onClick={() => exportGeneratedRules("xlsx")}>
+                  <Download size={14} />Export Queue (.xlsx)
+                </button>
+              )}
+            </div>
+
+            {kwGenLoading && !kwGenPreview && (
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b", fontSize: 13 }}>
+                <Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Analyzing destinations and checking keyword collisions…
+              </div>
+            )}
+
+            {kwGenPreview && (
+              <>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                  <Pill color="gray">Checked: {kwGenPreview.targetsChecked}</Pill>
+                  <Pill color="gray">Candidates: {kwGenPreview.counts?.total ?? 0}</Pill>
+                  <Pill color="green">Valid: {kwGenPreview.counts?.valid ?? 0}</Pill>
+                  <Pill color="amber">Collisions: {kwGenPreview.counts?.conflict ?? 0}</Pill>
+                  <Pill color="gray">Duplicates: {kwGenPreview.counts?.duplicate ?? 0}</Pill>
+                  <Pill color="red">Skipped: {kwGenPreview.counts?.skipped ?? 0}</Pill>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <input
+                      value={kwGenSearch}
+                      onChange={(e) => setKwGenSearch(e.target.value)}
+                      placeholder="Filter generated keywords or URLs…"
+                      style={{ ...inputStyle, width: 220 }}
+                    />
+                    <select value={kwGenFilter} onChange={(e) => setKwGenFilter(e.target.value)} style={{ ...inputStyle, width: "auto" }}>
+                      <option value="all">All statuses</option>
+                      <option value="valid">Valid only</option>
+                      <option value="conflict">Collisions</option>
+                      <option value="duplicate">Duplicates</option>
+                    </select>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "#475569" }}>
+                      <input type="checkbox" checked={kwGenAllowConflicts} onChange={(e) => setKwGenAllowConflicts(e.target.checked)} />
+                      Include collisions
+                    </label>
+                    <button
+                      type="button"
+                      style={subtleButton}
+                      onClick={() =>
+                        setKwGenPreview((curr) => ({
+                          ...curr,
+                          candidates: curr.candidates.map((c) => ({ ...c, approved: c.status === "valid" })),
+                        }))
+                      }
+                    >
+                      Select All Valid
+                    </button>
+                    <button
+                      type="button"
+                      style={subtleButton}
+                      onClick={() =>
+                        setKwGenPreview((curr) => ({
+                          ...curr,
+                          candidates: curr.candidates.map((c) => ({ ...c, approved: false })),
+                        }))
+                      }
+                    >
+                      Deselect All
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ maxHeight: 370, overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 9 }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 920 }}>
+                    <thead>
+                      <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
+                        <th style={{ padding: 8, width: 32 }}>Pick</th>
+                        <th style={{ padding: 8 }}>Keyword (Editable)</th>
+                        <th style={{ padding: 8 }}>Anchor Variations (Editable)</th>
+                        <th style={{ padding: 8 }}>Type</th>
+                        <th style={{ padding: 8 }}>Destination &amp; Cluster</th>
+                        <th style={{ padding: 8 }}>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(kwGenPreview.candidates || [])
+                        .filter((c) => {
+                          if (kwGenFilter !== "all" && c.status !== kwGenFilter) return false;
+                          if (kwGenSearch.trim()) {
+                            const hay = `${c.keyword} ${c.anchorVariationsRaw} ${c.destinationTitle} ${c.destinationPath} ${c.topicClusterName}`.toLowerCase();
+                            if (!hay.includes(kwGenSearch.trim().toLowerCase())) return false;
+                          }
+                          return true;
+                        })
+                        .map((row) => {
+                          const selectable = row.status === "valid" || (row.status === "conflict" && kwGenAllowConflicts);
+                          return (
+                            <tr key={`${row.rowNumber}-${row.destinationPath}`} style={{ borderTop: "1px solid #e2e8f0" }}>
+                              <td style={{ padding: 8 }}>
+                                <input
+                                  type="checkbox"
+                                  disabled={!selectable || kwGenCommitBusy}
+                                  checked={Boolean(row.approved && selectable)}
+                                  onChange={(e) =>
+                                    setKwGenPreview((curr) => ({
+                                      ...curr,
+                                      candidates: curr.candidates.map((item) =>
+                                        item.rowNumber === row.rowNumber ? { ...item, approved: e.target.checked } : item
+                                      ),
+                                    }))
+                                  }
+                                />
+                              </td>
+                              <td style={{ padding: 8 }}>
+                                <input
+                                  value={row.keyword}
+                                  disabled={kwGenCommitBusy}
+                                  onChange={(e) =>
+                                    setKwGenPreview((curr) => ({
+                                      ...curr,
+                                      candidates: curr.candidates.map((item) =>
+                                        item.rowNumber === row.rowNumber ? { ...item, keyword: e.target.value } : item
+                                      ),
+                                    }))
+                                  }
+                                  style={{ ...inputStyle, minHeight: 32, padding: "5px 8px", fontSize: 12 }}
+                                />
+                              </td>
+                              <td style={{ padding: 8 }}>
+                                <input
+                                  value={row.anchorVariationsRaw}
+                                  disabled={kwGenCommitBusy}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    const arr = raw.split(",").map((s) => s.trim()).filter(Boolean);
+                                    setKwGenPreview((curr) => ({
+                                      ...curr,
+                                      candidates: curr.candidates.map((item) =>
+                                        item.rowNumber === row.rowNumber
+                                          ? { ...item, anchorVariationsRaw: raw, anchorVariations: arr }
+                                          : item
+                                      ),
+                                    }));
+                                  }}
+                                  style={{ ...inputStyle, minHeight: 32, padding: "5px 8px", fontSize: 11.5 }}
+                                />
+                              </td>
+                              <td style={{ padding: 8 }}>
+                                <select
+                                  value={row.category}
+                                  disabled={kwGenCommitBusy}
+                                  onChange={(e) =>
+                                    setKwGenPreview((curr) => ({
+                                      ...curr,
+                                      candidates: curr.candidates.map((item) =>
+                                        item.rowNumber === row.rowNumber ? { ...item, category: e.target.value } : item
+                                      ),
+                                    }))
+                                  }
+                                  style={{ ...inputStyle, minHeight: 32, padding: "4px 6px", width: 105, fontSize: 11.5 }}
+                                >
+                                  <option value="category">category</option>
+                                  <option value="service">service</option>
+                                  <option value="location">location</option>
+                                </select>
+                              </td>
+                              <td style={{ padding: 8 }}>
+                                <div style={{ fontWeight: 700, color: "#0f172a" }}>{row.destinationTitle}</div>
+                                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", marginTop: 2 }}>
+                                  <code style={{ fontSize: 11, color: "#0f766e" }}>{row.destinationPath}</code>
+                                  <Pill color="teal">{row.topicClusterName}</Pill>
+                                  {row.isOrphan && <Pill color="red">Orphan</Pill>}
+                                </div>
+                              </td>
+                              <td style={{ padding: 8 }}>
+                                <Pill color={row.status === "valid" ? "green" : row.status === "conflict" ? "amber" : "gray"}>{row.status}</Pill>
+                                {row.warnings?.map((w, idx) => (
+                                  <div key={idx} style={{ marginTop: 3, fontSize: 10.5, color: "#92400e" }}>{w}</div>
+                                ))}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+                  <button type="button" style={subtleButton} disabled={kwGenCommitBusy} onClick={() => setKwGenModalOpen(false)}>Cancel</button>
+                  <button
+                    type="button"
+                    style={primaryButton}
+                    disabled={
+                      kwGenCommitBusy ||
+                      !kwGenPreview.candidates?.some((c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts)))
+                    }
+                    onClick={commitGeneratedRules}
+                  >
+                    {kwGenCommitBusy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}
+                    {kwGenCommitBusy
+                      ? "Saving…"
+                      : `Activate Selected (${kwGenPreview.candidates.filter((c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts))).length})`}
                   </button>
                 </div>
               </>

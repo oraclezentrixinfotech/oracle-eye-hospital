@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
-import { getInternalLinkSettings } from "@/lib/internalLinkingService";
+import { CAPACITY_POLICY_SETTING_KEY, getCapacityPolicy, getInternalLinkSettings } from "@/lib/internalLinkingService";
 import { canonicalTarget } from "@/lib/internalLinkingCore.mjs";
 import { DEFAULT_SCORING_CONFIG } from "@/lib/internalLinkingRelevance.mjs";
 import { SITE_URL } from "@/lib/siteUrl";
@@ -70,6 +70,7 @@ export async function GET() {
               "internal_linking_orphan_thresholds",
               "internal_linking_orphan_snapshot",
               "internal_linking_scoring_config",
+              CAPACITY_POLICY_SETTING_KEY,
             ],
           },
         },
@@ -244,6 +245,7 @@ export async function GET() {
       orphanStats,
       orphanThresholds,
       scoringConfig,
+      capacityPolicy: await getCapacityPolicy(prisma, settings),
       scanCoverage,
       settings,
       scans: latestScans,

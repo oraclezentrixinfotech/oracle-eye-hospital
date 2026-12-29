@@ -7,17 +7,22 @@ import {
   canonicalTarget,
   extractPageScanSnapshot,
   findBestReverseMatchInSnapshot,
+  findPhraseInHtml,
   normalizeInternalPath,
   phrasesForDestination,
+  resolvePageLinkCapacity,
   transformHtmlWithLink,
 } from "@/lib/internalLinkingCore.mjs";
 import {
+  buildDestinationTopicProfile,
+  buildValidatedDestinationPhrases,
   DEFAULT_SCORING_CONFIG,
   evaluateSuggestionRelevance,
   stripHtmlToText,
 } from "@/lib/internalLinkingRelevance.mjs";
 import {
   evaluateSuggestionRowsAuthoritative,
+  getCapacityPolicy,
   getInternalLinkSettings,
   getScoringConfig,
 } from "@/lib/internalLinkingService";
@@ -232,28 +237,44 @@ function pickDefaultPillarForCategory(categoryId, categoryPages, existingPillarP
 export async function buildClassifiedDirectory({ withContentSignals = false } = {}) {
   // Stage DB work in bounded steps instead of 14 parallel queries so remote/pooled Postgres connections don't drop (P1017)
   const dir = await withDbRetry(() => buildSitewideLinkDirectory());
-  const [store, settings, scoringConfig] = await withDbRetry(() =>
-    Promise.all([getTopicClustersStore(), getInternalLinkSettings(), getScoringConfig()])
+  const [store, settings, scoringConfig, capacityPolicy] = await withDbRetry(() =>
+    Promise.all([getTopicClustersStore(), getInternalLinkSettings(), getScoringConfig(), getCapacityPolicy()])
   );
-  const rawQueueRows = await withDbRetry(() =>
-    prisma.internalLinkSuggestion.findMany({
-      where: { status: { in: ["pending", "needs_review", "invalid", "stale", "rejected", "applied"] } },
-      include: {
-        sourcePage: { select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true } },
-        targetPage: { select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true, canonicalUrl: true } },
-        destination: {
-          select: {
-            id: true, path: true, slug: true, title: true, canonicalUrl: true, keywords: true,
-            category: true, sourceType: true, seoPageId: true, isEligible: true, isPublished: true,
-            isIndexable: true, validationStatus: true, httpStatus: true,
+  const [rawQueueRows, activeRuleGroups] = await withDbRetry(() =>
+    Promise.all([
+      prisma.internalLinkSuggestion.findMany({
+        where: { status: { in: ["pending", "needs_review", "invalid", "stale", "rejected", "applied"] } },
+        include: {
+          sourcePage: { select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true } },
+          targetPage: { select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true, canonicalUrl: true } },
+          destination: {
+            select: {
+              id: true, path: true, slug: true, title: true, canonicalUrl: true, keywords: true,
+              category: true, sourceType: true, seoPageId: true, isEligible: true, isPublished: true,
+              isIndexable: true, validationStatus: true, httpStatus: true,
+            },
           },
         },
-      },
-    })
+      }),
+      prisma.internalLinkRule.findMany({
+        where: { active: true },
+        select: { id: true, destinationId: true, targetPageId: true },
+      }),
+    ])
   );
+  const destRuleCount = new Map();
+  const seoRuleCount = new Map();
+  for (const r of activeRuleGroups) {
+    if (r.destinationId) destRuleCount.set(r.destinationId, (destRuleCount.get(r.destinationId) || 0) + 1);
+    if (r.targetPageId) seoRuleCount.set(r.targetPageId, (seoRuleCount.get(r.targetPageId) || 0) + 1);
+  }
   const signalsByPath = withContentSignals ? await withDbRetry(() => loadPageContentSignals()) : new Map();
 
-  const { evaluatedRows } = await evaluateSuggestionRowsAuthoritative(rawQueueRows, { settings, scoringConfig });
+  const { evaluatedRows } = await evaluateSuggestionRowsAuthoritative(rawQueueRows, {
+    settings,
+    scoringConfig,
+    capacityPolicy,
+  });
 
   const oppStatsByPath = new Map();
   for (const entry of evaluatedRows) {
@@ -326,8 +347,14 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
     else if (page.inboundLinks === 0) recommendedAction = "Content gap — add internal link paragraph or blog";
     else if (page.inboundLinks <= dir.thresholds.lowIncomingMax) recommendedAction = "Low links — add supporting cluster links";
 
+    const ruleCountForPage =
+      (page.destinationId ? destRuleCount.get(page.destinationId) || 0 : 0) +
+      (page.seoPageId && !page.destinationId ? seoRuleCount.get(page.seoPageId) || 0 : 0);
+
     const enriched = {
       ...page,
+      activeRuleCount: ruleCountForPage,
+      hasKeywordRule: ruleCountForPage > 0,
       primaryCategory: classification.primaryCategory || null,
       primaryCategoryName: classification.primaryCategory
         ? categoryById.get(classification.primaryCategory)?.name || classification.primaryCategory
@@ -385,6 +412,8 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
     let resolvedOrphans = 0;
     let contentGaps = 0;
     let linkedCount = 0;
+    let missingKeywordRules = 0;
+    let orphansMissingKeywordRules = 0;
 
     for (const m of members) {
       if (pillarPath && m.path === pillarPath) {
@@ -400,6 +429,10 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
         if (m.outboundLinks !== null) totalOutgoing += m.outboundLinks;
         availableOpps += m.validOpportunitiesCount;
         blockedOpps += m.blockedOpportunitiesCount;
+        if (!m.hasKeywordRule) {
+          missingKeywordRules += 1;
+          if (m.inboundLinks === 0) orphansMissingKeywordRules += 1;
+        }
 
         if (m.inboundLinks === 0) {
           contextualOrphans += 1;
@@ -436,6 +469,9 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
       availableOpportunities: availableOpps,
       blockedOpportunities: blockedOpps,
       resolvedOrphanPages: resolvedOrphans,
+      missingKeywordRules,
+      orphansMissingKeywordRules,
+      destinationsWithRules: Math.max(0, totalEligible - missingKeywordRules),
       contentGaps,
       completionPercent,
       roleBreakdown: {
@@ -453,6 +489,7 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
     store,
     settings,
     scoringConfig,
+    capacityPolicy,
     classifiedPages,
     uncategorizedPages,
     pagesByCategoryId,
@@ -518,23 +555,35 @@ export async function runAutomaticTopicClassification({ overwriteManual = false 
  */
 export async function buildClusterAndCoverageDiagnostics(classifiedCtx) {
   const ctx = classifiedCtx || (await buildClassifiedDirectory({ withContentSignals: false }));
-  const { dir, settings, classifiedPages, oppStatsByPath } = ctx;
-  const maxLinksPerPage = Math.max(1, Number(settings?.maxLinksPerPage ?? 5));
+  const { dir, settings, scoringConfig, capacityPolicy, classifiedPages, oppStatsByPath, evaluatedSuggestionRows } = ctx;
+  const fixedPolicy = { ...capacityPolicy, mode: "fixed" };
+  const adaptivePolicy = { ...capacityPolicy, mode: "adaptive" };
 
-  const [crawlCache, seoSources, ruleCountByDest] = await Promise.all([
+  const [crawlCache, seoSources, activeRules] = await Promise.all([
     getPublicCrawlCache(),
     prisma.seoPage.findMany({
       where: { status: "published", noindex: false },
-      select: { id: true, slug: true, h1Title: true, sections: true, faqs: true },
+      select: { id: true, slug: true, status: true, noindex: true, canonicalUrl: true, h1Title: true, keywords: true, sections: true, faqs: true },
     }),
-    prisma.internalLinkRule.groupBy({
-      by: ["destinationId"],
-      where: { active: true, destinationId: { not: null } },
-      _count: { id: true },
+    prisma.internalLinkRule.findMany({
+      where: { active: true },
+      select: { id: true, keyword: true, anchorVariations: true, category: true, destinationId: true, targetPageId: true, active: true },
     }),
   ]);
 
-  const ruleCountMap = new Map(ruleCountByDest.map((r) => [r.destinationId, r._count?.id ?? 0]));
+  const rulesByDestId = new Map();
+  const rulesBySeoId = new Map();
+  for (const r of activeRules) {
+    if (r.destinationId) {
+      if (!rulesByDestId.has(r.destinationId)) rulesByDestId.set(r.destinationId, []);
+      rulesByDestId.get(r.destinationId).push(r);
+    }
+    if (r.targetPageId) {
+      if (!rulesBySeoId.has(r.targetPageId)) rulesBySeoId.set(r.targetPageId, []);
+      rulesBySeoId.get(r.targetPageId).push(r);
+    }
+  }
+
   const crawlRecords = Object.values(crawlCache?.crawledPages || {});
   const failedCrawls = crawlRecords
     .filter((r) => r && r.status === "failed")
@@ -548,9 +597,13 @@ export async function buildClusterAndCoverageDiagnostics(classifiedCtx) {
     .map((e) => ({
       path: e.path,
       title: e.title,
+      seoPageId: e.seoPageId ?? null,
+      inSitemap: Boolean(e.inSitemap),
+      isPublished: Boolean(e.isPublished),
       isIndexable: e.isIndexable,
       validationStatus: e.validationStatus,
       httpStatus: e.httpStatus,
+      inboundLinks: e.inboundLinks ?? 0,
       conflictWarning: e.conflictWarning,
     }));
 
@@ -569,59 +622,303 @@ export async function buildClusterAndCoverageDiagnostics(classifiedCtx) {
     .slice(0, 40)
     .map((e) => ({ path: e.path, title: e.title, conflict: e.conflictWarning }));
 
-  const editableSeoBreakdown = seoSources.map((src) => {
-    const snap = extractPageScanSnapshot(src, SITE_URL);
-    return {
+  // Build reported URL inspection list (explicitly covers reported URLs + any broken 404 or excluded published routes)
+  const inspectPaths = [
+    "/best-eye-hospital-in-moradabad",
+    "/why-getting-a-second-opinion-matters-before-major-surgery",
+    ...ineligiblePublishedPages.map((p) => p.path),
+  ];
+  const seenInspect = new Set();
+  const seoBySlugLower = new Map(seoSources.map((s) => [stripTrailingSlashes(`/${s.slug}`), s]));
+  const allSeoRowsBySlug = await prisma.seoPage.findMany({
+    where: {
+      slug: {
+        in: ["best-eye-hospital-in-moradabad", "why-getting-a-second-opinion-matters-before-major-surgery"],
+      },
+    },
+    select: { id: true, slug: true, status: true, noindex: true, canonicalUrl: true },
+  });
+  const specialSeoMap = new Map(allSeoRowsBySlug.map((s) => [stripTrailingSlashes(`/${s.slug}`), s]));
+
+  const reportedUrlChecks = [];
+  for (const rawPath of inspectPaths) {
+    const p = stripTrailingSlashes(rawPath);
+    if (seenInspect.has(p) || reportedUrlChecks.length >= 25) continue;
+    seenInspect.add(p);
+    const entry = dir.pageByPath.get(p) || null;
+    const seoRow = specialSeoMap.get(p) || seoBySlugLower.get(p) || null;
+    const crawlRec = crawlCache?.crawledPages?.[p] || null;
+    const inLinks = entry?.inboundLinks ?? 0;
+
+    let recommendation = "Healthy & eligible for scanning and linking.";
+    if (!entry) {
+      recommendation = "URL not found in destination registry; run Sync Sitemap to refresh status.";
+    } else if (entry.httpStatus === 404 || entry.validationStatus === "broken") {
+      recommendation = seoRow
+        ? `Page returns HTTP 404 externally while DB SeoPage #${seoRow.id} has status "${seoRow.status}". Restore/deploy this route on production if intended, or unpublish/remove from sitemap and add a manual 301 redirect in Next config.`
+        : "Page returns HTTP 404 and has no DB backing. Remove from custom sitemap or configure a manual 301 redirect to a relevant category pillar.";
+    } else if (!entry.isEligible) {
+      recommendation = `Excluded (${entry.validationStatus}${entry.conflictWarning ? ` — ${entry.conflictWarning}` : ""}). Resolve indexability or canonical settings before linking.`;
+    } else if (!entry.sourceWasScanned) {
+      recommendation = "Verified & eligible; run Crawl Production HTML to extract outgoing links if this is a static/production route.";
+    }
+
+    reportedUrlChecks.push({
+      path: p,
+      existsInRegistry: Boolean(entry),
+      title: entry?.title || p,
+      sourceType: entry?.sourceType || null,
+      dbSeoPageId: seoRow?.id ?? entry?.seoPageId ?? null,
+      dbStatus: seoRow?.status || (entry?.seoPageId ? entry.status : "not_in_seo_table"),
+      dbNoindex: seoRow ? Boolean(seoRow.noindex) : null,
+      inSitemap: Boolean(entry?.inSitemap),
+      isPublished: Boolean(entry?.isPublished),
+      isIndexable: Boolean(entry?.isIndexable),
+      isEligible: Boolean(entry?.isEligible),
+      sourceWasScanned: Boolean(entry?.sourceWasScanned),
+      validationStatus: entry?.validationStatus || "missing",
+      httpStatus: crawlRec?.httpStatus ?? entry?.httpStatus ?? null,
+      inboundLinks: inLinks,
+      outboundLinks: entry?.outboundLinks ?? null,
+      recommendation,
+    });
+  }
+
+  // Precompute per-source snapshots + fixed/adaptive/active capacities & plain lowercase prose once
+  const editableSeoBreakdown = [];
+  const indexedSources = [];
+  let fixedWithSpare = 0;
+  let fixedExhausted = 0;
+  let adaptiveWithSpare = 0;
+  let adaptiveExhausted = 0;
+  let totalFixedSpareSlots = 0;
+  let totalAdaptiveSpareSlots = 0;
+  let totalContextualLinks = 0;
+  let totalNonContextualExcluded = 0;
+
+  for (const src of seoSources) {
+    const snap = extractPageScanSnapshot(src, SITE_URL, {
+      excludeNonContextualFromLimit: capacityPolicy?.excludeNonContextualFromLimit !== false,
+    });
+    const fixedCap = resolvePageLinkCapacity(src, fixedPolicy, snap);
+    const adaptiveCap = resolvePageLinkCapacity(src, adaptivePolicy, snap);
+    const activeCap = resolvePageLinkCapacity(src, capacityPolicy, snap);
+
+    const fixedSpare = Math.max(0, fixedCap.maxLinks - snap.currentInternalCount);
+    const adaptiveSpare = Math.max(0, adaptiveCap.maxLinks - snap.currentInternalCount);
+    const activeSpare = Math.max(0, activeCap.maxLinks - snap.currentInternalCount);
+
+    if (fixedSpare > 0) fixedWithSpare += 1;
+    else fixedExhausted += 1;
+    if (adaptiveSpare > 0) adaptiveWithSpare += 1;
+    else adaptiveExhausted += 1;
+
+    totalFixedSpareSlots += fixedSpare;
+    totalAdaptiveSpareSlots += adaptiveSpare;
+    totalContextualLinks += snap.currentInternalCount;
+    totalNonContextualExcluded += snap.nonContextualCount;
+
+    const srcPath = stripTrailingSlashes(`/${src.slug}`);
+    const clusterMeta = classifiedPages.find((cp) => cp.path === srcPath);
+    const proseLower = snap.blockSnapshots.map((b) => String(b.paragraphText || "").toLowerCase()).join(" \n ");
+    const allAnchorTextLower = snap.anchors.map((a) => String(a.anchorText || "").toLowerCase()).join(" \n ");
+
+    editableSeoBreakdown.push({
       id: src.id,
       slug: src.slug,
       h1Title: src.h1Title,
+      wordCount: snap.wordCount,
       currentLinks: snap.currentInternalCount,
-      maxLinksPerPage,
-      overLimit: snap.currentInternalCount >= maxLinksPerPage,
-    };
-  });
+      nonContextualExcluded: snap.nonContextualCount,
+      maxLinksPerPage: activeCap.maxLinks,
+      fixedLimit: fixedCap.maxLinks,
+      adaptiveLimit: adaptiveCap.maxLinks,
+      adaptiveSpare,
+      activeSpare,
+      overLimit: activeSpare === 0,
+    });
 
-  // Per-category rejection & zero-opportunity diagnostics
+    if (canonicalTarget(src, SITE_URL)) {
+      indexedSources.push({
+        src,
+        path: srcPath,
+        primaryCategory: clusterMeta?.primaryCategory || null,
+        snap,
+        activeCap,
+        activeSpare,
+        proseLower,
+        allAnchorTextLower,
+      });
+    }
+  }
+
+  const globalSourcesWithSpare = indexedSources.filter((s) => s.activeSpare > 0);
+  const globalSourcesAtLimit = indexedSources.filter((s) => s.activeSpare === 0);
+
+  // Also index stored rejected combos by destination path
+  const rejectedCountByDestPath = new Map();
+  for (const entry of evaluatedSuggestionRows || []) {
+    if (entry.row?.status !== "rejected") continue;
+    const tp = stripTrailingSlashes(
+      entry.row.destination?.path || (entry.row.targetPage?.slug ? `/${entry.row.targetPage.slug}` : "")
+    );
+    if (tp) rejectedCountByDestPath.set(tp, (rejectedCountByDestPath.get(tp) || 0) + 1);
+  }
+
+  // Per-category 3-level diagnostics (Source-level / Destination-level / Candidate-level)
   const categoryDiagnostics = [];
   for (const cat of ctx.store.categories) {
     const members = ctx.pagesByCategoryId.get(cat.id) || [];
-    let linkLimitReached = 0;
-    let alreadyLinked = 0;
-    let rejectedDuplicates = 0;
-    let missingKeywordMappings = 0;
-    let insufficientRelevance = 0;
-    let missingSourceParagraphs = 0;
-    let validOpportunities = 0;
+
+    // Source-level
     let editableSeoSourcesInCat = 0;
-    let editableSeoOverLimitInCat = 0;
+    let editableSeoWithSpareCapacity = 0;
+    let editableSeoAtLimit = 0;
+    const breakdownById = new Map(editableSeoBreakdown.map((b) => [b.id, b]));
+    for (const m of members) {
+      if (m.seoPageId && breakdownById.has(m.seoPageId)) {
+        const sMeta = breakdownById.get(m.seoPageId);
+        editableSeoSourcesInCat += 1;
+        if (sMeta.overLimit) editableSeoAtLimit += 1;
+        else editableSeoWithSpareCapacity += 1;
+      }
+    }
+
+    // Destination-level
+    let eligibleDestinationsInCat = 0;
+    let missingKeywordRules = 0;
+    let orphansMissingKeywordRules = 0;
+    let noEligibleSourcePages = 0;
+    let noMatchingAnchorOccurrences = 0;
+    let actualMissingRelevantParagraphs = 0;
+    let canonicalConflicts = 0;
+
+    // Candidate-level
+    let validOpportunities = 0;
+    let sourceCapacityExhausted = 0;
+    let existingHyperlinks = 0;
+    let existingDestinationLinks = 0;
+    let previouslyRejectedCombinations = 0;
+    let lowRelevance = 0;
+    let topicMismatch = 0;
 
     for (const m of members) {
-      if (m.seoPageId) {
-        const srcMeta = editableSeoBreakdown.find((s) => s.id === m.seoPageId);
-        if (srcMeta) {
-          editableSeoSourcesInCat += 1;
-          if (srcMeta.overLimit) editableSeoOverLimitInCat += 1;
-        }
-      }
       if (!m.isPublished || !m.isEligible) continue;
+      eligibleDestinationsInCat += 1;
+      if (m.conflictWarning) canonicalConflicts += 1;
+
+      const destRules = [
+        ...(m.destinationId ? rulesByDestId.get(m.destinationId) || [] : []),
+        ...(m.seoPageId ? rulesBySeoId.get(m.seoPageId) || [] : []),
+      ];
+      const hasRules = destRules.length > 0;
+      if (!hasRules) {
+        missingKeywordRules += 1;
+        if (m.inboundLinks === 0) orphansMissingKeywordRules += 1;
+      }
 
       const opp = oppStatsByPath.get(m.path);
       validOpportunities += (opp?.valid || 0) + (opp?.manualReview || 0);
-      rejectedDuplicates += opp?.rejected || 0;
+      const rejectedInDest = rejectedCountByDestPath.get(m.path) || 0;
+      previouslyRejectedCombinations += rejectedInDest;
 
+      // Collect candidate-level reasons from stored suggestion queue
       for (const entry of opp?.rows || []) {
-        const reason = String(entry.authoritative?.blockingReason || entry.authoritative?.rejectionReason || "").toLowerCase();
         if (entry.row.status === "rejected" || entry.row.status === "applied" || entry.authoritative?.canApprove) continue;
-        if (/maximum internal links/.test(reason)) linkLimitReached += 1;
-        else if (/already linked|double-linked/.test(reason)) alreadyLinked += 1;
-        else if (/mismatch|generic|below minimum|specialized|insufficient contextual/.test(reason)) insufficientRelevance += 1;
-        else missingSourceParagraphs += 1;
+        const reason = String(entry.authoritative?.blockingReason || entry.authoritative?.rejectionReason || "").toLowerCase();
+        if (/maximum internal links/.test(reason)) sourceCapacityExhausted += 1;
+        else if (/double-linked|already linked inside an existing hyperlink/.test(reason)) existingHyperlinks += 1;
+        else if (/already linked on the source page/.test(reason)) existingDestinationLinks += 1;
+        else if (/topic mismatch/.test(reason)) topicMismatch += 1;
+        else lowRelevance += 1;
       }
 
-      const activeRulesForDest = m.destinationId ? (ruleCountMap.get(m.destinationId) || 0) : 0;
-      if (m.inboundLinks === 0 && activeRulesForDest === 0) missingKeywordMappings += 1;
-      if (m.inboundLinks === 0 && (!opp || (opp.valid + opp.manualReview + opp.blocked) === 0)) {
-        missingSourceParagraphs += 1;
+      // Live non-mutating probe across sources for destinations needing links (or all without pending opps)
+      if (m.inboundLinks === 0 && (!opp || opp.valid + opp.manualReview === 0)) {
+        const phrases = buildValidatedDestinationPhrases(m, destRules, { includeSynonyms: true });
+        if (!phrases.length) {
+          if (globalSourcesWithSpare.length === 0 && indexedSources.length > 0) noEligibleSourcePages += 1;
+          else actualMissingRelevantParagraphs += 1;
+          continue;
+        }
+
+        const lowerPhrases = phrases.map((p) => p.phrase.toLowerCase());
+        const cleanSlug = String(m.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
+
+        let matchedOnCapacitySource = 0;
+        let matchedOnExhaustedSource = 0;
+        let alreadyLinkedDestCount = 0;
+        let alreadyAnchoredCount = 0;
+        let contextualValidFound = false;
+
+        for (const sEntry of indexedSources) {
+          if (m.seoPageId && sEntry.src.id === m.seoPageId) continue;
+          if (sEntry.path === m.path) continue;
+
+          const hasPhraseInProse = lowerPhrases.some((ph) => sEntry.proseLower.includes(ph));
+          const hasPhraseInAnchor = !hasPhraseInProse && lowerPhrases.some((ph) => sEntry.allAnchorTextLower.includes(ph));
+
+          if (!hasPhraseInProse) {
+            if (hasPhraseInAnchor) alreadyAnchoredCount += 1;
+            continue;
+          }
+
+          const hasDestLink =
+            sEntry.snap.existingInternalPaths.has(m.path) ||
+            (cleanSlug &&
+              (sEntry.snap.existingInternalPaths.has(`/${cleanSlug}`) ||
+                sEntry.snap.existingInternalPaths.has(`/services/${cleanSlug}`)));
+          if (hasDestLink) {
+            alreadyLinkedDestCount += 1;
+            continue;
+          }
+
+          if (sEntry.activeSpare === 0) {
+            matchedOnExhaustedSource += 1;
+            continue;
+          }
+
+          matchedOnCapacitySource += 1;
+          // Evaluate top matched block relevance cleanly to separate topic mismatch / low relevance vs genuine match
+          for (const blk of sEntry.snap.blockSnapshots) {
+            const blkLower = blk.paragraphText.toLowerCase();
+            const hitIdx = lowerPhrases.findIndex((ph) => blkLower.includes(ph));
+            if (hitIdx < 0) continue;
+            const phraseEntry = phrases[hitIdx];
+            const evalRes = evaluateSuggestionRelevance({
+              source: sEntry.src,
+              destination: m,
+              anchorPhrase: phraseEntry.phrase,
+              paragraphText: blk.paragraphText,
+              sectionHeading: blk.sectionHeading,
+              matchType: phraseEntry.matchType,
+              isRuleMatch: Boolean(phraseEntry.isRuleMatch),
+              scoringConfig,
+            });
+            if (evalRes.valid) {
+              contextualValidFound = true;
+              break;
+            } else if (/topic mismatch/i.test(String(evalRes.rejectionReason || ""))) {
+              topicMismatch += 1;
+            } else {
+              lowRelevance += 1;
+            }
+          }
+          if (contextualValidFound) break;
+        }
+
+        if (matchedOnExhaustedSource > 0) sourceCapacityExhausted += matchedOnExhaustedSource;
+        if (alreadyAnchoredCount > 0) existingHyperlinks += alreadyAnchoredCount;
+        if (alreadyLinkedDestCount > 0) existingDestinationLinks += alreadyLinkedDestCount;
+
+        if (!contextualValidFound) {
+          if (globalSourcesWithSpare.length === 0 && indexedSources.length > 0) {
+            noEligibleSourcePages += 1;
+          } else if (matchedOnCapacitySource === 0 && matchedOnExhaustedSource === 0) {
+            noMatchingAnchorOccurrences += 1;
+            actualMissingRelevantParagraphs += 1;
+          }
+        }
       }
     }
 
@@ -631,14 +928,38 @@ export async function buildClusterAndCoverageDiagnostics(classifiedCtx) {
       totalMembers: members.length,
       validOpportunities,
       editableSeoSourcesInCat,
-      editableSeoOverLimitInCat,
+      editableSeoOverLimitInCat: editableSeoAtLimit,
+      sourceLevel: {
+        editableSeoSourcesInCat,
+        editableSeoWithSpareCapacity,
+        editableSeoAtLimit,
+      },
+      destinationLevel: {
+        eligibleDestinationsInCat,
+        missingKeywordRules,
+        orphansMissingKeywordRules,
+        noEligibleSourcePages,
+        noMatchingAnchorOccurrences,
+        actualMissingRelevantParagraphs,
+        canonicalConflicts,
+      },
+      candidateLevel: {
+        validOpportunities,
+        sourceCapacityExhausted,
+        existingHyperlinks,
+        existingDestinationLinks,
+        previouslyRejectedCombinations,
+        lowRelevance,
+        topicMismatch,
+      },
+      // Legacy compatibility keys kept decoupled and truthful
       reasons: {
-        linkLimitReached,
-        alreadyLinked,
-        rejectedDuplicates,
-        missingKeywordMappings,
-        insufficientRelevance,
-        missingSourceParagraphs,
+        linkLimitReached: sourceCapacityExhausted,
+        alreadyLinked: existingHyperlinks + existingDestinationLinks,
+        rejectedDuplicates: previouslyRejectedCombinations,
+        missingKeywordMappings: missingKeywordRules,
+        insufficientRelevance: lowRelevance + topicMismatch,
+        missingSourceParagraphs: actualMissingRelevantParagraphs,
       },
     });
   }
@@ -662,11 +983,28 @@ export async function buildClusterAndCoverageDiagnostics(classifiedCtx) {
       skippedCrawls,
       aliasOverlapsCount: aliasOverlaps.length,
       aliasOverlaps: aliasOverlaps.slice(0, 15),
+      reportedUrlChecks,
     },
     editableSeoOverview: {
+      activePolicyMode: capacityPolicy.mode,
+      excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit !== false,
       totalEditableSeoSources: editableSeoBreakdown.length,
+      totalContextualLinks,
+      totalNonContextualExcluded,
       sourcesAtLinkLimit: editableSeoBreakdown.filter((s) => s.overLimit).length,
       sourcesWithCapacity: editableSeoBreakdown.filter((s) => !s.overLimit).length,
+      fixedModeComparison: {
+        fixedLimit: fixedPolicy.fixedMaxLinks,
+        pagesWithSpareCapacity: fixedWithSpare,
+        pagesAtOrOverLimit: fixedExhausted,
+        totalSpareSlots: totalFixedSpareSlots,
+      },
+      adaptiveModeComparison: {
+        pagesWithSpareCapacity: adaptiveWithSpare,
+        pagesAtOrOverLimit: adaptiveExhausted,
+        totalSpareSlots: totalAdaptiveSpareSlots,
+        netAdditionalSpareSlots: Math.max(0, totalAdaptiveSpareSlots - totalFixedSpareSlots),
+      },
       sources: editableSeoBreakdown,
     },
     categoryDiagnostics,
@@ -983,7 +1321,12 @@ export async function findCategorySources({ categoryId = null, allCategories = f
     };
   }
 
-  const maxLinksPerPage = Math.max(1, Number(ctx.settings?.maxLinksPerPage ?? 5));
+  const capacityPolicy = ctx.capacityPolicy || {
+    mode: "fixed",
+    fixedMaxLinks: Math.max(1, Number(ctx.settings?.maxLinksPerPage ?? 5)),
+    excludeNonContextualFromLimit: true,
+    perPageOverrides: {},
+  };
   const minThreshold = Math.max(ctx.scoringConfig.reviewMin ?? 80, Math.round(Number(ctx.settings?.relevanceThreshold ?? 0.8) * 100));
   const effScoring = { ...ctx.scoringConfig, reviewMin: minThreshold };
 
@@ -1008,7 +1351,10 @@ export async function findCategorySources({ categoryId = null, allCategories = f
 
   for (const src of seoSources) {
     if (!canonicalTarget(src, SITE_URL)) continue;
-    const snap = extractPageScanSnapshot(src, SITE_URL);
+    const snap = extractPageScanSnapshot(src, SITE_URL, {
+      excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit !== false,
+    });
+    const cap = resolvePageLinkCapacity(src, capacityPolicy, snap);
     const p = stripTrailingSlashes(`/${src.slug}`);
     const pageMeta = ctx.classifiedPages.find((cp) => cp.path === p);
     const item = {
@@ -1025,7 +1371,9 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       primaryCategory: pageMeta?.primaryCategory || null,
       existingInternalPaths: snap.existingInternalPaths,
       currentInternalCount: snap.currentInternalCount,
-      overLinkLimit: snap.currentInternalCount >= maxLinksPerPage,
+      maxLinks: cap.maxLinks,
+      wordCount: snap.wordCount,
+      overLinkLimit: snap.currentInternalCount >= cap.maxLinks,
       blockSnapshots: snap.blockSnapshots,
       blocks: snap.blockSnapshots.map((b) => ({
         location: b.location,
@@ -1085,7 +1433,8 @@ export async function findCategorySources({ categoryId = null, allCategories = f
         primaryCategory: pageMeta?.primaryCategory || null,
         existingInternalPaths,
         currentInternalCount: count,
-        overLinkLimit: count >= maxLinksPerPage,
+        maxLinks: resolvePageLinkCapacity({ path: p, slug: `blog/${blog.slug}` }, capacityPolicy, { wordCount: blocks.map((x) => x.paragraphText).join(" ").split(/\s+/).length }).maxLinks,
+        overLinkLimit: false, // Blogs are read-only manual targets in Topic Cluster discovery unless cap explicitly reached
         blocks,
       });
     }
@@ -1097,7 +1446,8 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       ...st,
       page: { slug: st.slug, path: st.path, h1Title: st.title, category: st.category, sourceType: "static_page" },
       primaryCategory: pageMeta?.primaryCategory || null,
-      overLinkLimit: st.currentInternalCount >= maxLinksPerPage,
+      maxLinks: Number(capacityPolicy.fixedMaxLinks ?? 5),
+      overLinkLimit: st.currentInternalCount >= Number(capacityPolicy.fixedMaxLinks ?? 5),
     });
   }
 
@@ -1149,6 +1499,8 @@ export async function findCategorySources({ categoryId = null, allCategories = f
 
       destinationReports.push({
         destination: found.destination,
+        missingKeywordRule: rulesForDest.length === 0,
+        matchedParagraphsCount: found.alternatives.length,
         alternatives: found.alternatives,
         noSuitableSource: found.noSuitableSource,
         contentOpportunity: found.contentOpportunity,
@@ -1159,6 +1511,7 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       categoryId: cat.id,
       categoryName: cat.name,
       orphanChecked: orphanTargets.length,
+      missingKeywordRulesCount: destinationReports.filter((d) => d.missingKeywordRule).length,
       withSourcesCount: destinationReports.filter((d) => !d.noSuitableSource).length,
       contentGapCount: destinationReports.filter((d) => d.noSuitableSource).length,
       destinations: destinationReports,

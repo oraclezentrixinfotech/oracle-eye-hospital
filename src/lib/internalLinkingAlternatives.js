@@ -13,6 +13,7 @@ import {
   findBestReverseMatchInSnapshot,
   normalizeInternalPath,
   phrasesForDestination,
+  resolvePageLinkCapacity,
   transformHtmlWithLink,
 } from "@/lib/internalLinkingCore.mjs";
 import {
@@ -24,6 +25,7 @@ import {
 import {
   evaluateAndTransformSuggestion,
   evaluateSuggestionRowsAuthoritative,
+  getCapacityPolicy,
   getInternalLinkSettings,
   getScoringConfig,
 } from "@/lib/internalLinkingService";
@@ -294,8 +296,8 @@ export function extractStaticSourceParagraphs() {
  * - Published Blogs (type=BLOG, published=true)
  * - Static Service / Doctor / Info templates (from codebase, read-only)
  */
-async function loadEligibleAlternativeSources(settings) {
-  const maxLinksPerPage = Math.max(1, Number(settings?.maxLinksPerPage ?? 5));
+async function loadEligibleAlternativeSources(settings, capacityPolicy = null) {
+  const effectivePolicy = capacityPolicy || (await getCapacityPolicy(prisma, settings));
   const [seoPages, blogs] = await Promise.all([
     prisma.seoPage.findMany({
       where: { status: "published", noindex: false },
@@ -333,7 +335,11 @@ async function loadEligibleAlternativeSources(settings) {
 
   for (const seo of seoPages) {
     if (!canonicalTarget(seo, SITE_URL)) continue;
-    const snap = extractPageScanSnapshot(seo, SITE_URL);
+    const snap = extractPageScanSnapshot(seo, SITE_URL, {
+      excludeNonContextualFromLimit: effectivePolicy.excludeNonContextualFromLimit !== false,
+    });
+    const cap = resolvePageLinkCapacity(seo, effectivePolicy, snap);
+    const maxLinksPerPage = cap.maxLinks;
     const remainingCapacity = Math.max(0, maxLinksPerPage - snap.currentInternalCount);
     const seoPath = stripTrailingSlashes(`/${seo.slug}`);
 
@@ -354,6 +360,7 @@ async function loadEligibleAlternativeSources(settings) {
       category: "seo_page",
       existingInternalPaths: snap.existingInternalPaths,
       currentInternalCount: snap.currentInternalCount,
+      maxLinks: maxLinksPerPage,
       remainingCapacity,
       overLinkLimit: snap.currentInternalCount >= maxLinksPerPage,
       blockSnapshots: snap.blockSnapshots,
@@ -700,7 +707,7 @@ export function searchAlternativeSourcesForTarget({
       sourcePath: src.path,
       sourceUrl: src.canonicalUrl,
       sourceCurrentLinks: src.currentInternalCount,
-      sourceMaxLinks: Number(settings?.maxLinksPerPage ?? 5),
+      sourceMaxLinks: src.maxLinks ?? Number(settings?.maxLinksPerPage ?? 5),
       destinationId: destination.id ?? null,
       targetPageId: destination.seoPageId ?? null,
       destinationTitle: destination.title || destProfile.cleanTitle,
@@ -764,9 +771,10 @@ export async function findAlternativesForBlocked({
   offset = 0,
   batchSize = 5,
 } = {}) {
-  const [settings, scoringConfig] = await Promise.all([
+  const [settings, scoringConfig, capacityPolicy] = await Promise.all([
     getInternalLinkSettings(),
     getScoringConfig(),
+    getCapacityPolicy(),
   ]);
 
   if (destinationId && !suggestionId) {
@@ -775,7 +783,7 @@ export async function findAlternativesForBlocked({
     });
     if (!dest) throw new Error("Destination not found.");
     const [allSources, activeRules, existingDestSuggestions] = await Promise.all([
-      loadEligibleAlternativeSources(settings),
+      loadEligibleAlternativeSources(settings, capacityPolicy),
       prisma.internalLinkRule.findMany({
         where: {
           active: true,
@@ -869,6 +877,7 @@ export async function findAlternativesForBlocked({
   const { evaluatedRows } = await evaluateSuggestionRowsAuthoritative(queueRawRows, {
     settings,
     scoringConfig,
+    capacityPolicy,
   });
 
   const blockedRows = suggestionId
@@ -970,7 +979,7 @@ export async function findAlternativesForBlocked({
   const seoIds = batchGroups.map((g) => g.destination.seoPageId).filter(Boolean);
 
   const [allSources, activeRules, existingDestSuggestions] = await Promise.all([
-    loadEligibleAlternativeSources(settings),
+    loadEligibleAlternativeSources(settings, capacityPolicy),
     destIds.length || seoIds.length
       ? prisma.internalLinkRule.findMany({
           where: {

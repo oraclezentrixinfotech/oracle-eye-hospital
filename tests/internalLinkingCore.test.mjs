@@ -5,6 +5,7 @@ import {
   canonicalTarget,
   classifyOrphanStatus,
   cleanTitleForMatching,
+  countPageMainContentWords,
   extractPageScanSnapshot,
   extractRenderedHtmlLinks,
   findBestReverseMatchInSnapshot,
@@ -17,6 +18,7 @@ import {
   isKnownStaticPath,
   normalizeInternalPath,
   phrasesForDestination,
+  resolvePageLinkCapacity,
   scoreContentRelevance,
   setHtmlAtLocation,
   transformHtmlWithLink,
@@ -560,4 +562,41 @@ test("topic clusters multi-dimensional classifier preserves page type, detects l
   assert.equal(isEligiblePillarCandidate({ path: "/services/cataract-service", isPublished: true, isIndexable: true, isEligible: true }).eligible, false);
   assert.equal(isEligiblePillarCandidate({ path: "/cataract-service", isPublished: true, isIndexable: false, isEligible: false }).eligible, false);
   assert.equal(isEligiblePillarCandidate({ path: "/cataract-service", isPublished: true, isIndexable: true, isEligible: true }).eligible, true);
+});
+
+test("adaptive capacity policy computes word counts, excludes CTA/non-contextual links, supports overrides, and defaults to fixed mode", () => {
+  const longProse = Array.from({ length: 120 }, () => "Modern phacoemulsification cataract surgery with intraocular lens evaluation.").join(" "); // 960 words
+  const source = seoPage({
+    slug: "cataract-guide-long",
+    h1Title: "Comprehensive Cataract Surgery Guide",
+    canonicalUrl: `${origin}/cataract-guide-long`,
+    sections: [
+      {
+        id: "main",
+        content: `<p>${longProse}</p><p><a class="seo-btn-appointment" href="${origin}/appointment">Book Appointment</a> <a href="${origin}/glaucoma-service">glaucoma service</a></p>`,
+      },
+    ],
+  });
+
+  const snap = extractPageScanSnapshot(source, origin, { excludeNonContextualFromLimit: true });
+  assert.ok(snap.wordCount >= 900);
+  assert.equal(snap.nonContextualCount, 1);
+  assert.equal(snap.currentInternalCount, 1); // excludes CTA .seo-btn-appointment anchor
+
+  const fixedCap = resolvePageLinkCapacity(source, { mode: "fixed", fixedMaxLinks: 5 }, snap);
+  assert.equal(fixedCap.effectiveMode, "fixed");
+  assert.equal(fixedCap.maxLinks, 5);
+
+  const adaptiveCap = resolvePageLinkCapacity(source, { mode: "adaptive", fixedMaxLinks: 5 }, snap);
+  assert.equal(adaptiveCap.effectiveMode, "adaptive");
+  assert.equal(adaptiveCap.maxLinks, 8); // 601-1000 words -> 8 contextual links
+
+  const overrideCap = resolvePageLinkCapacity(
+    source,
+    { mode: "adaptive", fixedMaxLinks: 5, perPageOverrides: { "/cataract-guide-long": 14 } },
+    snap
+  );
+  assert.equal(overrideCap.effectiveMode, "override");
+  assert.equal(overrideCap.maxLinks, 14);
+  assert.equal(countPageMainContentWords(source), snap.wordCount);
 });

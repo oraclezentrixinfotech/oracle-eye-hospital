@@ -105,6 +105,7 @@ export default function TopicClustersTab({
   onNotify,
   onFindPageOpportunities,
   onOpenLinkDetails,
+  onOpenKeywordGenerator,
   globalBusy,
 }) {
   const [subTab, setSubTab] = useState("categories"); // categories | pages | map | diagnostics
@@ -587,8 +588,8 @@ export default function TopicClustersTab({
                       ["In Links", cat.totalIncomingLinks, "#1d4ed8"],
                       ["Out Links", cat.totalOutgoingLinks, "#0f766e"],
                       ["Valid Opps", cat.availableOpportunities, "#15803d"],
+                      ["Missing KW Rules", cat.missingKeywordRules ?? 0, (cat.missingKeywordRules ?? 0) > 0 ? "#b45309" : "#15803d"],
                       ["Resolved", cat.resolvedOrphanPages, "#0d9488"],
-                      ["Content Gaps", cat.contentGaps, "#b91c1c"],
                     ].map(([lbl, v, col]) => (
                       <div key={lbl} style={{ padding: "5px 6px", borderRadius: 6, background: "#f8fafc", border: "1px solid #f1f5f9" }}>
                         <div style={{ color: "#64748b", fontSize: 10 }}>{lbl}</div>
@@ -623,6 +624,16 @@ export default function TopicClustersTab({
                     >
                       View Pages ({cat.totalPublishedPages})
                     </button>
+                    {onOpenKeywordGenerator && (
+                      <button
+                        type="button"
+                        style={{ ...subtleButton, color: "#92400e", borderColor: "#fde68a", background: "#fffbeb" }}
+                        disabled={busy || globalBusy}
+                        onClick={() => onOpenKeywordGenerator({ scope: "category", categoryIds: [cat.id], categoryName: cat.name })}
+                      >
+                        <Plus size={12} />Generate KW ({cat.missingKeywordRules ?? 0})
+                      </button>
+                    )}
                     <button
                       type="button"
                       style={{ ...subtleButton, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
@@ -1079,20 +1090,69 @@ export default function TopicClustersTab({
                   </ul>
                 </div>
               )}
+
+              {diagnostics.coverageDiscrepancy.reportedUrlChecks?.length > 0 && (
+                <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 8, background: "#fff" }}>
+                  <div style={{ padding: "8px 10px", background: "#f1f5f9", fontSize: 12, fontWeight: 800, color: "#0f172a" }}>
+                    Specific URL Coverage &amp; 404 Investigation (Read-Only)
+                  </div>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5, minWidth: 760 }}>
+                    <thead>
+                      <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
+                        <th style={{ padding: 8 }}>URL</th>
+                        <th style={{ padding: 8 }}>DB Status</th>
+                        <th style={{ padding: 8 }}>Sitemap · Scanned</th>
+                        <th style={{ padding: 8 }}>HTTP · Status</th>
+                        <th style={{ padding: 8 }}>In / Out</th>
+                        <th style={{ padding: 8 }}>Recommendation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diagnostics.coverageDiscrepancy.reportedUrlChecks.map((u) => (
+                        <tr key={u.path} style={{ borderTop: "1px solid #e2e8f0" }}>
+                          <td style={{ padding: 8 }}>
+                            <a href={u.path} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 700, color: "#0f766e" }}><code>{u.path}</code></a>
+                          </td>
+                          <td style={{ padding: 8 }}>{u.dbStatus}{u.dbSeoPageId ? ` (#${u.dbSeoPageId})` : ""}</td>
+                          <td style={{ padding: 8 }}>{u.inSitemap ? "In sitemap" : "Not in sitemap"} · {u.sourceWasScanned ? "Scanned" : "Unscanned"}</td>
+                          <td style={{ padding: 8 }}>
+                            <Pill color={u.isEligible ? "green" : "red"}>
+                              {u.httpStatus ? `HTTP ${u.httpStatus} · ` : ""}{u.validationStatus}
+                            </Pill>
+                          </td>
+                          <td style={{ padding: 8 }}>{u.inboundLinks} in / {u.outboundLinks ?? "—"} out</td>
+                          <td style={{ padding: 8, color: "#334155" }}>{u.recommendation}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 
           {diagnostics?.editableSeoOverview && (
             <div style={{ padding: 14, borderRadius: 10, border: "1px solid #e2e8f0", background: "#fff", display: "grid", gap: 10 }}>
-              <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 800, color: "#0f172a" }}>
-                Why Editable SEO Pages Generate Zero New Opportunities ({diagnostics.editableSeoOverview.sourcesWithCapacity}/{diagnostics.editableSeoOverview.totalEditableSeoSources} with spare link capacity)
-              </h3>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 800, color: "#0f172a" }}>
+                  Global Source Capacity Audit ({diagnostics.editableSeoOverview.sourcesWithCapacity}/{diagnostics.editableSeoOverview.totalEditableSeoSources} editable SEO pages with spare capacity · active mode: {diagnostics.editableSeoOverview.activePolicyMode || "fixed"})
+                </h3>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <Pill color="gray">Contextual links: {diagnostics.editableSeoOverview.totalContextualLinks ?? 0}</Pill>
+                  <Pill color="teal">CTA/Non-ctx excluded: {diagnostics.editableSeoOverview.totalNonContextualExcluded ?? 0}</Pill>
+                  {diagnostics.editableSeoOverview.adaptiveModeComparison && (
+                    <Pill color="green">
+                      Dry-Run Adaptive spare pages: {diagnostics.editableSeoOverview.adaptiveModeComparison.pagesWithSpareCapacity}/{diagnostics.editableSeoOverview.totalEditableSeoSources} (+{diagnostics.editableSeoOverview.adaptiveModeComparison.netAdditionalSpareSlots} slots)
+                    </Pill>
+                  )}
+                </div>
+              </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {diagnostics.editableSeoOverview.sources.map((src) => (
+                {diagnostics.editableSeoOverview.sources.slice(0, 12).map((src) => (
                   <div key={src.id} style={{ padding: "8px 10px", borderRadius: 7, border: `1px solid ${src.overLimit ? "#fecaca" : "#e2e8f0"}`, background: src.overLimit ? "#fffafa" : "#f8fafc", fontSize: 12 }}>
                     <div style={{ fontWeight: 700, color: "#0f172a" }}>{src.h1Title}</div>
                     <div style={{ color: src.overLimit ? "#b91c1c" : "#475569", marginTop: 2 }}>
-                      <code>/{src.slug}</code> · <strong>{src.currentLinks}/{src.maxLinksPerPage} links</strong> {src.overLimit ? "(Link limit reached — blocked from new links)" : "(Below limit)"}
+                      <code>/{src.slug}</code> · {src.wordCount ?? 0} words · <strong>{src.currentLinks}/{src.maxLinksPerPage} ctx links</strong> (Adaptive limit: {src.adaptiveLimit ?? src.maxLinksPerPage})
                     </div>
                   </div>
                 ))}
@@ -1102,34 +1162,47 @@ export default function TopicClustersTab({
 
           {diagnostics?.categoryDiagnostics && (
             <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 9 }}>
-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 820 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5, minWidth: 1080 }}>
                 <thead>
                   <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
-                    <th style={{ padding: 9 }}>Medical Category</th>
-                    <th style={{ padding: 9 }}>Members</th>
+                    <th style={{ padding: 9 }}>Category</th>
+                    <th style={{ padding: 9 }}>Source Level (Cat SEO / Spare / At Limit)</th>
+                    <th style={{ padding: 9 }}>Missing KW Rules (All / Orphans)</th>
+                    <th style={{ padding: 9 }}>No Anchor Match</th>
+                    <th style={{ padding: 9 }}>True Missing Paragraph</th>
+                    <th style={{ padding: 9 }}>Candidate Limit Exhausted</th>
+                    <th style={{ padding: 9 }}>Already Linked (HTML / Dest)</th>
+                    <th style={{ padding: 9 }}>Rejected Combos</th>
+                    <th style={{ padding: 9 }}>Low Rel / Mismatch</th>
                     <th style={{ padding: 9 }}>Valid Opps</th>
-                    <th style={{ padding: 9 }}>Link Limit</th>
-                    <th style={{ padding: 9 }}>Already Linked</th>
-                    <th style={{ padding: 9 }}>Rejected Dupes</th>
-                    <th style={{ padding: 9 }}>Missing KW Rules</th>
-                    <th style={{ padding: 9 }}>Low Relevance / Mismatch</th>
-                    <th style={{ padding: 9 }}>Missing Source Paragraph</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {diagnostics.categoryDiagnostics.map((cd) => (
-                    <tr key={cd.categoryId} style={{ borderTop: "1px solid #e2e8f0" }}>
-                      <td style={{ padding: 9, fontWeight: 750, color: "#0f172a" }}>{cd.categoryName}</td>
-                      <td style={{ padding: 9 }}>{cd.totalMembers}</td>
-                      <td style={{ padding: 9, color: cd.validOpportunities > 0 ? "#15803d" : "#64748b", fontWeight: 700 }}>{cd.validOpportunities}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.linkLimitReached}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.alreadyLinked}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.rejectedDuplicates}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.missingKeywordMappings}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.insufficientRelevance}</td>
-                      <td style={{ padding: 9 }}>{cd.reasons.missingSourceParagraphs}</td>
-                    </tr>
-                  ))}
+                  {diagnostics.categoryDiagnostics.map((cd) => {
+                    const sl = cd.sourceLevel || {};
+                    const dl = cd.destinationLevel || {};
+                    const cl = cd.candidateLevel || {};
+                    return (
+                      <tr key={cd.categoryId} style={{ borderTop: "1px solid #e2e8f0" }}>
+                        <td style={{ padding: 9, fontWeight: 750, color: "#0f172a" }}>
+                          {cd.categoryName} <span style={{ fontWeight: 500, color: "#64748b" }}>({cd.totalMembers})</span>
+                        </td>
+                        <td style={{ padding: 9 }}>{sl.editableSeoSourcesInCat ?? cd.editableSeoSourcesInCat} src ({sl.editableSeoWithSpareCapacity ?? 0} spare / {sl.editableSeoAtLimit ?? cd.editableSeoOverLimitInCat} full)</td>
+                        <td style={{ padding: 9, fontWeight: 700, color: (dl.missingKeywordRules ?? cd.reasons.missingKeywordMappings) > 0 ? "#b45309" : "#15803d" }}>
+                          {dl.missingKeywordRules ?? cd.reasons.missingKeywordMappings} ({dl.orphansMissingKeywordRules ?? 0} orphan)
+                        </td>
+                        <td style={{ padding: 9 }}>{dl.noMatchingAnchorOccurrences ?? 0}</td>
+                        <td style={{ padding: 9 }}>{dl.actualMissingRelevantParagraphs ?? cd.reasons.missingSourceParagraphs}</td>
+                        <td style={{ padding: 9 }}>{cl.sourceCapacityExhausted ?? cd.reasons.linkLimitReached}</td>
+                        <td style={{ padding: 9 }}>{cl.existingHyperlinks ?? 0} / {cl.existingDestinationLinks ?? 0}</td>
+                        <td style={{ padding: 9 }}>{cl.previouslyRejectedCombinations ?? cd.reasons.rejectedDuplicates}</td>
+                        <td style={{ padding: 9 }}>{cl.lowRelevance ?? 0} / {cl.topicMismatch ?? 0}</td>
+                        <td style={{ padding: 9, color: (cl.validOpportunities ?? cd.validOpportunities) > 0 ? "#15803d" : "#64748b", fontWeight: 700 }}>
+                          {cl.validOpportunities ?? cd.validOpportunities}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

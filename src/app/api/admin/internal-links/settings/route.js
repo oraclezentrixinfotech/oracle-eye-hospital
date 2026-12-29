@@ -1,27 +1,51 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
-import { getInternalLinkSettings, getScoringConfig, saveScoringConfig } from "@/lib/internalLinkingService";
+import {
+  computeDryRunCapacityReport,
+  getCapacityPolicy,
+  getInternalLinkSettings,
+  getScoringConfig,
+  saveCapacityPolicy,
+  saveScoringConfig,
+} from "@/lib/internalLinkingService";
 import { getOrphanThresholdSettings, saveOrphanThresholdSettings } from "@/lib/internalLinkingOrphans";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request) {
   if (!isAdmin()) return unauthorized();
   try {
-    const [settings, thresholds, scoringConfig] = await Promise.all([
+    const dryRun = new URL(request.url).searchParams.get("dryRun") === "1";
+    const [settings, thresholds, scoringConfig, capacityPolicy] = await Promise.all([
       getInternalLinkSettings(),
       getOrphanThresholdSettings(),
       getScoringConfig(),
+      getCapacityPolicy(),
     ]);
+    const dryRunReport = dryRun ? await computeDryRunCapacityReport(capacityPolicy) : null;
     return NextResponse.json({
       ...settings,
       ...thresholds,
       scoringConfig,
+      capacityPolicy,
+      ...(dryRunReport ? { dryRunReport } : {}),
     });
   } catch (error) {
     return handleInternalLinkApiError("GET /api/admin/internal-links/settings", error, "Failed to load linking settings.");
+  }
+}
+
+export async function POST(request) {
+  if (!isAdmin()) return unauthorized();
+  try {
+    const body = await request.json().catch(() => ({}));
+    const policyOverride = body?.capacityPolicy && typeof body.capacityPolicy === "object" ? body.capacityPolicy : null;
+    const report = await computeDryRunCapacityReport(policyOverride);
+    return NextResponse.json(report);
+  } catch (error) {
+    return handleInternalLinkApiError("POST /api/admin/internal-links/settings", error, "Failed to run dry-run capacity report.");
   }
 }
 
@@ -54,7 +78,7 @@ export async function PUT(request) {
       return NextResponse.json({ error: "Moderately linked max must be greater than low limit and at most 30." }, { status: 400 });
     }
 
-    const [settings, thresholds, scoringConfig] = await Promise.all([
+    const [settings, thresholds, scoringConfig, capacityPolicy] = await Promise.all([
       prisma.internalLinkSettings.upsert({
         where: { id: 1 },
         update: { maxLinksPerPage, relevanceThreshold, batchSize },
@@ -62,12 +86,14 @@ export async function PUT(request) {
       }),
       saveOrphanThresholdSettings({ lowIncomingMax, moderateIncomingMax }),
       body.scoringConfig ? saveScoringConfig(body.scoringConfig) : getScoringConfig(),
+      saveCapacityPolicy(body.capacityPolicy || {}, prisma, maxLinksPerPage),
     ]);
 
     return NextResponse.json({
       ...settings,
       ...thresholds,
       scoringConfig,
+      capacityPolicy,
     });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });

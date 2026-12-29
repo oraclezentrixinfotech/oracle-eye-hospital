@@ -19,6 +19,7 @@ import {
   findBestReverseMatchInSnapshot,
   normalizeInternalPath,
   phrasesForDestination,
+  resolvePageLinkCapacity,
   transformHtmlWithLink,
 } from "@/lib/internalLinkingCore.mjs";
 import {
@@ -28,6 +29,7 @@ import {
 } from "@/lib/internalLinkingRelevance.mjs";
 import {
   enrichSuggestionWithAnalysis,
+  getCapacityPolicy,
   getScoringConfig,
 } from "@/lib/internalLinkingService";
 import {
@@ -504,13 +506,16 @@ function getStaticAndNavLinks() {
           const routePath = mapFileToRoutePath(full, appRoot);
           if (!routePath) continue;
           scannedStaticRoutes.add(routePath);
-          const code = readSafe(full);
-          if (!code) continue;
+          const siblingFiles = entries
+            .filter((e) => e.isFile() && /\.(jsx?|tsx?)$/i.test(e.name))
+            .map((e) => path.join(dir, e.name));
+          const combinedCode = siblingFiles.map((f) => readSafe(f)).filter(Boolean).join("\n");
+          if (!combinedCode) continue;
           const sourceType = routePath === "/"
             ? "homepage"
             : classifyDestination({ path: routePath });
           const sourceTitle = slugToTitle(routePath);
-          for (const item of extractHrefsFromSourceCode(code)) {
+          for (const item of extractHrefsFromSourceCode(combinedCode)) {
             const norm = normalizeDestinationUrl(item.href, SITE_URL);
             if (!norm.ok) continue;
             const targetPath = stripTrailingSlashes(norm.path);
@@ -903,10 +908,14 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     const existing = pageBySeoId.get(seo.id) || pageByPath.get(cleanPath);
     const isPublished = seo.status === "published";
     const isIndexable = !seo.noindex;
-    const isEligible = Boolean(isPublished && isIndexable && canonicalTarget(seo, SITE_URL));
+    const hasStaticRoute = staticData.scannedStaticRoutes.has(cleanPath);
+    const canonOk = Boolean(canonicalTarget(seo, SITE_URL));
+    const destBroken = existing?.validationStatus === "broken" || (existing?.httpStatus && existing.httpStatus >= 400);
+    const staticRouteEligible = Boolean(hasStaticRoute && !destBroken && existing?.isEligible !== false);
+    const isEligible = Boolean(isPublished && isIndexable && !destBroken && (canonOk || staticRouteEligible));
     if (existing) {
-      existing.seoPageId = seo.id;
-      existing.editableSource = true;
+      existing.seoPageId = existing.sourceType === "static_page" ? existing.seoPageId : seo.id;
+      existing.editableSource = existing.sourceType === "static_page" ? false : true;
       existing.status = seo.status;
       existing.isPublished = isPublished;
       existing.isIndexable = isIndexable;
@@ -915,7 +924,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
       existing.keywords = seo.keywords || existing.keywords;
       existing.updatedAt = seo.updatedAt;
       existing.lastScannedAt = seo.internalLinkMetric?.lastScannedAt || existing.lastScannedAt;
-      pageBySeoId.set(seo.id, existing);
+      if (existing.seoPageId) pageBySeoId.set(existing.seoPageId, existing);
     } else {
       const created = {
         key: `seo-${seo.id}`,
@@ -928,9 +937,9 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
         slug: seo.slug,
         canonicalUrl: seo.canonicalUrl || (norm.ok ? norm.canonicalUrl : `${SITE_URL}${cleanPath}`),
         keywords: seo.keywords || "",
-        pageType: classifyDestination({ path: cleanPath, title: seo.h1Title || "", sourceType: "db_seo_page", seoPage: seo }),
-        sourceType: "db_seo_page",
-        editableSource: true,
+        pageType: classifyDestination({ path: cleanPath, title: seo.h1Title || "", sourceType: hasStaticRoute ? "static_page" : "db_seo_page", seoPage: seo }),
+        sourceType: hasStaticRoute ? "static_page" : "db_seo_page",
+        editableSource: !hasStaticRoute,
         isPublished,
         status: seo.status,
         isIndexable,
@@ -2054,9 +2063,10 @@ export async function findIncomingOpportunitiesForDestinations({
   const destIds = batchTargets.map((t) => t.destinationId).filter(Boolean);
   const seoTargetIds = batchTargets.map((t) => t.seoPageId).filter(Boolean);
 
-  const [settingsRow, scoringConfig, publishedSeoSources, activeRules, existingSuggestions, publishedBlogs] = await Promise.all([
+  const [settingsRow, scoringConfig, capacityPolicy, publishedSeoSources, activeRules, existingSuggestions, publishedBlogs] = await Promise.all([
     prisma.internalLinkSettings.findUnique({ where: { id: 1 } }),
     getScoringConfig(),
+    getCapacityPolicy(),
     prisma.seoPage.findMany({
       where: { status: "published", noindex: false },
       select: {
@@ -2098,7 +2108,6 @@ export async function findIncomingOpportunitiesForDestinations({
   ]);
 
   const settings = settingsRow || { maxLinksPerPage: 5, relevanceThreshold: 0.8 };
-  const maxLinksPerPage = Math.max(1, Number(settings.maxLinksPerPage ?? 5));
   const minThreshold = Math.max(scoringConfig.reviewMin ?? 80, Math.round(Number(settings.relevanceThreshold ?? 0.8) * 100));
   const effectiveScoring = {
     ...scoringConfig,
@@ -2110,12 +2119,16 @@ export async function findIncomingOpportunitiesForDestinations({
   for (const src of publishedSeoSources) {
     seoSourcesById.set(src.id, src);
     if (!canonicalTarget(src, SITE_URL)) continue;
-    const snap = extractPageScanSnapshot(src, SITE_URL);
-    if (snap.currentInternalCount >= maxLinksPerPage) continue;
+    const snap = extractPageScanSnapshot(src, SITE_URL, {
+      excludeNonContextualFromLimit: capacityPolicy?.excludeNonContextualFromLimit !== false,
+    });
+    const cap = resolvePageLinkCapacity(src, capacityPolicy, snap);
+    if (snap.currentInternalCount >= cap.maxLinks) continue;
     seoSourceSnapshots.push({
       page: src,
       path: stripTrailingSlashes(`/${src.slug}`),
       snap,
+      cap,
     });
   }
 
