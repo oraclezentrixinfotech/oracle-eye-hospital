@@ -34,7 +34,14 @@ import {
   classifyPageMultiDimensional,
   DEFAULT_TOPIC_CATEGORIES,
   isEligiblePillarCandidate,
+  resolveCanonicalAliasOwner,
 } from "../src/lib/topicClustersCore.mjs";
+import {
+  buildSpecificCandidatesForDestination,
+  classifyRuleAndDestinationType,
+  computeOwnershipScore,
+  validateKeywordRuleQueue,
+} from "../src/lib/keywordGeneratorCore.mjs";
 
 const origin = "https://www.oracleeyehospital.com";
 
@@ -599,4 +606,193 @@ test("adaptive capacity policy computes word counts, excludes CTA/non-contextual
   assert.equal(overrideCap.effectiveMode, "override");
   assert.equal(overrideCap.maxLinks, 14);
   assert.equal(countPageMainContentWords(source), snap.wordCount);
+});
+
+test("topic classification fixes misclassified non-cataract pages and canonical alias ownership", () => {
+  assert.equal(resolveCanonicalAliasOwner("/services/cataract-service"), "/cataract-service");
+  assert.equal(resolveCanonicalAliasOwner("/cataract-service"), null);
+
+  const checkupCamp = classifyPageMultiDimensional({
+    path: "/free-eye-checkup-camp-moradabad",
+    title: "Free Eye Checkup Camp in Moradabad",
+    keywords: "free cataract screening, eye checkup camp",
+    pageType: "seo_page",
+  });
+  assert.equal(checkupCamp.primaryCategory, "diagnostics");
+
+  const mediclaim = classifyPageMultiDimensional({
+    path: "/mediclaim-eye-surgery-in-moradabad",
+    title: "Mediclaim & Cashless Eye Surgery in Moradabad",
+    keywords: "cashless cataract surgery insurance, ayushman eye hospital",
+    pageType: "seo_page",
+  });
+  assert.equal(mediclaim.primaryCategory, "hospital_information");
+
+  const astigmatism = classifyPageMultiDimensional({
+    path: "/astigmatism-treatment-in-moradabad",
+    title: "Astigmatism Treatment in Moradabad",
+    keywords: "toric iol cataract, cylindrical power lasik",
+    pageType: "seo_page",
+  });
+  assert.equal(astigmatism.primaryCategory, "lasik");
+
+  const congenital = classifyPageMultiDimensional({
+    path: "/congenital-eye-disease-treatment-moradabad",
+    title: "Congenital Eye Disease Treatment in Moradabad",
+    keywords: "congenital cataract baby eye care",
+    pageType: "seo_page",
+  });
+  assert.equal(congenital.primaryCategory, "pediatric_eye_care");
+});
+
+test("keyword generator regression: detects all 27 conflicting phrases across 33/40 cataract fixture rows and enforces ownership/types", () => {
+  // Construct exact 40-row / 27-conflicting-phrase / 33-affected regression fixture matching reported Excel audit
+  const rows40 = [];
+  const destinations40 = Array.from({ length: 40 }, (_, i) => ({
+    path: i === 0 ? "/cataract-service" : i === 1 ? "/services/cataract-service" : `/cataract-page-${i + 1}`,
+    canonicalUrl: i === 1 ? `${origin}/services/cataract-service` : `${origin}/cataract-page-${i + 1}`,
+    title: i < 2 ? "Cataract Service" : `Cataract Destination ${i + 1} in Moradabad`,
+    pageType: i >= 38 ? "blog" : "seo_page",
+    category: i >= 38 ? "blog" : "seo_page",
+    isEligible: true,
+    isPublished: true,
+    isIndexable: true,
+  }));
+
+  // 27 unique shared normalized phrases: first 5 at exact reported frequencies (16, 8, 7, 4, 4), plus 22 pairwise collisions across rows 0..32 (33 affected)
+  const shared27 = [
+    { phrase: "cataract surgery moradabad", rows: Array.from({ length: 16 }, (_, k) => k) },
+    { phrase: "cataract operation cost moradabad", rows: Array.from({ length: 8 }, (_, k) => k + 2) },
+    { phrase: "phaco surgery moradabad", rows: Array.from({ length: 7 }, (_, k) => k + 10) },
+    { phrase: "phaco surgery", rows: [17, 18, 19, 20] },
+    { phrase: "best cataract surgeon moradabad", rows: [21, 22, 23, 24] },
+    ...Array.from({ length: 22 }, (_, idx) => {
+      const start = 11 + idx; // spans rows 0..32 (33 rows affected; rows 33..39 clean)
+      return { phrase: `shared cataract phrase ${idx + 1}`, rows: start >= 32 ? [30, 32] : [start, start + 1] };
+    }),
+  ];
+  assert.equal(shared27.length, 27);
+
+  for (let i = 0; i < 40; i++) {
+    const vars = shared27.filter((s) => s.rows.includes(i)).map((s) => s.phrase);
+    if (!vars.length) vars.push(`unique specialized cataract phrase ${i + 1}`);
+    rows40.push({
+      rowNumber: i + 1,
+      destinationPath: destinations40[i].path,
+      canonicalUrl: destinations40[i].canonicalUrl,
+      destinationTitle: destinations40[i].title,
+      destinationType: destinations40[i].pageType,
+      category: "service",
+      primaryTopic: "cataract",
+      keyword: vars[0],
+      anchorVariations: vars.slice(1),
+    });
+  }
+
+  const destMap40 = new Map(destinations40.map((d) => [d.path, d]));
+  const auditBefore = validateKeywordRuleQueue(rows40, [], {
+    destinationsByPath: destMap40,
+  });
+
+  const uniqueConflicting = new Set(auditBefore.candidates.flatMap((c) => c.conflictingPhrases || []));
+  const affectedRows = auditBefore.candidates.filter(
+    (c) => (c.exactKeywordConflicts?.length || 0) > 0 || (c.anchorVariationConflicts?.length || 0) > 0
+  );
+  assert.equal(uniqueConflicting.size, 27, "All 27 shared phrases must be detected across primary + variations");
+  assert.equal(affectedRows.length, 33, "33 of 40 mappings must be flagged with exact/variation conflicts");
+  for (const bad of affectedRows) {
+    assert.equal(bad.activationEligible, false, "No unresolved conflict may be activationEligible");
+  }
+  // Canonical alias /services/cataract-service must be flagged as canonical_conflict even aside from keyword conflicts
+  assert.equal(auditBefore.candidates[1].validationStatus, "canonical_conflict");
+
+  // Destination type check: blogs with Moradabad in title must NOT become "location"
+  const blogType = classifyRuleAndDestinationType({
+    path: "/blog/laser-cataract-surgery-vs-traditional-surgery-moradabad",
+    title: "Laser Cataract Surgery vs Traditional Surgery in Moradabad",
+    pageType: "blog",
+    sourceType: "blog",
+    location: "Moradabad",
+  });
+  assert.equal(blogType.destinationType, "blog");
+  assert.equal(blogType.ruleCategory, "category");
+
+  // Inactive existing DB rule must ALSO block collisions
+  const againstInactive = validateKeywordRuleQueue(
+    [
+      {
+        rowNumber: 1,
+        destinationPath: "/cataract-surgery-in-moradabad",
+        destinationTitle: "Cataract Surgery in Moradabad",
+        destinationType: "seo_page",
+        category: "service",
+        keyword: "cataract surgery cost",
+        anchorVariations: ["phaco cataract surgery"],
+      },
+    ],
+    [
+      {
+        id: 99,
+        keyword: "cataract surgery cost",
+        anchorVariations: ["cataract operation cost"],
+        active: false,
+        destination: { path: "/cataract-surgery-cost-in-moradabad", title: "Cataract Surgery Cost" },
+      },
+    ],
+    {
+      destinationsByPath: new Map([
+        ["/cataract-surgery-in-moradabad", { path: "/cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad", isEligible: true, isPublished: true, isIndexable: true }],
+        ["/cataract-surgery-cost-in-moradabad", { path: "/cataract-surgery-cost-in-moradabad", title: "Cataract Surgery Cost", isEligible: true, isPublished: true, isIndexable: true }],
+      ]),
+    }
+  );
+  assert.equal(againstInactive.candidates[0].activationEligible, false);
+  assert.ok(againstInactive.candidates[0].exactKeywordConflicts.length > 0);
+
+  // Removing conflicting anchor variation & revalidating makes a clean row activation-eligible
+  const fixedRow = validateKeywordRuleQueue(
+    [
+      {
+        rowNumber: 1,
+        destinationPath: "/multifocal-iol-cataract-surgery-moradabad",
+        destinationTitle: "Multifocal IOL Cataract Surgery in Moradabad",
+        destinationType: "seo_page",
+        category: "service",
+        keyword: "multifocal iol cataract surgery",
+        anchorVariations: ["multifocal intraocular lens"],
+      },
+    ],
+    againstInactive.candidates, // unrelated
+    {
+      destinationsByPath: new Map([
+        ["/multifocal-iol-cataract-surgery-moradabad", { path: "/multifocal-iol-cataract-surgery-moradabad", title: "Multifocal IOL Cataract Surgery in Moradabad", isEligible: true, isPublished: true, isIndexable: true }],
+      ]),
+    }
+  );
+  assert.equal(fixedRow.candidates[0].activationEligible, true);
+
+  // Weak/mismatched SEO meta keywords must NOT leak onto unrelated specialized pages
+  const checkupDest = {
+    path: "/cataract-checkup-moradabad",
+    title: "Cataract Checkup in Moradabad",
+    h1Title: "Cataract Checkup in Moradabad",
+    keywords: "cataract surgery, cataract surgery cost, best cataract surgeon, cataract checkup",
+    pageType: "seo_page",
+    isEligible: true,
+    isPublished: true,
+    isIndexable: true,
+  };
+  const builtCheckup = buildSpecificCandidatesForDestination(checkupDest);
+  const generatedSet = new Set([
+    builtCheckup.recommendedKeyword.toLowerCase(),
+    ...builtCheckup.recommendedAnchorVariations.map((v) => v.toLowerCase()),
+  ]);
+  assert.ok(!generatedSet.has("cataract surgery"), "Checkup page must not steal 'cataract surgery'");
+  assert.ok(!generatedSet.has("cataract surgery cost"), "Checkup page must not steal 'cataract surgery cost'");
+  assert.ok(!generatedSet.has("best cataract surgeon"), "Checkup page must not steal 'best cataract surgeon'");
+
+  // Ownership scoring ranks specialized owners higher for specialized phrases
+  const costPage = { path: "/cataract-surgery-cost-in-moradabad", title: "Cataract Surgery Cost in Moradabad", primaryTopic: "cataract" };
+  const generalPage = { path: "/cataract-service", title: "Cataract Service", primaryTopic: "cataract" };
+  assert.ok(computeOwnershipScore(costPage, "cataract surgery cost").score > computeOwnershipScore(generalPage, "cataract surgery cost").score);
 });

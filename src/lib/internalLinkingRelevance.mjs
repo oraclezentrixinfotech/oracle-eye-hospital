@@ -178,11 +178,16 @@ const TOPIC_RULES = [
     subtopics: [
       { id: "bilateral_cataract", re: /\b(both[\s-]+eyes|bilateral)\b/i, terms: ["cataract surgery for both eyes", "bilateral cataract surgery"] },
       { id: "monofocal_iol", re: /\bmonofocal\b/i, terms: ["monofocal iol", "monofocal lens"] },
-      { id: "multifocal_iol", re: /\b(multifocal|trifocal|edof)\b/i, terms: ["multifocal lens cataract surgery", "multifocal iol", "trifocal lens", "edof lens"] },
-      { id: "toric_iol", re: /\btoric\b/i, terms: ["toric iol", "astigmatism correction cataract"] },
+      { id: "edof_iol", re: /\b(edof|extended[\s-]+depth[\s-]+of[\s-]+focus)\b/i, terms: ["edof lens", "edof iol", "extended depth of focus lens"] },
+      { id: "multifocal_iol", re: /\b(multifocal|trifocal)\b/i, terms: ["multifocal lens cataract surgery", "multifocal iol", "trifocal lens"] },
+      { id: "foldable_iol", re: /\bfoldable\b/i, terms: ["foldable iol", "foldable intraocular lens"] },
+      { id: "toric_iol", re: /\btoric\b/i, terms: ["toric iol", "toric lens cataract surgery"] },
       { id: "yag_capsulotomy", re: /\b(yag[\s-]+laser[\s-]+capsulotomy|posterior[\s-]+capsul|pco\b)\b/i, terms: ["yag laser capsulotomy", "after cataract laser"] },
       { id: "pediatric_cataract", re: /\b(pediatric[\s-]+cataract|congenital[\s-]+cataract)\b/i, terms: ["pediatric cataract surgery", "congenital cataract treatment"] },
       { id: "cataract_cost_insurance", re: /\b(cost|price|insurance|cashless|mediclaim|tpa|emi|ayushman)\b/i, terms: ["cataract surgery cost", "cataract surgery insurance", "cashless cataract surgery"] },
+      { id: "cataract_checkup", re: /\b(cataract[\s-]+(?:checkup|test|screening|exam(?:ination)?))\b/i, terms: ["cataract checkup", "cataract eye examination"] },
+      { id: "cataract_surgeon", re: /\b(cataract[\s-]+(?:surgeon|doctor|specialist))\b/i, terms: ["cataract surgeon", "best cataract surgeon", "cataract specialist"] },
+      { id: "cataract_ai", re: /\b(ai[\s-]+(?:assisted[\s-]+)?cataract|robotic[\s-]+cataract|femto(?:second)?[\s-]+(?:laser[\s-]+)?cataract)\b/i, terms: ["ai assisted cataract surgery", "ai cataract surgery", "femto laser cataract surgery"] },
       { id: "cataract_surgery", re: /./i, terms: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "laser cataract surgery", "micro incision cataract surgery", "cataract service"] },
     ],
   },
@@ -248,7 +253,7 @@ const STRICT_SYNONYM_GROUPS = [
   {
     cluster: "cataract",
     subtopic: "cataract_surgery",
-    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phaco|stitchless[\s-]+cataract|micro[\s-]+incision[\s-]+cataract)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|second[\s-]+opinion|winter|review|diabetic[\s-]+retinopathy|both[\s-]+eyes|bilateral|monofocal|multifocal|toric|pediatric|yag)\b/i.test(titleSlug),
+    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phaco|stitchless[\s-]+cataract|micro[\s-]+incision[\s-]+cataract)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|test|screening|camp|second[\s-]+opinion|winter|review|diabetic|glaucoma|both[\s-]+eyes|bilateral|monofocal|multifocal|trifocal|edof|toric|foldable|pediatric|congenital|yag|surgeon|doctor|specialist|ai[\s-]+|robotic|femto|astigmatism|after|when|symptoms|causes|understanding|vs\.?|hospital)\b/i.test(titleSlug),
     phrases: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "blade-free cataract surgery"],
   },
   {
@@ -259,9 +264,21 @@ const STRICT_SYNONYM_GROUPS = [
   },
   {
     cluster: "cataract",
+    subtopic: "edof_iol",
+    trigger: (titleSlug) => /\b(edof|extended[\s-]+depth[\s-]+of[\s-]+focus)\b/i.test(titleSlug),
+    phrases: ["EDOF lens", "EDOF IOL", "extended depth of focus lens"],
+  },
+  {
+    cluster: "cataract",
     subtopic: "multifocal_iol",
-    trigger: (titleSlug) => /\b(multifocal|trifocal|edof)\b/i.test(titleSlug),
+    trigger: (titleSlug) => /\b(multifocal|trifocal)\b/i.test(titleSlug) && !/\bcontact[\s-]+lens\b/i.test(titleSlug),
     phrases: ["multifocal IOL", "multifocal lens", "trifocal lens"],
+  },
+  {
+    cluster: "cataract",
+    subtopic: "foldable_iol",
+    trigger: (titleSlug) => /\bfoldable\b/i.test(titleSlug),
+    phrases: ["foldable IOL", "foldable intraocular lens"],
   },
   {
     cluster: "lasik_refractive",
@@ -512,7 +529,12 @@ const SPECIALIZED_SUBTOPIC_META = {
   rgp_lens: { label: "RGP Contact Lenses", cueRe: /\b(rgp|rigid[\s-]+gas[\s-]+permeable)\b/i },
   bilateral_cataract: { label: "Bilateral Cataract Surgery (Both Eyes)", cueRe: /\b(both[\s-]+eyes|bilateral|sequential|same[\s-]+day)\b/i },
   monofocal_iol: { label: "Monofocal IOL", cueRe: /\bmonofocal\b/i },
-  multifocal_iol: { label: "Multifocal / Trifocal IOL", cueRe: /\b(multifocal|trifocal|edof)\b/i },
+  edof_iol: { label: "EDOF Lens / IOL", cueRe: /\b(edof|extended[\s-]+depth[\s-]+of[\s-]+focus)\b/i },
+  multifocal_iol: { label: "Multifocal / Trifocal IOL", cueRe: /\b(multifocal|trifocal)\b/i },
+  foldable_iol: { label: "Foldable IOL", cueRe: /\bfoldable\b/i },
+  cataract_checkup: { label: "Cataract Checkup & Screening", cueRe: /\b(checkup|test|screening|exam(?:ination)?)\b/i },
+  cataract_surgeon: { label: "Cataract Surgeon / Specialist", cueRe: /\b(surgeon|doctor|specialist)\b/i },
+  cataract_ai: { label: "AI-Assisted / Robotic Cataract Surgery", cueRe: /\b(ai[\s-]+|robotic|femto)\b/i },
   toric_iol: { label: "Toric IOL", cueRe: /\btoric\b/i },
   yag_capsulotomy: { label: "YAG Laser Capsulotomy", cueRe: /\b(yag|capsulotomy|posterior[\s-]+capsul|pco\b)\b/i },
   pediatric_cataract: { label: "Pediatric Cataract Surgery", cueRe: /\b(pediatric|congenital|child(?:ren)?)\b/i },
@@ -869,6 +891,44 @@ export function checkAnchorDestinationCompatibility(anchorPhrase, destProfile, {
         reason: `Procedure anchor "${anchorPhrase}" should link to treatment details rather than pricing/insurance page unless cost/insurance is discussed.`,
       };
     }
+  }
+
+  // Rule 3B: Intra-cluster facet/intent compatibility (cost, lens/IOL, surgeon/specialist, checkup/screening)
+  const destTitleSlug = `${destProfile.cleanTitle} ${destProfile.path}`.toLowerCase();
+  const anchorHasCost = /\b(cost|price|charges|fees|insurance|cashless|mediclaim|emi|ayushman)\b/i.test(anchorPhrase);
+  const destHasCost = /\b(cost|price|charges|fees|insurance|cashless|mediclaim|emi|ayushman)\b/i.test(destTitleSlug);
+  if (anchorHasCost && !destHasCost) {
+    return {
+      compatible: false,
+      reason: `Cost/insurance anchor "${anchorPhrase}" cannot map to non-pricing destination "${destProfile.cleanTitle}".`,
+    };
+  }
+
+  const anchorHasLens = /\b(best[\s-]+lens|lens[\s-]+for|intraocular[\s-]+lens|iol\b|monofocal|multifocal|trifocal|edof|foldable|toric|premium[\s-]+lens)\b/i.test(anchorPhrase);
+  const destHasLens = /\b(lens|iol\b|monofocal|multifocal|trifocal|edof|foldable|toric|astigmatism)\b/i.test(destTitleSlug);
+  if (anchorHasLens && !destHasLens) {
+    return {
+      compatible: false,
+      reason: `Lens/IOL anchor "${anchorPhrase}" cannot map to general procedure destination "${destProfile.cleanTitle}".`,
+    };
+  }
+
+  const anchorHasSurgeon = /\b(surgeon|doctor|specialist)\b/i.test(anchorPhrase);
+  const destHasSurgeon = /\b(surgeon|doctor|specialist|dr\.?|team)\b/i.test(destTitleSlug);
+  if (anchorHasSurgeon && !destHasSurgeon) {
+    return {
+      compatible: false,
+      reason: `Surgeon/doctor anchor "${anchorPhrase}" cannot map to non-surgeon destination "${destProfile.cleanTitle}".`,
+    };
+  }
+
+  const destIsCheckupOrCamp = /\b(checkup|screening|camp|test|exam(?:ination)?)\b/i.test(destTitleSlug);
+  const anchorIsCheckupOrCamp = /\b(checkup|screening|camp|test|exam(?:ination)?)\b/i.test(anchorPhrase);
+  if (destIsCheckupOrCamp && !anchorIsCheckupOrCamp && /\b(surgery|operation|phaco|surgeon|cost)\b/i.test(anchorPhrase)) {
+    return {
+      compatible: false,
+      reason: `Surgery/procedure anchor "${anchorPhrase}" cannot map to diagnostic checkup/camp page "${destProfile.cleanTitle}".`,
+    };
   }
 
   // Rule 4: Treatment / surgical anchors must NOT link to general senior/family checkups or seasonal blogs

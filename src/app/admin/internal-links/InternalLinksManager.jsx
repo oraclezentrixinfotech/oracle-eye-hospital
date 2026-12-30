@@ -880,6 +880,7 @@ export default function InternalLinksManager() {
   const [kwGenFilter, setKwGenFilter] = useState("all");
   const [kwGenSearch, setKwGenSearch] = useState("");
   const [kwGenAllowConflicts, setKwGenAllowConflicts] = useState(false);
+  const [kwGenRevalidating, setKwGenRevalidating] = useState(false);
   const [kwGenCategories, setKwGenCategories] = useState([]);
 
   const orphanOppsScrollRef = useRef(null);
@@ -2853,13 +2854,45 @@ export default function InternalLinksManager() {
     await runKeywordGeneratorPreview(scope, categoryIds);
   }
 
+  async function revalidateKeywordQueue(nextCandidates) {
+    if (!Array.isArray(nextCandidates) || kwGenRevalidating) return;
+    setKwGenRevalidating(true);
+    try {
+      const res = await request(`${API}/rules/generate`, {
+        method: "POST",
+        body: JSON.stringify({ mode: "revalidate", rows: nextCandidates }),
+      });
+      setKwGenPreview((curr) =>
+        curr ? { ...curr, candidates: res.candidates, counts: { ...curr.counts, ...res.counts } } : res
+      );
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setKwGenRevalidating(false);
+    }
+  }
+
+  function updateCandidateRowLocal(rowNumber, patch, { revalidateAfter = false } = {}) {
+    const baseList = kwGenPreview?.candidates || [];
+    const nextList = baseList.map((item) =>
+      item.rowNumber === rowNumber ? { ...item, ...patch } : item
+    );
+    setKwGenPreview((curr) => (curr ? { ...curr, candidates: nextList } : curr));
+    if (revalidateAfter && nextList.length) {
+      revalidateKeywordQueue(nextList);
+    }
+  }
+
   async function commitGeneratedRules() {
     if (!kwGenPreview?.candidates?.length || kwGenCommitBusy) return;
     const toCommit = kwGenPreview.candidates.filter(
-      (c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts))
+      (c) =>
+        c.approved &&
+        (c.activationEligible ||
+          (kwGenAllowConflicts && c.validationStatus === "potential_semantic_conflict" && !c.isBlocked))
     );
     if (!toCommit.length) {
-      notify("Select at least one valid generated keyword mapping first.", true);
+      notify("Select at least one activation-eligible candidate first. Resolve any conflicts or remove conflicting anchor variations.", true);
       return;
     }
     setKwGenCommitBusy(true);
@@ -2868,11 +2901,18 @@ export default function InternalLinksManager() {
         method: "POST",
         body: JSON.stringify({
           mode: "commit",
-          rows: toCommit,
-          allowConflicts: kwGenAllowConflicts,
+          rows: kwGenPreview.candidates.map((c) => ({
+            ...c,
+            approved: Boolean(
+              c.approved &&
+                (c.activationEligible ||
+                  (kwGenAllowConflicts && c.validationStatus === "potential_semantic_conflict" && !c.isBlocked))
+            ),
+          })),
+          allowSemanticReview: kwGenAllowConflicts,
         }),
       });
-      notify(`Activated ${res.insertedCount} keyword rule(s). Skipped: ${res.skippedCount}, Invalid: ${res.failedCount}.`);
+      notify(`Activated ${res.insertedCount} keyword rule(s). Skipped: ${res.skippedCount}, Rejected/Invalid: ${res.failedCount}.`);
       setKwGenModalOpen(false);
       await Promise.all([loadRules(), loadDashboard()]);
     } catch (err) {
@@ -5222,13 +5262,21 @@ export default function InternalLinksManager() {
 
             {kwGenPreview && (
               <>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                  <Pill color="gray">Checked: {kwGenPreview.targetsChecked}</Pill>
-                  <Pill color="gray">Candidates: {kwGenPreview.counts?.total ?? 0}</Pill>
-                  <Pill color="green">Valid: {kwGenPreview.counts?.valid ?? 0}</Pill>
-                  <Pill color="amber">Collisions: {kwGenPreview.counts?.conflict ?? 0}</Pill>
-                  <Pill color="gray">Duplicates: {kwGenPreview.counts?.duplicate ?? 0}</Pill>
-                  <Pill color="red">Skipped: {kwGenPreview.counts?.skipped ?? 0}</Pill>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                  <Pill color="gray">Checked: {kwGenPreview.targetsChecked ?? 0}</Pill>
+                  <Pill color="gray">Candidates: {kwGenPreview.counts?.totalCandidates ?? kwGenPreview.counts?.total ?? 0}</Pill>
+                  <Pill color="green">Ready to activate: {kwGenPreview.counts?.readyToActivate ?? kwGenPreview.counts?.valid ?? 0}</Pill>
+                  <Pill color="red">Exact KW conflicts: {kwGenPreview.counts?.exactKeywordConflicts ?? 0}</Pill>
+                  <Pill color="amber">Variation conflicts: {kwGenPreview.counts?.anchorVariationConflicts ?? 0}</Pill>
+                  <Pill color="amber">Semantic review: {kwGenPreview.counts?.potentialSemanticConflicts ?? 0}</Pill>
+                  <Pill color="red">Canonical conflicts: {kwGenPreview.counts?.canonicalConflicts ?? 0}</Pill>
+                  <Pill color="red">Primary intent: {kwGenPreview.counts?.incorrectPrimaryIntent ?? 0}</Pill>
+                  <Pill color="amber">Category mismatch: {kwGenPreview.counts?.categoryMismatch ?? 0}</Pill>
+                  <Pill color="amber">Manual review: {kwGenPreview.counts?.manualReviewRequired ?? 0}</Pill>
+                  <Pill color="red">Blocked: {kwGenPreview.counts?.blocked ?? 0}</Pill>
+                  {(kwGenPreview.canonicalAliasesExcluded > 0) && (
+                    <Pill color="teal">Canonical aliases skipped: {kwGenPreview.canonicalAliasesExcluded}</Pill>
+                  )}
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
@@ -5236,28 +5284,45 @@ export default function InternalLinksManager() {
                     <input
                       value={kwGenSearch}
                       onChange={(e) => setKwGenSearch(e.target.value)}
-                      placeholder="Filter generated keywords or URLs…"
-                      style={{ ...inputStyle, width: 220 }}
+                      placeholder="Filter keywords, variations, URLs, or conflicts…"
+                      style={{ ...inputStyle, width: 240 }}
                     />
                     <select value={kwGenFilter} onChange={(e) => setKwGenFilter(e.target.value)} style={{ ...inputStyle, width: "auto" }}>
-                      <option value="all">All statuses</option>
-                      <option value="valid">Valid only</option>
-                      <option value="conflict">Collisions</option>
-                      <option value="duplicate">Duplicates</option>
+                      <option value="all">All candidates ({kwGenPreview.candidates?.length ?? 0})</option>
+                      <option value="valid">Ready to activate ({kwGenPreview.counts?.readyToActivate ?? kwGenPreview.counts?.valid ?? 0})</option>
+                      <option value="exact_keyword_conflict">Exact keyword conflicts ({kwGenPreview.counts?.exactKeywordConflicts ?? 0})</option>
+                      <option value="anchor_variation_conflict">Anchor variation conflicts ({kwGenPreview.counts?.anchorVariationConflicts ?? 0})</option>
+                      <option value="potential_semantic_conflict">Potential semantic conflicts ({kwGenPreview.counts?.potentialSemanticConflicts ?? 0})</option>
+                      <option value="canonical_conflict">Canonical conflicts ({kwGenPreview.counts?.canonicalConflicts ?? 0})</option>
+                      <option value="incorrect_primary_intent">Incorrect primary intent ({kwGenPreview.counts?.incorrectPrimaryIntent ?? 0})</option>
+                      <option value="category_mismatch">Category mismatch ({kwGenPreview.counts?.categoryMismatch ?? 0})</option>
+                      <option value="manual_review_required">Manual review required ({kwGenPreview.counts?.manualReviewRequired ?? 0})</option>
+                      <option value="blocked">Blocked ({kwGenPreview.counts?.blocked ?? 0})</option>
+                      <option value="duplicate">Duplicates ({kwGenPreview.counts?.duplicate ?? 0})</option>
                     </select>
+                    <button
+                      type="button"
+                      style={subtleButton}
+                      disabled={kwGenRevalidating || kwGenCommitBusy}
+                      onClick={() => revalidateKeywordQueue(kwGenPreview.candidates)}
+                    >
+                      {kwGenRevalidating ? <Loader2 size={13} className="adt-spin" /> : <RefreshCw size={13} />}
+                      {kwGenRevalidating ? "Revalidating…" : "Revalidate Queue"}
+                    </button>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "#475569" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "#475569" }}>
                       <input type="checkbox" checked={kwGenAllowConflicts} onChange={(e) => setKwGenAllowConflicts(e.target.checked)} />
-                      Include collisions
+                      Allow semantic review rows
                     </label>
                     <button
                       type="button"
                       style={subtleButton}
+                      disabled={kwGenRevalidating || kwGenCommitBusy}
                       onClick={() =>
                         setKwGenPreview((curr) => ({
                           ...curr,
-                          candidates: curr.candidates.map((c) => ({ ...c, approved: c.status === "valid" })),
+                          candidates: (curr.candidates || []).map((c) => ({ ...c, approved: Boolean(c.activationEligible) })),
                         }))
                       }
                     >
@@ -5266,10 +5331,11 @@ export default function InternalLinksManager() {
                     <button
                       type="button"
                       style={subtleButton}
+                      disabled={kwGenRevalidating || kwGenCommitBusy}
                       onClick={() =>
                         setKwGenPreview((curr) => ({
                           ...curr,
-                          candidates: curr.candidates.map((c) => ({ ...c, approved: false })),
+                          candidates: (curr.candidates || []).map((c) => ({ ...c, approved: false })),
                         }))
                       }
                     >
@@ -5278,94 +5344,163 @@ export default function InternalLinksManager() {
                   </div>
                 </div>
 
-                <div style={{ maxHeight: 370, overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 9 }}>
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 920 }}>
+                <div style={{ maxHeight: 410, overflow: "auto", border: "1px solid #e2e8f0", borderRadius: 9 }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 1080 }}>
                     <thead>
                       <tr style={{ background: "#f8fafc", color: "#475569", textAlign: "left" }}>
                         <th style={{ padding: 8, width: 32 }}>Pick</th>
-                        <th style={{ padding: 8 }}>Keyword (Editable)</th>
-                        <th style={{ padding: 8 }}>Anchor Variations (Editable)</th>
-                        <th style={{ padding: 8 }}>Type</th>
-                        <th style={{ padding: 8 }}>Destination &amp; Cluster</th>
-                        <th style={{ padding: 8 }}>Status</th>
+                        <th style={{ padding: 8, minWidth: 200 }}>Keyword (Editable)</th>
+                        <th style={{ padding: 8, minWidth: 270 }}>Anchor Variations (Click × to remove)</th>
+                        <th style={{ padding: 8, minWidth: 135 }}>Type &amp; Rule Cat</th>
+                        <th style={{ padding: 8, minWidth: 220 }}>Destination &amp; Topics</th>
+                        <th style={{ padding: 8, minWidth: 250 }}>Validation, Conflicts &amp; Ownership</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(kwGenPreview.candidates || [])
                         .filter((c) => {
-                          if (kwGenFilter !== "all" && c.status !== kwGenFilter) return false;
+                          if (kwGenFilter === "valid" && !c.activationEligible) return false;
+                          else if (kwGenFilter === "exact_keyword_conflict" && !(c.exactKeywordConflicts?.length > 0)) return false;
+                          else if (kwGenFilter === "anchor_variation_conflict" && !(c.anchorVariationConflicts?.length > 0)) return false;
+                          else if (kwGenFilter === "potential_semantic_conflict" && !(c.potentialSemanticConflicts?.length > 0)) return false;
+                          else if (kwGenFilter === "canonical_conflict" && c.validationStatus !== "canonical_conflict") return false;
+                          else if (kwGenFilter === "incorrect_primary_intent" && c.validationStatus !== "incorrect_primary_intent") return false;
+                          else if (kwGenFilter === "category_mismatch" && c.validationStatus !== "category_mismatch") return false;
+                          else if (kwGenFilter === "manual_review_required" && !c.manualReviewRequired) return false;
+                          else if (kwGenFilter === "blocked" && !c.isBlocked) return false;
+                          else if (kwGenFilter === "duplicate" && c.validationStatus !== "duplicate") return false;
+
                           if (kwGenSearch.trim()) {
-                            const hay = `${c.keyword} ${c.anchorVariationsRaw} ${c.destinationTitle} ${c.destinationPath} ${c.topicClusterName}`.toLowerCase();
+                            const hay = [
+                              c.keyword,
+                              c.anchorVariationsRaw,
+                              c.destinationTitle,
+                              c.destinationPath,
+                              c.destinationType,
+                              c.primaryTopic,
+                              c.topicClusterName,
+                              ...(c.conflictingPhrases || []),
+                              c.blockingReason || "",
+                            ]
+                              .join(" ")
+                              .toLowerCase();
                             if (!hay.includes(kwGenSearch.trim().toLowerCase())) return false;
                           }
                           return true;
                         })
                         .map((row) => {
-                          const selectable = row.status === "valid" || (row.status === "conflict" && kwGenAllowConflicts);
+                          const selectable = Boolean(
+                            row.activationEligible ||
+                              (kwGenAllowConflicts && row.validationStatus === "potential_semantic_conflict" && !row.isBlocked)
+                          );
+                          const conflictPhraseSet = new Set(
+                            (row.conflictingPhrases || []).map((p) => String(p).trim().toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim())
+                          );
+                          const statusColor = row.activationEligible
+                            ? "green"
+                            : row.validationStatus === "potential_semantic_conflict"
+                            ? "amber"
+                            : row.isBlocked
+                            ? "red"
+                            : "amber";
                           return (
-                            <tr key={`${row.rowNumber}-${row.destinationPath}`} style={{ borderTop: "1px solid #e2e8f0" }}>
+                            <tr key={`${row.rowNumber}-${row.destinationPath}`} style={{ borderTop: "1px solid #e2e8f0", verticalAlign: "top" }}>
                               <td style={{ padding: 8 }}>
                                 <input
                                   type="checkbox"
-                                  disabled={!selectable || kwGenCommitBusy}
+                                  disabled={!selectable || kwGenCommitBusy || kwGenRevalidating}
                                   checked={Boolean(row.approved && selectable)}
-                                  onChange={(e) =>
-                                    setKwGenPreview((curr) => ({
-                                      ...curr,
-                                      candidates: curr.candidates.map((item) =>
-                                        item.rowNumber === row.rowNumber ? { ...item, approved: e.target.checked } : item
-                                      ),
-                                    }))
-                                  }
+                                  onChange={(e) => updateCandidateRowLocal(row.rowNumber, { approved: e.target.checked })}
                                 />
                               </td>
                               <td style={{ padding: 8 }}>
                                 <input
                                   value={row.keyword}
                                   disabled={kwGenCommitBusy}
-                                  onChange={(e) =>
-                                    setKwGenPreview((curr) => ({
-                                      ...curr,
-                                      candidates: curr.candidates.map((item) =>
-                                        item.rowNumber === row.rowNumber ? { ...item, keyword: e.target.value } : item
-                                      ),
-                                    }))
-                                  }
+                                  onChange={(e) => updateCandidateRowLocal(row.rowNumber, { keyword: e.target.value })}
+                                  onBlur={() => revalidateKeywordQueue(kwGenPreview.candidates)}
                                   style={{ ...inputStyle, minHeight: 32, padding: "5px 8px", fontSize: 12 }}
                                 />
+                                {row.originalKeyword && row.originalKeyword.toLowerCase() !== String(row.keyword || "").toLowerCase() && (
+                                  <div style={{ marginTop: 3, fontSize: 10.5, color: "#64748b" }}>
+                                    Original: {row.originalKeyword}
+                                  </div>
+                                )}
                               </td>
                               <td style={{ padding: 8 }}>
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 5 }}>
+                                  {(row.anchorVariations || []).map((variation) => {
+                                    const vNorm = String(variation).trim().toLowerCase().replace(/[^a-z0-9\s]+/g, " ").replace(/\s+/g, " ").trim();
+                                    const isConflicting = conflictPhraseSet.has(vNorm);
+                                    return (
+                                      <span
+                                        key={variation}
+                                        style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          gap: 4,
+                                          padding: "2px 7px",
+                                          borderRadius: 999,
+                                          fontSize: 11,
+                                          background: isConflicting ? "#fef2f2" : "#f1f5f9",
+                                          color: isConflicting ? "#b91c1c" : "#334155",
+                                          border: `1px solid ${isConflicting ? "#fca5a5" : "#cbd5e1"}`,
+                                        }}
+                                        title={isConflicting ? "Conflicting variation — click × to remove" : variation}
+                                      >
+                                        <span>{variation}</span>
+                                        <button
+                                          type="button"
+                                          disabled={kwGenCommitBusy || kwGenRevalidating}
+                                          onClick={() => {
+                                            const remaining = (row.anchorVariations || []).filter((item) => item !== variation);
+                                            updateCandidateRowLocal(
+                                              row.rowNumber,
+                                              { anchorVariations: remaining, anchorVariationsRaw: remaining.join(", ") },
+                                              { revalidateAfter: true }
+                                            );
+                                          }}
+                                          aria-label={`Remove ${variation}`}
+                                          style={{
+                                            border: "none",
+                                            background: "transparent",
+                                            color: isConflicting ? "#b91c1c" : "#64748b",
+                                            cursor: "pointer",
+                                            padding: 0,
+                                            lineHeight: 1,
+                                            fontWeight: 800,
+                                          }}
+                                        >
+                                          ×
+                                        </button>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
                                 <input
                                   value={row.anchorVariationsRaw}
                                   disabled={kwGenCommitBusy}
                                   onChange={(e) => {
                                     const raw = e.target.value;
                                     const arr = raw.split(",").map((s) => s.trim()).filter(Boolean);
-                                    setKwGenPreview((curr) => ({
-                                      ...curr,
-                                      candidates: curr.candidates.map((item) =>
-                                        item.rowNumber === row.rowNumber
-                                          ? { ...item, anchorVariationsRaw: raw, anchorVariations: arr }
-                                          : item
-                                      ),
-                                    }));
+                                    updateCandidateRowLocal(row.rowNumber, { anchorVariationsRaw: raw, anchorVariations: arr });
                                   }}
-                                  style={{ ...inputStyle, minHeight: 32, padding: "5px 8px", fontSize: 11.5 }}
+                                  onBlur={() => revalidateKeywordQueue(kwGenPreview.candidates)}
+                                  placeholder="Comma-separated variations"
+                                  style={{ ...inputStyle, minHeight: 28, padding: "4px 7px", fontSize: 11 }}
                                 />
                               </td>
                               <td style={{ padding: 8 }}>
+                                <div style={{ marginBottom: 4 }}>
+                                  <Pill color={row.destinationType === "blog" ? "teal" : row.destinationType === "service" ? "green" : "gray"}>
+                                    {row.destinationType || "seo_page"}
+                                  </Pill>
+                                </div>
                                 <select
                                   value={row.category}
                                   disabled={kwGenCommitBusy}
-                                  onChange={(e) =>
-                                    setKwGenPreview((curr) => ({
-                                      ...curr,
-                                      candidates: curr.candidates.map((item) =>
-                                        item.rowNumber === row.rowNumber ? { ...item, category: e.target.value } : item
-                                      ),
-                                    }))
-                                  }
-                                  style={{ ...inputStyle, minHeight: 32, padding: "4px 6px", width: 105, fontSize: 11.5 }}
+                                  onChange={(e) => updateCandidateRowLocal(row.rowNumber, { category: e.target.value })}
+                                  style={{ ...inputStyle, minHeight: 30, padding: "4px 6px", width: 110, fontSize: 11.5 }}
                                 >
                                   <option value="category">category</option>
                                   <option value="service">service</option>
@@ -5374,17 +5509,48 @@ export default function InternalLinksManager() {
                               </td>
                               <td style={{ padding: 8 }}>
                                 <div style={{ fontWeight: 700, color: "#0f172a" }}>{row.destinationTitle}</div>
-                                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", marginTop: 2 }}>
+                                <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap", marginTop: 3 }}>
                                   <code style={{ fontSize: 11, color: "#0f766e" }}>{row.destinationPath}</code>
-                                  <Pill color="teal">{row.topicClusterName}</Pill>
+                                  <Pill color="teal">{row.primaryTopic || row.topicClusterName}</Pill>
                                   {row.isOrphan && <Pill color="red">Orphan</Pill>}
                                 </div>
+                                {(row.secondaryTopics?.length > 0) && (
+                                  <div style={{ marginTop: 3, fontSize: 10.5, color: "#64748b" }}>
+                                    Secondary: {row.secondaryTopics.join(", ")}
+                                  </div>
+                                )}
+                                {row.canonicalUrl && !row.canonicalUrl.endsWith(row.destinationPath) && (
+                                  <div style={{ marginTop: 2, fontSize: 10.5, color: "#b91c1c" }}>
+                                    Canonical: {row.canonicalUrl}
+                                  </div>
+                                )}
                               </td>
                               <td style={{ padding: 8 }}>
-                                <Pill color={row.status === "valid" ? "green" : row.status === "conflict" ? "amber" : "gray"}>{row.status}</Pill>
-                                {row.warnings?.map((w, idx) => (
-                                  <div key={idx} style={{ marginTop: 3, fontSize: 10.5, color: "#92400e" }}>{w}</div>
-                                ))}
+                                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                                  <Pill color={statusColor}>{row.validationStatus || row.status}</Pill>
+                                  {row.activationEligible && <Pill color="green">eligible</Pill>}
+                                  {row.manualReviewRequired && <Pill color="amber">review</Pill>}
+                                </div>
+                                {row.blockingReason && (
+                                  <div style={{ marginTop: 4, fontSize: 11, color: row.isBlocked ? "#b91c1c" : "#92400e", lineHeight: 1.35 }}>
+                                    {row.blockingReason}
+                                  </div>
+                                )}
+                                {(row.competingDestinations?.length > 0) && (
+                                  <div style={{ marginTop: 4, fontSize: 10.5, color: "#475569", background: "#f8fafc", padding: "4px 6px", borderRadius: 6, border: "1px solid #e2e8f0" }}>
+                                    <strong>Competing ({row.competingDestinations.length}):</strong>{" "}
+                                    {row.competingDestinations
+                                      .slice(0, 3)
+                                      .map((c) => `${c.path} [${c.conflictType}${c.ownershipScore != null ? ` · score ${c.ownershipScore}` : ""}]`)
+                                      .join("; ")}
+                                    {row.competingDestinations.length > 3 ? ` +${row.competingDestinations.length - 3} more` : ""}
+                                  </div>
+                                )}
+                                {row.preferredOwner?.reason && (
+                                  <div style={{ marginTop: 3, fontSize: 10.5, color: "#0f766e" }}>
+                                    <strong>Owner:</strong> {row.preferredOwner.reason}
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           );
@@ -5393,22 +5559,40 @@ export default function InternalLinksManager() {
                   </table>
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
-                  <button type="button" style={subtleButton} disabled={kwGenCommitBusy} onClick={() => setKwGenModalOpen(false)}>Cancel</button>
-                  <button
-                    type="button"
-                    style={primaryButton}
-                    disabled={
-                      kwGenCommitBusy ||
-                      !kwGenPreview.candidates?.some((c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts)))
-                    }
-                    onClick={commitGeneratedRules}
-                  >
-                    {kwGenCommitBusy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}
-                    {kwGenCommitBusy
-                      ? "Saving…"
-                      : `Activate Selected (${kwGenPreview.candidates.filter((c) => c.approved && (c.status === "valid" || (c.status === "conflict" && kwGenAllowConflicts))).length})`}
-                  </button>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 14 }}>
+                  <div style={{ fontSize: 11.5, color: "#64748b" }}>
+                    Server revalidates every row before saving · conflicting or blocked rows are never activated.
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button type="button" style={subtleButton} disabled={kwGenCommitBusy} onClick={() => setKwGenModalOpen(false)}>Cancel</button>
+                    <button
+                      type="button"
+                      style={primaryButton}
+                      disabled={
+                        kwGenCommitBusy ||
+                        kwGenRevalidating ||
+                        !kwGenPreview.candidates?.some(
+                          (c) =>
+                            c.approved &&
+                            (c.activationEligible ||
+                              (kwGenAllowConflicts && c.validationStatus === "potential_semantic_conflict" && !c.isBlocked))
+                        )
+                      }
+                      onClick={commitGeneratedRules}
+                    >
+                      {kwGenCommitBusy ? <Loader2 size={14} className="adt-spin" /> : <CheckCheck size={14} />}
+                      {kwGenCommitBusy
+                        ? "Saving…"
+                        : `Activate Selected (${
+                            kwGenPreview.candidates.filter(
+                              (c) =>
+                                c.approved &&
+                                (c.activationEligible ||
+                                  (kwGenAllowConflicts && c.validationStatus === "potential_semantic_conflict" && !c.isBlocked))
+                            ).length
+                          })`}
+                    </button>
+                  </div>
                 </div>
               </>
             )}

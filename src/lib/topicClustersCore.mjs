@@ -243,32 +243,39 @@ const LOCATION_PATTERNS = [
 // Clearly off-domain / non-ophthalmology entities that MUST NOT be forced into medical clusters
 const NON_OPHTHALMOLOGY_RE = /\b(gastric[\s-]+bypass|bariatric|nuclear[\s-]+medicine|pet[\s-]+ct|cholesterol|cardiac|orthopedic|kidney[\s-]+stone)\b/i;
 
-const KNOWN_ALIAS_NON_CANONICAL_PATHS = new Set([
-  "/services/cataract-service",
-  "/services/cataract",
-  "/services/cornea-refractive-service",
-  "/services/cornea-refractive",
-  "/services/computer-vision-syndrome",
-  "/services/dry-eyes-clinic",
-  "/services/dry-eyes",
-  "/services/contact-lens-service",
-  "/services/contact-lens",
-  "/services/myopia-clinic",
-  "/services/myopia",
-  "/services/pediatric-eye-service",
-  "/services/pediatric-eye",
-  "/services/orthoptics-service",
-  "/services/orthoptics",
-  "/services/vitreoretinal-service",
-  "/services/vitreoretinal",
-  "/services/glaucoma-service",
-  "/services/glaucoma",
-  "/cashlessfacility",
-  "/girjesh-kain",
-  "/rachana",
-  "/ramesh-kumar",
-  "/sujata-tomar",
-]);
+export const ALIAS_CANONICAL_OWNER = {
+  "/services/cataract-service": "/cataract-service",
+  "/services/cataract": "/cataract-service",
+  "/services/cornea-refractive-service": "/cornea-refractive-service",
+  "/services/cornea-refractive": "/cornea-refractive-service",
+  "/services/computer-vision-syndrome": "/computer-vision-syndrome",
+  "/services/dry-eyes-clinic": "/dry-eyes-clinic",
+  "/services/dry-eyes": "/dry-eyes-clinic",
+  "/services/contact-lens-service": "/contact-lens-service",
+  "/services/contact-lens": "/contact-lens-service",
+  "/services/myopia-clinic": "/myopia-clinic",
+  "/services/myopia": "/myopia-clinic",
+  "/services/pediatric-eye-service": "/pediatric-eye-service",
+  "/services/pediatric-eye": "/pediatric-eye-service",
+  "/services/orthoptics-service": "/orthoptics-service",
+  "/services/orthoptics": "/orthoptics-service",
+  "/services/vitreoretinal-service": "/vitreoretinal-service",
+  "/services/vitreoretinal": "/vitreoretinal-service",
+  "/services/glaucoma-service": "/glaucoma-service",
+  "/services/glaucoma": "/glaucoma-service",
+  "/cashlessfacility": "/cashless-facility",
+  "/girjesh-kain": "/doctors/girjesh-kain",
+  "/rachana": "/doctors/rachana",
+  "/ramesh-kumar": "/doctors/ramesh-kumar",
+  "/sujata-tomar": "/doctors/sujata-tomar",
+};
+
+const KNOWN_ALIAS_NON_CANONICAL_PATHS = new Set(Object.keys(ALIAS_CANONICAL_OWNER));
+
+export function resolveCanonicalAliasOwner(pathValue) {
+  const clean = String(pathValue || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  return ALIAS_CANONICAL_OWNER[clean] || null;
+}
 
 export function slugifyCategoryId(name) {
   return String(name || "")
@@ -430,19 +437,52 @@ export function classifyPageMultiDimensional(page, categories = DEFAULT_TOPIC_CA
     confidence = 96;
     reason = "Doctor or optometrist specialist profile page.";
   }
-  // 3. Hospital Information (About, Chairman, Cashless, Reviews, Contact, Appointment, Charitable)
+  // 3. Hospital Information (About, Chairman, Cashless, Mediclaim/Insurance, Reviews, Contact, Appointment, Charitable)
   else if (
     pathValue === "/" ||
-    /^\/(overview|chairman-message|contact-us|appointment|cashless-facility|cashlessfacility|charitable-wings|community-outreach|photo-gallery|video-gallery|testimonials|publications|eye-hospital-reviews|awards)/i.test(pathValue) ||
-    /\b(chairman[\s-]+message|cashless|charitable|community[\s-]+outreach|testimonials?|reviews?|awards?|book[\s-]+appointment|photo[\s-]+gallery|video[\s-]+gallery)\b/i.test(titleSlugInput)
+    /^\/(overview|chairman-message|contact-us|appointment|cashless-facility|cashlessfacility|charitable-wings|community-outreach|photo-gallery|video-gallery|testimonials|publications|eye-hospital-reviews|awards|mediclaim-eye-surgery)/i.test(pathValue) ||
+    /\b(chairman[\s-]+message|cashless|charitable|community[\s-]+outreach|testimonials?|reviews?|awards?|book[\s-]+appointment|photo[\s-]+gallery|video[\s-]+gallery)\b/i.test(titleSlugInput) ||
+    (/\b(mediclaim|tpa|health[\s-]+insurance)\b/i.test(titleSlugInput) && !/\b(cataract|glaucoma|retina|lasik|cornea)\b/i.test(titleSlugInput))
   ) {
     primaryCategory = "hospital_information";
-    if (/cashless|insurance/i.test(titleSlugInput)) subcategory = "Cashless, Insurance & Billing";
+    if (/cashless|insurance|mediclaim|tpa/i.test(titleSlugInput)) subcategory = "Cashless, Insurance & Billing";
     else if (/charitable|community|outreach/i.test(titleSlugInput)) subcategory = "Charitable & Community Outreach";
     else if (/appointment|contact|review|testimonial|award/i.test(titleSlugInput)) subcategory = "Appointments, Contact & Reviews";
     else subcategory = "About, Leadership & Facilities";
     confidence = 94;
-    reason = "Institutional, cashless, facility, or contact information page.";
+    reason = "Institutional, cashless/mediclaim insurance, facility, or contact information page.";
+  }
+  // 3B. Broad Eye Checkup Camps & Preventive Screening (must NOT fall back to Cataract just because keywords mention cataract screening)
+  else if (
+    /\b(free[\s-]+eye[\s-]+checkup|eye[\s-]+checkup[\s-]+camp|eye[\s-]+camp|screening[\s-]+camp|senior[\s-]+citizen[\s-]+eye|corporate[\s-]+eye|pre[\s-]+employment[\s-]+eye)\b/i.test(titleSlugInput) &&
+    !/\b(cataract|glaucoma|retina)\b/i.test(titleSlugInput)
+  ) {
+    primaryCategory = "diagnostics";
+    subcategory = "Senior, Corporate & Pre-Employment Checkups";
+    if (/camp|free/i.test(titleSlugInput)) secondarySet.add("general_eye_care");
+    confidence = 93;
+    reason = "Title/slug covers general diagnostic eye screening or community checkup camp.";
+  }
+  // 3C. Broad Congenital & Pediatric Eye Disorders (before cataract/glaucoma keyword fallback)
+  else if (
+    /\b(congenital[\s-]+eye[\s-]+disease|newborn[\s-]+eye|infant[\s-]+eye|baby[\s-]+eye[\s-]+problem)\b/i.test(titleSlugInput) &&
+    !/\b(cataract|glaucoma)\b/i.test(titleSlugInput)
+  ) {
+    primaryCategory = "pediatric_eye_care";
+    subcategory = "Pediatric Ophthalmology";
+    confidence = 93;
+    reason = "Title/slug covers broad congenital/pediatric eye disease management.";
+  }
+  // 3D. Refractive Astigmatism (unless specific to cataract or contact lens)
+  else if (
+    /\bastigmatism\b/i.test(titleSlugInput) &&
+    !/\b(cataract|contact[\s-]+lens|toric[\s-]+iol)\b/i.test(titleSlugInput)
+  ) {
+    primaryCategory = "lasik";
+    subcategory = "Spectacle Prescription & Refraction";
+    secondarySet.add("cornea");
+    confidence = 91;
+    reason = "Title/slug targets astigmatism refractive correction.";
   }
   // 4. Oculoplasty & Tear Duct / Eyelid Procedures (check before general cornea/dry-eye)
   else if (/\b(oculoplasty|dcr[\s-]+surgery|blocked[\s-]+tear[\s-]+duct|ptosis|chalazion|stye|eyelid|pterygium|orbital|blepharoplasty)\b/i.test(titleSlugInput)) {
@@ -551,7 +591,7 @@ export function classifyPageMultiDimensional(page, categories = DEFAULT_TOPIC_CA
       } else if (primaryCategory === "pediatric_eye_care") {
         subcategory = "Pediatric Ophthalmology";
       }
-    } else if (/\b(red[\s-]+eye|allergy|itchy|blurred[\s-]+vision|double[\s-]+vision|winter[\s-]+eye|eye[\s-]+care|eye[\s-]+doctor|eye[\s-]+specialist|best[\s-]+eye[\s-]+hospital|eye[\s-]+care[\s-]+centre|eye[\s-]+hospital[\s-]+(?:in|near))\b/i.test(titleSlugInput)) {
+    } else if (/\b(red[\s-]+eye|allergy|itchy|blurred[\s-]+vision|double[\s-]+vision|winter[\s-]+eye|eye[\s-]+care|eye[\s-]+doctor|eye[\s-]+specialist|best[\s-]+eye[\s-]+hospital|eye[\s-]+care[\s-]+centre|eye[\s-]+hospital[\s-]+(?:in|near)|eye[\s-]+clinic|eye[\s-]+emergency|comprehensive[\s-]+eye|ophthalmolog|vision[\s-]+problem)\b/i.test(titleSlugInput)) {
       // Distinguish regional catchment / hospital location pages from general clinical symptom pages
       if (/\b(near|eye[\s-]+hospital[\s-]+(?:in|near)|eye[\s-]+doctor[\s-]+(?:in|near)|eye[\s-]+specialist[\s-]+(?:in|near)|best[\s-]+eye[\s-]+hospital|private[\s-]+eye[\s-]+hospital|eye[\s-]+care[\s-]+centre)\b/i.test(titleSlugInput)) {
         primaryCategory = "locations";
@@ -570,18 +610,33 @@ export function classifyPageMultiDimensional(page, categories = DEFAULT_TOPIC_CA
         reason = "General symptom or preventive eye wellness page.";
       }
     } else {
-      // Uncertain entity fallback: check secondary evidence in keywords/headings before forcing anything
-      const kwProfile = keywords ? detectTopicProfileFromText(keywords, "") : null;
+      // Only fall back to keywords if heading/title signals aren't broad/unrelated; keep confidence moderate for manual review
+      const kwProfile = keywords ? detectTopicProfileFromText(`${headingText} ${keywords}`, "") : null;
       if (kwProfile && clusterMap[kwProfile.topicCluster]) {
         primaryCategory = clusterMap[kwProfile.topicCluster];
-        confidence = 68;
-        reason = `Low-confidence match via keywords (${primaryCategory.replaceAll("_", " ")}); review recommended.`;
+        confidence = 65;
+        reason = `Secondary metadata match (${primaryCategory.replaceAll("_", " ")}); manual review recommended.`;
       } else {
         primaryCategory = null;
         confidence = 30;
         reason = "Uncertain topic or non-standard page; left uncategorized to avoid wrong cluster assignment.";
       }
     }
+  }
+
+  // Secondary clinical relationships (when title/keywords legitimately bridge topics)
+  if (primaryCategory === "pediatric_eye_care" && /\bcongenital[\s-]+eye\b/i.test(titleSlugInput)) {
+    if (/\bcataract\b/i.test(keywords)) secondarySet.add("cataract");
+    if (/\bglaucoma\b/i.test(keywords)) secondarySet.add("glaucoma");
+  }
+  if (primaryCategory === "lasik" && /\bastigmatism\b/i.test(titleSlugInput) && /\bcataract|toric\b/i.test(keywords)) {
+    secondarySet.add("cataract");
+  }
+  if (primaryCategory === "diagnostics" && /\bcheckup|camp|screening\b/i.test(titleSlugInput) && /\bcataract\b/i.test(keywords)) {
+    secondarySet.add("cataract");
+  }
+  if (primaryCategory === "hospital_information" && /\bmediclaim|insurance\b/i.test(titleSlugInput) && /\bcataract\b/i.test(keywords)) {
+    secondarySet.add("cataract");
   }
 
   // Add secondary category dimensions automatically (e.g., Location + Blog Patient Resource)

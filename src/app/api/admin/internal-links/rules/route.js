@@ -67,8 +67,15 @@ export async function GET() {
         orderBy: { h1Title: "asc" },
       }),
     ]);
+    const activeCount = rules.filter((r) => r.active).length;
+    const inactiveCount = rules.length - activeCount;
     return NextResponse.json({
       rules,
+      stats: {
+        totalCount: rules.length,
+        activeCount,
+        inactiveCount,
+      },
       pages: pages.filter((page) => canonicalTarget(page, SITE_URL)),
     });
   } catch (error) {

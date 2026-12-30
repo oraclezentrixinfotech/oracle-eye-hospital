@@ -5,6 +5,7 @@ import {
   commitGeneratedKeywordRules,
   exportGeneratedKeywordCandidates,
   generateKeywordRuleCandidates,
+  revalidateKeywordRuleCandidates,
 } from "@/lib/internalLinkingKeywordGenerator";
 
 export const dynamic = "force-dynamic";
@@ -26,6 +27,14 @@ export async function POST(request) {
       return NextResponse.json({ mode: "preview", ...result });
     }
 
+    if (mode === "revalidate") {
+      if (!Array.isArray(body?.rows)) {
+        return NextResponse.json({ error: "Expected rows array for revalidation." }, { status: 400 });
+      }
+      const res = await revalidateKeywordRuleCandidates(body.rows);
+      return NextResponse.json({ mode: "revalidate", ...res });
+    }
+
     if (mode === "commit") {
       if (!Array.isArray(body?.rows) || !body.rows.length) {
         return NextResponse.json({ error: "Select at least one generated keyword mapping to save." }, { status: 400 });
@@ -34,7 +43,7 @@ export async function POST(request) {
         return NextResponse.json({ error: "Activation is limited to 1,000 mappings per batch." }, { status: 400 });
       }
       const res = await commitGeneratedKeywordRules(body.rows, {
-        allowConflicts: Boolean(body.allowConflicts),
+        allowSemanticReview: Boolean(body.allowSemanticReview ?? body.allowConflicts),
       });
       if (!res.ok) {
         return NextResponse.json(res, { status: 422 });
@@ -43,14 +52,18 @@ export async function POST(request) {
     }
 
     if (mode === "export") {
-      const rows = Array.isArray(body?.rows)
-        ? body.rows
-        : (
-            await generateKeywordRuleCandidates({
-              scope: body?.scope || "missing_all",
-              categoryIds: Array.isArray(body?.categoryIds) ? body.categoryIds : [],
-            })
-          ).candidates;
+      let rows = Array.isArray(body?.rows) ? body.rows : null;
+      if (rows) {
+        const reval = await revalidateKeywordRuleCandidates(rows);
+        rows = reval.candidates;
+      } else {
+        rows = (
+          await generateKeywordRuleCandidates({
+            scope: body?.scope || "missing_all",
+            categoryIds: Array.isArray(body?.categoryIds) ? body.categoryIds : [],
+          })
+        ).candidates;
+      }
       const format = body?.format === "csv" ? "csv" : "xlsx";
       const file = exportGeneratedKeywordCandidates(rows, format);
       return new NextResponse(file.buffer, {
@@ -68,7 +81,7 @@ export async function POST(request) {
     return handleInternalLinkApiError(
       "POST /api/admin/internal-links/rules/generate",
       error,
-      "Failed to generate missing keyword rules."
+      "Failed to process keyword generator request."
     );
   }
 }
