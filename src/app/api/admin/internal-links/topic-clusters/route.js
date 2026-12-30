@@ -5,12 +5,15 @@ import {
   assignPagesToTopicCategory,
   createTopicCategory,
   createTopicSubcategory,
+  exportCategorySourceDiagnostics,
   findCategorySources,
+  generateCategorySourceOpportunities,
   mergeTopicCategories,
   queryTopicClusters,
   runAutomaticTopicClassification,
   setCategoryPillarPage,
   updateTopicCategory,
+  validateCategorySourceMatches,
 } from "@/lib/topicClustersService";
 
 export const dynamic = "force-dynamic";
@@ -134,6 +137,41 @@ export async function POST(request) {
         batchSize: body?.batchSize ? Number(body.batchSize) : 2,
       });
       return NextResponse.json(result);
+    }
+
+    if (action === "validate_category_sources") {
+      const result = await validateCategorySourceMatches({
+        matches: Array.isArray(body?.matches) ? body.matches : [],
+      });
+      return NextResponse.json(result);
+    }
+
+    if (action === "generate_category_opportunities") {
+      if (!Array.isArray(body?.matches) || !body.matches.length) {
+        return NextResponse.json({ error: "Select at least one validated source match to generate opportunities." }, { status: 400 });
+      }
+      const result = await generateCategorySourceOpportunities({
+        matches: body.matches,
+        categoryId: body?.categoryId || null,
+      });
+      return NextResponse.json(result);
+    }
+
+    if (action === "export_category_sources") {
+      const format = body?.format === "csv" ? "csv" : "xlsx";
+      const file = exportCategorySourceDiagnostics({
+        results: Array.isArray(body?.results) ? body.results : [],
+        summary: body?.summary || null,
+        format,
+      });
+      return new NextResponse(file.buffer, {
+        status: 200,
+        headers: {
+          "Content-Type": file.contentType,
+          "Content-Disposition": `attachment; filename="oracle-eye-source-discovery.${file.ext}"`,
+          "Cache-Control": "no-store",
+        },
+      });
     }
 
     return NextResponse.json({ error: "Unknown topic cluster action." }, { status: 400 });

@@ -796,3 +796,129 @@ test("keyword generator regression: detects all 27 conflicting phrases across 33
   const generalPage = { path: "/cataract-service", title: "Cataract Service", primaryTopic: "cataract" };
   assert.ok(computeOwnershipScore(costPage, "cataract surgery cost").score > computeOwnershipScore(generalPage, "cataract surgery cost").score);
 });
+
+test("cataract specialized destinations (Laser, Micro Incision) never steal generic 'cataract surgery' from active canonical owner", () => {
+  const mainCataract = {
+    path: "/cataract-surgery-in-moradabad",
+    slug: "cataract-surgery-in-moradabad",
+    title: "Cataract Surgery in Moradabad",
+    keywords: "cataract surgery, phaco surgery",
+    category: "seo_page",
+  };
+  const serviceCataract = {
+    path: "/cataract-service",
+    slug: "cataract-service",
+    title: "Cataract Service",
+    keywords: "cataract treatment",
+    category: "service",
+  };
+  const laserCataract = {
+    path: "/laser-cataract-surgery-in-moradabad",
+    slug: "laser-cataract-surgery-in-moradabad",
+    title: "Laser Cataract Surgery in Moradabad for Clearer, Safer Vision",
+    keywords: "laser cataract surgery",
+    category: "seo_page",
+  };
+  const micsCataract = {
+    path: "/micro-incision-cataract-surgery-in-moradabad",
+    slug: "micro-incision-cataract-surgery-in-moradabad",
+    title: "Micro Incision Cataract Surgery in Moradabad",
+    keywords: "micro incision cataract surgery",
+    category: "seo_page",
+  };
+
+  const allActiveRules = [
+    {
+      id: 383,
+      active: true,
+      keyword: "cataract surgery",
+      anchorVariations: ["cataract operation", "cataract surgery in Moradabad"],
+      destination: { path: "/cataract-surgery-in-moradabad", title: "Cataract Surgery in Moradabad" },
+    },
+    {
+      id: 542,
+      active: true,
+      keyword: "laser cataract surgery",
+      anchorVariations: ["laser cataract surgery in Moradabad"],
+      destination: { path: "/laser-cataract-surgery-in-moradabad", title: "Laser Cataract Surgery in Moradabad" },
+    },
+    {
+      id: 549,
+      active: true,
+      keyword: "micro incision cataract surgery",
+      anchorVariations: ["micro incision cataract surgery in Moradabad"],
+      destination: { path: "/micro-incision-cataract-surgery-in-moradabad", title: "Micro Incision Cataract Surgery in Moradabad" },
+    },
+  ];
+
+  // 1. Laser Cataract and MICS must NOT get generic "cataract surgery" phrase
+  const laserPhrases = phrasesForDestination(laserCataract, [allActiveRules[1]], { includeSynonyms: true, allActiveRules })
+    .map((p) => p.phrase.toLowerCase());
+  const micsPhrases = phrasesForDestination(micsCataract, [allActiveRules[2]], { includeSynonyms: true, allActiveRules })
+    .map((p) => p.phrase.toLowerCase());
+  const servicePhrases = phrasesForDestination(serviceCataract, [], { includeSynonyms: true, allActiveRules })
+    .map((p) => p.phrase.toLowerCase());
+
+  assert.ok(!laserPhrases.includes("cataract surgery"), "Laser Cataract must not steal 'cataract surgery'");
+  assert.ok(!micsPhrases.includes("cataract surgery"), "Micro Incision Cataract must not steal 'cataract surgery'");
+  assert.ok(!servicePhrases.includes("cataract surgery"), "Cataract Service must not steal active-rule-owned 'cataract surgery'");
+  assert.ok(laserPhrases.includes("laser cataract surgery"));
+  assert.ok(micsPhrases.includes("micro incision cataract surgery"));
+
+  // 2. General paragraph without laser/MICS context must hard-reject generic "cataract surgery" for specialized pages
+  const genericSource = seoPage({ slug: "senior-care", h1Title: "Senior Eye Care" });
+  const genericParagraph = "Many older adults need timely cataract surgery to restore comfortable reading and driving vision.";
+  const evalLaser = evaluateSuggestionRelevance({
+    source: genericSource,
+    destination: laserCataract,
+    anchorPhrase: "cataract surgery",
+    paragraphText: genericParagraph,
+    sectionHeading: "Cataract Overview",
+  });
+  const evalMics = evaluateSuggestionRelevance({
+    source: genericSource,
+    destination: micsCataract,
+    anchorPhrase: "cataract surgery",
+    paragraphText: genericParagraph,
+    sectionHeading: "Cataract Overview",
+  });
+  const evalMain = evaluateSuggestionRelevance({
+    source: genericSource,
+    destination: mainCataract,
+    anchorPhrase: "cataract surgery",
+    paragraphText: genericParagraph,
+    sectionHeading: "Cataract Overview",
+    matchType: "explicit_rule",
+    isRuleMatch: true,
+  });
+
+  assert.equal(evalLaser.valid, false);
+  assert.equal(evalLaser.score, 0);
+  assert.equal(evalMics.valid, false);
+  assert.equal(evalMics.score, 0);
+  assert.equal(evalMain.valid, true);
+  assert.ok(evalMain.score >= 90);
+});
+
+test("adaptive capacity policy allows eligible opportunities above fixed limit (e.g. 6/8 on 900+ word page) while respecting fixed mode when set", () => {
+  const longProse = Array.from({ length: 115 }, () => "Modern phacoemulsification cataract surgery with intraocular lens planning.").join(" "); // ~920 words -> adaptive limit 8
+  const existingLinks = [1, 2, 3, 4, 5, 6].map((n) => `<a href="${origin}/link-${n}">topic ${n}</a>`).join(" ");
+  const longSource = seoPage({
+    slug: "cataract-comprehensive-guide",
+    h1Title: "Comprehensive Cataract Surgery Guide",
+    canonicalUrl: `${origin}/cataract-comprehensive-guide`,
+    sections: [{ id: "main", content: `<p>${longProse}</p><p>${existingLinks}</p>` }],
+  });
+
+  const snap = extractPageScanSnapshot(longSource, origin, { excludeNonContextualFromLimit: true });
+  assert.equal(snap.currentInternalCount, 6);
+
+  const fixedCap = resolvePageLinkCapacity(longSource, { mode: "fixed", fixedMaxLinks: 5 }, snap);
+  assert.equal(fixedCap.maxLinks, 5);
+  assert.equal(snap.currentInternalCount >= fixedCap.maxLinks, true, "Fixed 5-link limit blocks page with 6 links");
+
+  const adaptiveCap = resolvePageLinkCapacity(longSource, { mode: "adaptive", fixedMaxLinks: 5 }, snap);
+  assert.equal(adaptiveCap.effectiveMode, "adaptive");
+  assert.equal(adaptiveCap.maxLinks, 8);
+  assert.equal(snap.currentInternalCount < adaptiveCap.maxLinks, true, "Adaptive 8-link limit preserves 2 remaining slots");
+});

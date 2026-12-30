@@ -187,8 +187,15 @@ const TOPIC_RULES = [
       { id: "cataract_cost_insurance", re: /\b(cost|price|insurance|cashless|mediclaim|tpa|emi|ayushman)\b/i, terms: ["cataract surgery cost", "cataract surgery insurance", "cashless cataract surgery"] },
       { id: "cataract_checkup", re: /\b(cataract[\s-]+(?:checkup|test|screening|exam(?:ination)?))\b/i, terms: ["cataract checkup", "cataract eye examination"] },
       { id: "cataract_surgeon", re: /\b(cataract[\s-]+(?:surgeon|doctor|specialist))\b/i, terms: ["cataract surgeon", "best cataract surgeon", "cataract specialist"] },
-      { id: "cataract_ai", re: /\b(ai[\s-]+(?:assisted[\s-]+)?cataract|robotic[\s-]+cataract|femto(?:second)?[\s-]+(?:laser[\s-]+)?cataract)\b/i, terms: ["ai assisted cataract surgery", "ai cataract surgery", "femto laser cataract surgery"] },
-      { id: "cataract_surgery", re: /./i, terms: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "laser cataract surgery", "micro incision cataract surgery", "cataract service"] },
+      { id: "cataract_hospital", re: /\bcataract[\s-]+hospital\b/i, terms: ["cataract hospital", "cataract eye hospital"] },
+      { id: "cataract_ai", re: /\b(ai[\s-]+(?:assisted[\s-]+)?cataract|robotic[\s-]+cataract)\b/i, terms: ["ai assisted cataract surgery", "ai cataract surgery"] },
+      { id: "laser_cataract", re: /\b(laser[\s-]+cataract|femto(?:second)?[\s-]+(?:laser[\s-]+)?cataract)\b/i, terms: ["laser cataract surgery", "femto laser cataract surgery"] },
+      { id: "micro_incision_cataract", re: /\b(micro[\s-]+incision[\s-]+cataract|mics[\s-]+cataract|phakonit)\b/i, terms: ["micro incision cataract surgery", "mics cataract surgery"] },
+      { id: "stitchless_cataract", re: /\bstitchless[\s-]+cataract\b/i, terms: ["stitchless cataract surgery"] },
+      { id: "diabetic_cataract", re: /\bcataract.*diabet|diabet.*cataract\b/i, terms: ["cataract surgery for diabetic patients"] },
+      { id: "astigmatism_cataract", re: /\bcataract.*astigmatism|astigmatism.*cataract\b/i, terms: ["cataract surgery with astigmatism correction"] },
+      { id: "centurion_cataract", re: /\bcenturion[\s-]+vision\b/i, terms: ["centurion vision system cataract surgery"] },
+      { id: "cataract_surgery", re: /./i, terms: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "cataract service"] },
     ],
   },
   {
@@ -253,7 +260,7 @@ const STRICT_SYNONYM_GROUPS = [
   {
     cluster: "cataract",
     subtopic: "cataract_surgery",
-    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phaco|stitchless[\s-]+cataract|micro[\s-]+incision[\s-]+cataract)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|test|screening|camp|second[\s-]+opinion|winter|review|diabetic|glaucoma|both[\s-]+eyes|bilateral|monofocal|multifocal|trifocal|edof|toric|foldable|pediatric|congenital|yag|surgeon|doctor|specialist|ai[\s-]+|robotic|femto|astigmatism|after|when|symptoms|causes|understanding|vs\.?|hospital)\b/i.test(titleSlug),
+    trigger: (titleSlug) => /\b(cataract[\s-]+(?:surgery|service|operation)|phacoemulsification|phaco[\s-]+surgery)\b/i.test(titleSlug) && !/\b(cost|price|insurance|cashless|checkup|test|screening|camp|second[\s-]+opinion|winter|review|diabetic|glaucoma|both[\s-]+eyes|bilateral|monofocal|multifocal|trifocal|edof|toric|foldable|pediatric|congenital|yag|surgeon|doctor|specialist|ai[\s-]+|robotic|femto|laser|micro[\s-]+incision|mics|stitchless|centurion|astigmatism|after|when|symptoms|causes|understanding|vs\.?|hospital)\b/i.test(titleSlug),
     phrases: ["cataract surgery", "phacoemulsification", "phaco surgery", "cataract operation", "blade-free cataract surgery"],
   },
   {
@@ -534,7 +541,14 @@ const SPECIALIZED_SUBTOPIC_META = {
   foldable_iol: { label: "Foldable IOL", cueRe: /\bfoldable\b/i },
   cataract_checkup: { label: "Cataract Checkup & Screening", cueRe: /\b(checkup|test|screening|exam(?:ination)?)\b/i },
   cataract_surgeon: { label: "Cataract Surgeon / Specialist", cueRe: /\b(surgeon|doctor|specialist)\b/i },
+  cataract_hospital: { label: "Cataract Hospital", cueRe: /\bcataract[\s-]+hospital\b/i },
   cataract_ai: { label: "AI-Assisted / Robotic Cataract Surgery", cueRe: /\b(ai[\s-]+|robotic|femto)\b/i },
+  laser_cataract: { label: "Laser / Femto Cataract Surgery", cueRe: /\b(laser[\s-]+cataract|femto(?:second)?[\s-]+(?:laser[\s-]+)?cataract)\b/i },
+  micro_incision_cataract: { label: "Micro Incision Cataract Surgery (MICS)", cueRe: /\b(micro[\s-]+incision|mics\b|phakonit)\b/i },
+  stitchless_cataract: { label: "Stitchless Cataract Surgery", cueRe: /\bstitchless\b/i },
+  diabetic_cataract: { label: "Cataract Surgery for Diabetic Patients", cueRe: /\bdiabet(?:ic|es)\b/i },
+  astigmatism_cataract: { label: "Cataract Surgery with Astigmatism Correction", cueRe: /\bastigmatism\b/i },
+  centurion_cataract: { label: "Centurion Vision System Cataract Surgery", cueRe: /\bcenturion\b/i },
   toric_iol: { label: "Toric IOL", cueRe: /\btoric\b/i },
   yag_capsulotomy: { label: "YAG Laser Capsulotomy", cueRe: /\b(yag|capsulotomy|posterior[\s-]+capsul|pco\b)\b/i },
   pediatric_cataract: { label: "Pediatric Cataract Surgery", cueRe: /\b(pediatric|congenital|child(?:ren)?)\b/i },
@@ -754,8 +768,35 @@ export function detectAnchorIntentAndTopic(anchorPhrase) {
   };
 }
 
-export function buildValidatedDestinationPhrases(destination, rules = [], { includeSynonyms = true } = {}) {
+function buildActiveRuleOwnershipMap(allActiveRules = []) {
+  const map = new Map();
+  for (const r of allActiveRules || []) {
+    if (!r || r.active === false) continue;
+    const ownerPath = String(
+      r.destination?.path || (r.targetPage?.slug ? `/${r.targetPage.slug}` : r.destinationPath || "")
+    )
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    if (!ownerPath) continue;
+    const phrases = [r.keyword, ...(Array.isArray(r.anchorVariations) ? r.anchorVariations : [])];
+    for (const raw of phrases) {
+      const norm = String(raw || "").trim().toLowerCase().replace(/\s+/g, " ");
+      if (norm.length < 3) continue;
+      if (!map.has(norm)) map.set(norm, new Set());
+      map.get(norm).add(ownerPath);
+    }
+  }
+  return map;
+}
+
+export function buildValidatedDestinationPhrases(
+  destination,
+  rules = [],
+  { includeSynonyms = true, allActiveRules = null } = {}
+) {
   const profile = buildDestinationTopicProfile(destination);
+  const ownedMap = Array.isArray(allActiveRules) ? buildActiveRuleOwnershipMap(allActiveRules) : null;
+  const destPathClean = String(profile.path || "").replace(/\/+$/, "").toLowerCase();
   const candidates = [];
 
   // 1. Validated explicit keyword-to-URL rules
@@ -840,6 +881,11 @@ export function buildValidatedDestinationPhrases(destination, rules = [], { incl
       const key = entry.phrase.toLowerCase();
       if (seen.has(key)) return false;
       seen.add(key);
+      // Enforce canonical keyword ownership: auto-derived phrases MUST NOT steal phrases explicitly owned by another active rule
+      if (!entry.isRuleMatch && ownedMap && ownedMap.has(key)) {
+        const owners = ownedMap.get(key);
+        if (!owners.has(destPathClean)) return false;
+      }
       // Pre-screen obvious intent/topic mismatches even on candidate phrase generation
       const quickCheck = checkAnchorDestinationCompatibility(entry.phrase, profile, { isRuleMatch: entry.isRuleMatch });
       return quickCheck.compatible;

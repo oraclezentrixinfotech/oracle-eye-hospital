@@ -4141,6 +4141,28 @@ export default function InternalLinksManager() {
           onFindPageOpportunities={runOrphanOpportunityDiscovery}
           onOpenLinkDetails={openPageLinkDetails}
           onOpenKeywordGenerator={openKeywordGeneratorModal}
+          onOpportunitiesGenerated={() => Promise.all([loadDashboard(), loadSuggestions()])}
+          onViewCreatedOpportunities={({ categoryId } = {}) => {
+            const CLUSTER_TO_TOPIC_MAP = {
+              cataract: "cataract",
+              retina: "retina",
+              glaucoma: "glaucoma",
+              cornea: "cornea",
+              lasik: "lasik_refractive",
+              dry_eye: "dry_eye",
+              contact_lens: "contact_lenses",
+              pediatric_eye_care: "pediatric_eye",
+              squint: "squint_orthoptics",
+              diagnostics: "diagnostic_tests",
+              doctors: "doctor_profile",
+              locations: "hospital_location",
+            };
+            const mappedTopic = categoryId && CLUSTER_TO_TOPIC_MAP[categoryId] ? CLUSTER_TO_TOPIC_MAP[categoryId] : "all";
+            setSuggestionStatus("all_pending");
+            setSuggestionTopic(mappedTopic);
+            setSuggestionPage(1);
+            selectTab("opportunities");
+          }}
           globalBusy={busy}
         />
       )}

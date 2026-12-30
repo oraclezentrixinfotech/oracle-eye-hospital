@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Eye,
   FileText,
   FolderTree,
   GitMerge,
@@ -106,6 +107,8 @@ export default function TopicClustersTab({
   onFindPageOpportunities,
   onOpenLinkDetails,
   onOpenKeywordGenerator,
+  onOpportunitiesGenerated,
+  onViewCreatedOpportunities,
   globalBusy,
 }) {
   const [subTab, setSubTab] = useState("categories"); // categories | pages | map | diagnostics
@@ -357,10 +360,23 @@ export default function TopicClustersTab({
     if (busy || catSourcesLockRef.current) return;
     catSourcesLockRef.current = true;
     setBusy(true);
-    setCatSourcesModal({ loading: true, title, results: [] });
+    setCatSourcesModal({
+      loading: true,
+      title,
+      categoryId,
+      results: [],
+      summary: null,
+      capacityPolicy: null,
+      selectedIds: [],
+      validating: false,
+      generating: false,
+      generationResult: null,
+    });
     let offset = 0;
     let done = false;
     const results = [];
+    let mergedSummary = null;
+    let lastCapacityPolicy = null;
     let totalCats = allCategories ? categories.length : 1;
     let processedCats = 0;
 
@@ -373,11 +389,25 @@ export default function TopicClustersTab({
             categoryId,
             allCategories,
             offset,
-            batchSize: 2,
+            batchSize: allCategories ? 1 : 2,
           }),
         });
         totalCats = Number(batch.totalCategories || totalCats);
         processedCats += Number(batch.processedCategories || 0);
+        if (batch.capacityPolicy) lastCapacityPolicy = batch.capacityPolicy;
+        if (batch.summary) {
+          if (!mergedSummary) {
+            mergedSummary = { ...batch.summary };
+          } else {
+            for (const [k, v] of Object.entries(batch.summary)) {
+              if (["totalSourcesScanned", "editableSourcesWithSpareCapacity", "editableSourcesAtLimit", "readOnlySourcesScanned", "activeKeywordRulesLoaded"].includes(k)) {
+                mergedSummary[k] = v;
+              } else {
+                mergedSummary[k] = Number(mergedSummary[k] || 0) + Number(v || 0);
+              }
+            }
+          }
+        }
         for (const r of batch.results || []) results.push(r);
         if (allCategories) {
           setCatProgress({ processed: Math.min(processedCats, totalCats), total: totalCats });
@@ -385,7 +415,22 @@ export default function TopicClustersTab({
         offset = Number(batch.nextOffset || 0);
         done = !allCategories || Boolean(batch.done) || Number(batch.processedCategories || 0) === 0;
       }
-      setCatSourcesModal({ loading: false, title, results });
+      const initialSelected = results
+        .flatMap((cat) => (cat.destinations || []).flatMap((d) => d.alternatives || []))
+        .filter((m) => m.selectable)
+        .map((m) => m.id);
+      setCatSourcesModal({
+        loading: false,
+        title,
+        categoryId,
+        results,
+        summary: mergedSummary,
+        capacityPolicy: lastCapacityPolicy,
+        selectedIds: initialSelected,
+        validating: false,
+        generating: false,
+        generationResult: null,
+      });
     } catch (err) {
       setCatSourcesModal(null);
       onNotify?.(err.message || "Failed to scan category sources.", true);
@@ -393,6 +438,128 @@ export default function TopicClustersTab({
       catSourcesLockRef.current = false;
       setCatProgress(null);
       setBusy(false);
+    }
+  }
+
+  function getAllDiscoveredMatches(modalState = catSourcesModal) {
+    if (!modalState?.results) return [];
+    return modalState.results.flatMap((cat) => (cat.destinations || []).flatMap((d) => d.alternatives || []));
+  }
+
+  function applyUpdatedMatchesToModal(updatedMatches, extraPatch = {}) {
+    const byId = new Map((updatedMatches || []).map((m) => [m.id, m]));
+    setCatSourcesModal((curr) => {
+      if (!curr) return curr;
+      const nextResults = (curr.results || []).map((cat) => ({
+        ...cat,
+        destinations: (cat.destinations || []).map((d) => ({
+          ...d,
+          alternatives: (d.alternatives || []).map((m) => (byId.has(m.id) ? { ...m, ...byId.get(m.id) } : m)),
+        })),
+      }));
+      const nextSelectableSet = new Set(
+        nextResults
+          .flatMap((c) => (c.destinations || []).flatMap((d) => d.alternatives || []))
+          .filter((m) => m.selectable && !["queued_to_persist", "duplicate_skipped"].includes(m.persistedStatus))
+          .map((m) => m.id)
+      );
+      return {
+        ...curr,
+        results: nextResults,
+        selectedIds: (curr.selectedIds || []).filter((id) => nextSelectableSet.has(id)),
+        ...extraPatch,
+      };
+    });
+  }
+
+  async function validateSelectedCategorySources() {
+    if (!catSourcesModal || catSourcesModal.validating || catSourcesModal.generating) return;
+    const allMatches = getAllDiscoveredMatches();
+    const selectedSet = new Set(catSourcesModal.selectedIds || []);
+    const targetMatches = selectedSet.size > 0 ? allMatches.filter((m) => selectedSet.has(m.id)) : allMatches;
+    if (!targetMatches.length) {
+      onNotify?.("No source matches selected to validate.", true);
+      return;
+    }
+    setCatSourcesModal((curr) => (curr ? { ...curr, validating: true } : curr));
+    try {
+      const res = await req(`${API}/topic-clusters`, {
+        method: "POST",
+        body: JSON.stringify({ action: "validate_category_sources", matches: targetMatches }),
+      });
+      applyUpdatedMatchesToModal(res.matches, {
+        validating: false,
+        lastValidationSummary: res.summary,
+      });
+      const passCount = res.summary?.candidatesPassingFinalValidation ?? 0;
+      onNotify?.(`Validated ${targetMatches.length} source match(es): ${passCount} passed final validation.`);
+    } catch (err) {
+      setCatSourcesModal((curr) => (curr ? { ...curr, validating: false } : curr));
+      onNotify?.(err.message || "Failed to validate selected sources.", true);
+    }
+  }
+
+  async function generateSelectedCategoryOpportunities() {
+    if (!catSourcesModal || catSourcesModal.generating || catSourcesModal.validating) return;
+    const selectedSet = new Set(catSourcesModal.selectedIds || []);
+    const selectedMatches = getAllDiscoveredMatches().filter((m) => selectedSet.has(m.id) && m.selectable);
+    if (!selectedMatches.length) {
+      onNotify?.("Select at least one activation-eligible source match before generating opportunities.", true);
+      return;
+    }
+    setCatSourcesModal((curr) => (curr ? { ...curr, generating: true } : curr));
+    try {
+      const res = await req(`${API}/topic-clusters`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: "generate_category_opportunities",
+          categoryId: catSourcesModal.categoryId || null,
+          matches: selectedMatches,
+        }),
+      });
+      applyUpdatedMatchesToModal(res.matches, {
+        generating: false,
+        generationResult: res,
+      });
+      const createdCount = res.summary?.newlyPersistedPendingOpportunities ?? 0;
+      const existingCount = res.summary?.existingPendingOpportunities ?? 0;
+      if (createdCount > 0) {
+        onNotify?.(`Created ${createdCount} new pending opportunity suggestion(s). Total pending in queue: ${res.totalPendingInDb ?? createdCount}.`);
+      } else {
+        onNotify?.(`0 new opportunities created (duplicates skipped: ${res.summary?.duplicateSuggestions ?? 0}, existing pending: ${existingCount}, rejected/blocked: ${(res.summary?.candidatesRejectedByRelevance ?? 0) + (res.summary?.candidatesBlockedByLinkCapacity ?? 0) + (res.summary?.alreadyLinkedOccurrences ?? 0)}).`, true);
+      }
+      await onOpportunitiesGenerated?.();
+    } catch (err) {
+      setCatSourcesModal((curr) => (curr ? { ...curr, generating: false } : curr));
+      onNotify?.(err.message || "Failed to generate opportunities.", true);
+    }
+  }
+
+  async function exportDiscoveryDiagnosticsFile(format = "xlsx") {
+    if (!catSourcesModal?.results) return;
+    try {
+      const resp = await fetch(`${API}/topic-clusters`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "export_category_sources",
+          results: catSourcesModal.results,
+          summary: catSourcesModal.generationResult?.summary || catSourcesModal.summary,
+          format,
+        }),
+      });
+      if (!resp.ok) throw new Error("Failed to export discovery diagnostics.");
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `oracle-eye-source-discovery.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onNotify?.(err.message || "Export failed.", true);
     }
   }
 
@@ -1404,49 +1571,262 @@ export default function TopicClustersTab({
         </div>
       )}
 
-      {/* MODAL: CATEGORY SOURCES RESULTS */}
+      {/* MODAL: CATEGORY SOURCES DISCOVERY + VALIDATION + OPPORTUNITY GENERATION */}
       {catSourcesModal && (
-        <div role="dialog" aria-modal="true" onClick={() => !busy && setCatSourcesModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1250, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
-          <div onClick={(e) => e.stopPropagation()} style={{ ...cardStyle, width: "min(980px, 100%)", maxHeight: "90vh", overflow: "auto", padding: 20 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h3 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>{catSourcesModal.title}</h3>
-              <button type="button" onClick={() => !busy && setCatSourcesModal(null)} style={{ ...subtleButton, padding: 6 }}><X size={14} /></button>
+        <div role="dialog" aria-modal="true" onClick={() => !busy && !catSourcesModal.validating && !catSourcesModal.generating && setCatSourcesModal(null)} style={{ position: "fixed", inset: 0, zIndex: 1250, padding: 18, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center" }}>
+          <div onClick={(e) => e.stopPropagation()} style={{ ...cardStyle, width: "min(1140px, 100%)", maxHeight: "92vh", overflow: "auto", padding: 20 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: 17, fontWeight: 800 }}>{catSourcesModal.title}</h3>
+                <div style={{ marginTop: 3, fontSize: 12, color: "#64748b" }}>
+                  Capacity policy: <strong>{catSourcesModal.capacityPolicy?.mode || "fixed"}</strong> · Active rules loaded:{" "}
+                  <strong>{catSourcesModal.summary?.activeKeywordRulesLoaded ?? 0}</strong> · Select validated editable matches to create pending Opportunities without altering live pages.
+                </div>
+              </div>
+              <button type="button" onClick={() => !busy && !catSourcesModal.validating && !catSourcesModal.generating && setCatSourcesModal(null)} style={{ ...subtleButton, padding: 6 }}><X size={14} /></button>
             </div>
             {catSourcesModal.loading ? (
-              <div style={{ padding: 36, textAlign: "center", color: "#64748b" }}><Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Searching same-category &amp; cross-category validated sources…</div>
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b" }}><Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Scanning source paragraphs, active keyword rules, adaptive limits, and existing history…</div>
             ) : (
-              <div style={{ display: "grid", gap: 14, marginTop: 14 }}>
+              <div style={{ display: "grid", gap: 12, marginTop: 12 }}>
+                {(() => {
+                  const s = catSourcesModal.summary || {};
+                  const gen = catSourcesModal.generationResult?.summary || null;
+                  const allMatches = getAllDiscoveredMatches();
+                  const selectableMatches = allMatches.filter((m) => m.selectable);
+                  const selectedCount = (catSourcesModal.selectedIds || []).filter((id) => selectableMatches.some((m) => m.id === id)).length;
+                  return (
+                    <>
+                      <div style={{ display: "grid", gap: 6, padding: 10, borderRadius: 9, background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <Pill color="gray">Orphans checked: {s.orphanDestinationsChecked ?? 0}</Pill>
+                          <Pill color="green">With sources: {s.destinationsWithDiscoveredSources ?? 0}</Pill>
+                          <Pill color="amber">Missing KW rules: {s.missingKeywordRules ?? 0}</Pill>
+                          <Pill color="red">Canonical conflicts: {s.canonicalConflicts ?? 0}</Pill>
+                          <Pill color="amber">Confirmed content gaps: {s.confirmedContentGaps ?? 0}</Pill>
+                          <Pill color="teal">Active KW rules: {s.activeKeywordRulesLoaded ?? 0} (cat: {s.categoryActiveRulesLoaded ?? 0})</Pill>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <Pill color="gray">Exact matches: {s.exactParagraphMatches ?? 0}</Pill>
+                          <Pill color="green">Passing validation: {s.candidatesPassingFinalValidation ?? 0}</Pill>
+                          <Pill color="red">Rejected relevance: {s.candidatesRejectedByRelevance ?? 0}</Pill>
+                          <Pill color="amber">Blocked capacity: {s.candidatesBlockedByLinkCapacity ?? 0}</Pill>
+                          <Pill color="amber">Already linked: {s.alreadyLinkedOccurrences ?? 0}</Pill>
+                          <Pill color="gray">Duplicates: {s.duplicateSuggestions ?? 0}</Pill>
+                          <Pill color="gray">Previously rejected: {s.previouslyRejectedExactOccurrences ?? 0}</Pill>
+                          <Pill color="red">Canonical blocked: {s.canonicalBlockedCandidates ?? 0}</Pill>
+                          <Pill color="blue">Read-only matches: {s.readOnlySourceMatches ?? 0}</Pill>
+                          <Pill color="teal">Existing pending: {s.existingPendingOpportunities ?? 0}</Pill>
+                          {gen && (
+                            <>
+                              <Pill color="green">Newly persisted: {gen.newlyPersistedPendingOpportunities ?? 0}</Pill>
+                              <Pill color={gen.databaseWriteFailures ? "red" : "gray"}>Write failures: {gen.databaseWriteFailures ?? 0}</Pill>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {gen && gen.newlyPersistedPendingOpportunities === 0 && (
+                        <div style={{ padding: "10px 12px", borderRadius: 8, border: "1px solid #fecaca", background: "#fef2f2", color: "#991b1b", fontSize: 12 }}>
+                          <strong>0 new pending opportunities persisted.</strong>{" "}
+                          Duplicates skipped: {gen.duplicateSuggestions ?? 0} (Existing pending: {gen.existingPendingOpportunities ?? 0}) ·
+                          Rejected relevance: {gen.candidatesRejectedByRelevance ?? 0} ·
+                          Capacity blocked: {gen.candidatesBlockedByLinkCapacity ?? 0} ·
+                          Already linked: {gen.alreadyLinkedOccurrences ?? 0} ·
+                          Previously rejected: {gen.previouslyRejectedExactOccurrences ?? 0} ·
+                          Read-only: {gen.readOnlySourceMatches ?? 0}.
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            style={subtleButton}
+                            disabled={catSourcesModal.validating || catSourcesModal.generating || !selectableMatches.length}
+                            onClick={() => setCatSourcesModal((curr) => ({ ...curr, selectedIds: selectableMatches.map((m) => m.id) }))}
+                          >
+                            Select All Valid ({selectableMatches.length})
+                          </button>
+                          <button
+                            type="button"
+                            style={subtleButton}
+                            disabled={catSourcesModal.validating || catSourcesModal.generating || !catSourcesModal.selectedIds?.length}
+                            onClick={() => setCatSourcesModal((curr) => ({ ...curr, selectedIds: [] }))}
+                          >
+                            Deselect All
+                          </button>
+                          <button
+                            type="button"
+                            style={subtleButton}
+                            disabled={catSourcesModal.validating || catSourcesModal.generating || !allMatches.length}
+                            onClick={validateSelectedCategorySources}
+                          >
+                            {catSourcesModal.validating ? <Loader2 size={13} className="adt-spin" /> : <Check size={13} />}
+                            {catSourcesModal.validating ? "Validating…" : "Validate Selected Sources"}
+                          </button>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            style={subtleButton}
+                            onClick={() => exportDiscoveryDiagnosticsFile("xlsx")}
+                          >
+                            <Download size={13} />Export Discovery Diagnostics
+                          </button>
+                          {(gen || (s.existingPendingOpportunities ?? 0) > 0) && (
+                            <button
+                              type="button"
+                              style={{ ...subtleButton, color: "#0f766e", borderColor: "#99f6e4", background: "#f0fdfa" }}
+                              onClick={() => {
+                                const cid = catSourcesModal.categoryId;
+                                setCatSourcesModal(null);
+                                onViewCreatedOpportunities?.({ categoryId: cid });
+                              }}
+                            >
+                              <Eye size={13} />View Created Opportunities
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            style={primaryButton}
+                            disabled={catSourcesModal.generating || catSourcesModal.validating || selectedCount === 0}
+                            onClick={generateSelectedCategoryOpportunities}
+                          >
+                            {catSourcesModal.generating ? <Loader2 size={13} className="adt-spin" /> : <Sparkles size={13} />}
+                            {catSourcesModal.generating ? "Persisting…" : `Generate Selected Opportunities (${selectedCount})`}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+
                 {catSourcesModal.results.map((catRes) => (
                   <div key={catRes.categoryId} style={{ padding: 12, borderRadius: 9, border: "1px solid #cbd5e1", background: "#f8fafc" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
                       <strong style={{ fontSize: 14 }}>{catRes.categoryName}</strong>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         <Pill color="gray">Orphans checked: {catRes.orphanChecked}</Pill>
                         <Pill color="green">With sources: {catRes.withSourcesCount}</Pill>
+                        <Pill color="amber">Missing KW rules: {catRes.missingKeywordRulesCount ?? 0}</Pill>
                         <Pill color="amber">Content gaps: {catRes.contentGapCount}</Pill>
                       </div>
                     </div>
-                    <div style={{ display: "grid", gap: 8 }}>
+                    <div style={{ display: "grid", gap: 10 }}>
                       {catRes.destinations.map((d) => (
-                        <div key={d.destination.path} style={{ padding: 10, borderRadius: 7, background: "#fff", border: "1px solid #e2e8f0", fontSize: 12 }}>
-                          <div style={{ fontWeight: 750 }}>
-                            <a href={d.destination.path} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}>{d.destination.title}</a>
-                            {" "}
-                            <Pill color={d.noSuitableSource ? "amber" : "green"}>
-                              {d.noSuitableSource ? "Content gap — no suitable source" : `${d.alternatives.length} source match(es)`}
-                            </Pill>
+                        <div key={d.destination.path} style={{ padding: 10, borderRadius: 8, background: "#fff", border: "1px solid #e2e8f0", fontSize: 12 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                            <div style={{ fontWeight: 750 }}>
+                              <a href={d.destination.path} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e" }}>{d.destination.title}</a>
+                              {" "}
+                              <code style={{ fontSize: 11, color: "#64748b", fontWeight: 400 }}>{d.destination.canonicalUrl || d.destination.path}</code>
+                            </div>
+                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                              {d.missingKeywordRule ? (
+                                <Pill color="amber">Missing keyword rule</Pill>
+                              ) : (
+                                <Pill color="teal">{d.activeKeywordRulesCount ?? 0} active rule(s)</Pill>
+                              )}
+                              <Pill color={d.validMatchesCount > 0 ? "green" : d.statusKind === "confirmed_content_gap" ? "amber" : "gray"}>
+                                {d.statusKind === "valid_sources_available"
+                                  ? `${d.validMatchesCount} valid source(s)`
+                                  : d.statusKind === "missing_keyword_rule"
+                                  ? "Missing keyword rule (not confirmed content gap)"
+                                  : d.statusKind === "sources_blocked"
+                                  ? `${d.alternatives.length} candidate(s) blocked`
+                                  : d.statusKind === "read_only_sources_only"
+                                  ? `${d.alternatives.length} read-only source(s)`
+                                  : d.statusKind === "existing_pending_or_applied"
+                                  ? "Pending/Applied suggestion exists"
+                                  : d.statusKind === "canonical_conflict"
+                                  ? "Canonical conflict"
+                                  : "Confirmed content gap"}
+                              </Pill>
+                            </div>
                           </div>
+
                           {d.alternatives?.length > 0 ? (
-                            <ul style={{ margin: "6px 0 0 18px", color: "#334155" }}>
-                              {d.alternatives.map((a) => (
-                                <li key={a.id}>
-                                  <Pill color={a.editable ? "teal" : "blue"}>{a.sourceLabel}</Pill>{" "}
-                                  <strong>{a.sourceTitle}</strong> ({a.score}/100) — Anchor “{a.anchorText}”
-                                </li>
-                              ))}
-                            </ul>
+                            <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                              {d.alternatives.map((m) => {
+                                const isChecked = (catSourcesModal.selectedIds || []).includes(m.id) && m.selectable;
+                                const statusColor =
+                                  m.validationStatus === "valid"
+                                    ? "green"
+                                    : m.validationStatus === "manual_review"
+                                    ? "amber"
+                                    : m.validationStatus === "read_only_source"
+                                    ? "blue"
+                                    : "red";
+                                return (
+                                  <label
+                                    key={m.id}
+                                    style={{
+                                      display: "grid",
+                                      gridTemplateColumns: "20px minmax(0,1fr)",
+                                      gap: 8,
+                                      padding: "8px 10px",
+                                      borderRadius: 7,
+                                      border: `1px solid ${m.selectable ? "#bbf7d0" : "#e2e8f0"}`,
+                                      background: m.selectable ? "#f0fdf4" : "#f8fafc",
+                                      alignItems: "start",
+                                      cursor: m.selectable ? "pointer" : "default",
+                                    }}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={!m.selectable || catSourcesModal.generating || catSourcesModal.validating}
+                                      checked={isChecked}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        setCatSourcesModal((curr) => {
+                                          const set = new Set(curr?.selectedIds || []);
+                                          if (checked) set.add(m.id);
+                                          else set.delete(m.id);
+                                          return curr ? { ...curr, selectedIds: [...set] } : curr;
+                                        });
+                                      }}
+                                    />
+                                    <div style={{ display: "grid", gap: 4 }}>
+                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                        <Pill color={m.editable ? "teal" : "blue"}>{m.sourceLabel}</Pill>
+                                        <a href={m.sourcePath} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 750, color: "#0f172a" }}>
+                                          {m.sourceTitle}
+                                        </a>
+                                        <code style={{ fontSize: 11, color: "#64748b" }}>{m.sourcePath}</code>
+                                        <Pill color={statusColor}>{m.validationStatus}</Pill>
+                                        <Pill color={m.badgeColor || "gray"}>
+                                          Discovery {m.discoveryScore}/100 · Final {m.finalRelevanceScore}/100
+                                        </Pill>
+                                        <Pill color={m.remainingCapacity > 0 ? "gray" : "red"}>
+                                          Links: {m.sourceCurrentLinks}/{m.sourceMaxLinks} (Rem: {m.remainingCapacity} · {m.capacityMode})
+                                        </Pill>
+                                      </div>
+                                      <div style={{ fontSize: 11.5, color: "#334155" }}>
+                                        <strong>Anchor:</strong> “{m.anchorText}” ·{" "}
+                                        <strong>Rule:</strong> {m.activeKeywordRule} ·{" "}
+                                        <strong>Section:</strong> {m.sectionHeading}
+                                      </div>
+                                      <div style={{ fontSize: 11, color: "#475569", background: "#fff", padding: "5px 7px", borderRadius: 5, border: "1px solid #e2e8f0" }}>
+                                        {m.paragraphPreview}
+                                      </div>
+                                      {m.blockingReason && (
+                                        <div style={{ fontSize: 11, color: m.validationStatus === "read_only_source" ? "#1d4ed8" : "#b91c1c" }}>
+                                          <strong>Status note:</strong> {m.blockingReason}
+                                        </div>
+                                      )}
+                                      {m.persistedStatus && (
+                                        <div style={{ fontSize: 11, color: "#0f766e", fontWeight: 700 }}>
+                                          Action result: {m.persistedStatus}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
                           ) : d.contentOpportunity ? (
-                            <div style={{ marginTop: 4, color: "#92400e", fontSize: 11.5 }}>
+                            <div style={{ marginTop: 6, color: "#92400e", fontSize: 11.5 }}>
                               Suggested blog/paragraph: {d.contentOpportunity.recommendedBlogTopic}
                             </div>
                           ) : null}

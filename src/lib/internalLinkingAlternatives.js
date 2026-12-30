@@ -407,6 +407,8 @@ async function loadEligibleAlternativeSources(settings, capacityPolicy = null) {
 
     if (!blocks.length) continue;
 
+    const blogWords = blocks.map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
+    const blogCap = resolvePageLinkCapacity({ path: blogPath, slug: `blog/${blog.slug}` }, effectivePolicy, { wordCount: blogWords });
     const tagsStr = Array.isArray(blog.tags) ? blog.tags.join(", ") : String(blog.category || "");
     sources.push({
       sourceKey: `blog:${blog.id}`,
@@ -426,18 +428,22 @@ async function loadEligibleAlternativeSources(settings, capacityPolicy = null) {
       category: "blog",
       existingInternalPaths,
       currentInternalCount,
-      remainingCapacity: Math.max(0, maxLinksPerPage - currentInternalCount),
-      overLinkLimit: currentInternalCount >= maxLinksPerPage,
+      maxLinks: blogCap.maxLinks,
+      remainingCapacity: Math.max(0, blogCap.maxLinks - currentInternalCount),
+      overLinkLimit: currentInternalCount >= blogCap.maxLinks,
       blocks,
     });
   }
 
   for (const st of staticSources) {
+    const stWords = (st.blocks || []).map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
+    const stCap = resolvePageLinkCapacity({ path: st.path, slug: st.slug }, effectivePolicy, { wordCount: stWords });
     sources.push({
       ...st,
       page: { slug: st.slug, path: st.path, h1Title: st.title, keywords: "", category: st.category, sourceType: "static_page" },
-      remainingCapacity: Math.max(0, maxLinksPerPage - st.currentInternalCount),
-      overLinkLimit: st.currentInternalCount >= maxLinksPerPage,
+      maxLinks: stCap.maxLinks,
+      remainingCapacity: Math.max(0, stCap.maxLinks - st.currentInternalCount),
+      overLinkLimit: st.currentInternalCount >= stCap.maxLinks,
     });
   }
 
@@ -495,6 +501,7 @@ function buildManualRecommendation(source, matchedText, destinationUrl, sectionH
 export function searchAlternativeSourcesForTarget({
   destination,
   rules = [],
+  allActiveRules = null,
   allSources = [],
   blockedSourcePageIds = new Set(),
   existingSuggestionsForDest = [],
@@ -510,7 +517,7 @@ export function searchAlternativeSourcesForTarget({
   const minThreshold = Math.max(scoringConfig.reviewMin ?? 80, Math.round(Number(settings?.relevanceThreshold ?? 0.8) * 100));
   const effScoring = { ...scoringConfig, reviewMin: minThreshold };
 
-  const phrases = phrasesForDestination(destination, rules, { includeSynonyms: true });
+  const phrases = phrasesForDestination(destination, rules, { includeSynonyms: true, allActiveRules });
   if (!phrases.length) {
     return {
       destination: {
@@ -978,19 +985,15 @@ export async function findAlternativesForBlocked({
   const destIds = batchGroups.map((g) => g.destination.id).filter(Boolean);
   const seoIds = batchGroups.map((g) => g.destination.seoPageId).filter(Boolean);
 
-  const [allSources, activeRules, existingDestSuggestions] = await Promise.all([
+  const [allSources, allActiveRules, existingDestSuggestions] = await Promise.all([
     loadEligibleAlternativeSources(settings, capacityPolicy),
-    destIds.length || seoIds.length
-      ? prisma.internalLinkRule.findMany({
-          where: {
-            active: true,
-            OR: [
-              ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
-              ...(seoIds.length ? [{ targetPageId: { in: seoIds } }] : []),
-            ],
-          },
-        })
-      : [],
+    prisma.internalLinkRule.findMany({
+      where: { active: true },
+      include: {
+        destination: { select: { id: true, path: true, title: true } },
+        targetPage: { select: { id: true, slug: true, h1Title: true } },
+      },
+    }),
     destIds.length || seoIds.length
       ? prisma.internalLinkSuggestion.findMany({
           where: {
@@ -1014,7 +1017,7 @@ export async function findAlternativesForBlocked({
 
   for (const group of batchGroups) {
     const dest = group.destination;
-    const matchingRules = activeRules.filter(
+    const matchingRules = allActiveRules.filter(
       (r) => (dest.id && r.destinationId === dest.id) || (dest.seoPageId && r.targetPageId === dest.seoPageId)
     );
     const destSugRows = existingDestSuggestions.filter(
@@ -1025,15 +1028,18 @@ export async function findAlternativesForBlocked({
       ? await searchSingleWithCrawledFallback({
           destination: dest,
           rules: matchingRules,
+          allActiveRules,
           allSources,
           blockedSourcePageIds: group.blockedSourcePageIds,
           existingSuggestionsForDest: destSugRows,
           settings,
           scoringConfig,
+          capacityPolicy,
         })
       : searchAlternativeSourcesForTarget({
           destination: dest,
           rules: matchingRules,
+          allActiveRules,
           allSources,
           blockedSourcePageIds: group.blockedSourcePageIds,
           existingSuggestionsForDest: destSugRows,
@@ -1085,16 +1091,19 @@ export async function findAlternativesForBlocked({
 async function searchSingleWithCrawledFallback({
   destination,
   rules,
+  allActiveRules = null,
   allSources,
   blockedSourcePageIds,
   existingSuggestionsForDest,
   settings,
   scoringConfig,
+  capacityPolicy = null,
 }) {
   const sourceUsageCounts = new Map();
   const initial = searchAlternativeSourcesForTarget({
     destination,
     rules,
+    allActiveRules,
     allSources,
     blockedSourcePageIds,
     existingSuggestionsForDest,
@@ -1167,6 +1176,11 @@ async function searchSingleWithCrawledFallback({
         });
         if (blocks.length) {
           const cleanPath = stripTrailingSlashes(rec.path);
+          const crawledCap = resolvePageLinkCapacity(
+            { path: cleanPath, slug: cleanPath.slice(1) },
+            capacityPolicy || { mode: "fixed", fixedMaxLinks: Number(settings?.maxLinksPerPage ?? 5) },
+            { wordCount: blocks.map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length }
+          );
           fetchedCrawledSources.push({
             sourceKey: `crawled:${cleanPath}`,
             sourceMode: "crawled_public",
@@ -1181,7 +1195,9 @@ async function searchSingleWithCrawledFallback({
             category: classifyDestination({ path: cleanPath }),
             existingInternalPaths: new Set((rec.contextOut || []).map((e) => stripTrailingSlashes(e.targetPath))),
             currentInternalCount: rec.rawContextualCount ?? 0,
-            overLinkLimit: (rec.rawContextualCount ?? 0) >= maxLinksPerPage,
+            maxLinks: crawledCap.maxLinks,
+            remainingCapacity: Math.max(0, crawledCap.maxLinks - (rec.rawContextualCount ?? 0)),
+            overLinkLimit: (rec.rawContextualCount ?? 0) >= crawledCap.maxLinks,
             blocks,
           });
         }
@@ -1196,6 +1212,7 @@ async function searchSingleWithCrawledFallback({
   return searchAlternativeSourcesForTarget({
     destination,
     rules,
+    allActiveRules,
     allSources: [...allSources, ...fetchedCrawledSources],
     blockedSourcePageIds,
     existingSuggestionsForDest,

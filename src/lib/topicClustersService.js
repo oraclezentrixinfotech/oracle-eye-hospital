@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import * as XLSX from "xlsx";
 import { load } from "cheerio";
 import { prisma } from "@/lib/prisma";
 import { SITE_URL } from "@/lib/siteUrl";
+import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import { getOrphanCacheStore, invalidateOrphanDirectoryCache } from "@/lib/internalLinkingCache";
 import {
   canonicalTarget,
@@ -21,6 +23,7 @@ import {
   stripHtmlToText,
 } from "@/lib/internalLinkingRelevance.mjs";
 import {
+  evaluateAndTransformSuggestion,
   evaluateSuggestionRowsAuthoritative,
   getCapacityPolicy,
   getInternalLinkSettings,
@@ -35,6 +38,7 @@ import {
   classifyPageMultiDimensional,
   DEFAULT_TOPIC_CATEGORIES,
   isEligiblePillarCandidate,
+  resolveCanonicalAliasOwner,
   slugifyCategoryId,
 } from "@/lib/topicClustersCore.mjs";
 
@@ -1300,37 +1304,67 @@ export async function setCategoryPillarPage({ categoryId, pagePath }) {
   return { categoryId, pillarPagePath: cleanPath, pillarTitle: page.title };
 }
 
-/**
- * Category-scoped contextual opportunity finder (controlled batch support for All Categories).
- * Strictly prioritizes same-category source paragraphs before validated cross-category paragraphs,
- * respects maxLinksPerPage, rejected history, and canonical/relevance rules.
- */
-export async function findCategorySources({ categoryId = null, allCategories = false, offset = 0, batchSize = 2 } = {}) {
-  const ctx = await buildClassifiedDirectory({ withContentSignals: false });
-  const targetCategories = allCategories
-    ? ctx.store.categories.slice(offset, offset + Math.min(4, Math.max(1, Number(batchSize) || 2)))
-    : ctx.store.categories.filter((c) => c.id === categoryId);
+function hashDedupeKey(parts) {
+  return createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 48);
+}
 
-  if (!targetCategories.length) {
-    return {
-      processedCategories: 0,
-      totalCategories: ctx.store.categories.length,
-      nextOffset: offset,
-      done: true,
-      results: [],
-    };
-  }
+function escapePlainHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
-  const capacityPolicy = ctx.capacityPolicy || {
-    mode: "fixed",
-    fixedMaxLinks: Math.max(1, Number(ctx.settings?.maxLinksPerPage ?? 5)),
-    excludeNonContextualFromLimit: true,
-    perPageOverrides: {},
+function findBlockRawHtml(page, location) {
+  if (!page || !location) return "";
+  if (location.kind === "faq") return page.faqs?.[location.faqIndex]?.answer || "";
+  const sections = Array.isArray(page.sections) ? page.sections : [];
+  const sec = location.sectionId
+    ? sections.find((s) => String(s?.id) === String(location.sectionId))
+    : sections[location.sectionIndex];
+  if (!sec) return "";
+  if (["content", "customHtml"].includes(location.field)) return sec[location.field] || "";
+  if (["items", "steps"].includes(location.field)) return sec[location.field]?.[location.itemIndex] || "";
+  return "";
+}
+
+function createEmptyExecutionCounters() {
+  return {
+    // Destination level
+    orphanDestinationsChecked: 0,
+    destinationsWithDiscoveredSources: 0,
+    missingKeywordRules: 0,
+    canonicalConflicts: 0,
+    confirmedContentGaps: 0,
+    // Source level
+    totalSourcesScanned: 0,
+    editableSourcesWithSpareCapacity: 0,
+    editableSourcesAtLimit: 0,
+    readOnlySourcesScanned: 0,
+    activeKeywordRulesLoaded: 0,
+    categoryActiveRulesLoaded: 0,
+    // Candidate level (exactParagraphMatches reconciles with mutually exclusive outcomes)
+    totalSourceMatchesDiscovered: 0,
+    exactParagraphMatches: 0,
+    candidatesPassingFinalValidation: 0,
+    candidatesRejectedByRelevance: 0,
+    candidatesBlockedByLinkCapacity: 0,
+    alreadyLinkedOccurrences: 0,
+    duplicateSuggestions: 0,
+    previouslyRejectedExactOccurrences: 0,
+    canonicalBlockedCandidates: 0,
+    readOnlySourceMatches: 0,
+    // Persistence level
+    newlyPersistedPendingOpportunities: 0,
+    existingPendingOpportunities: 0,
+    databaseWriteFailures: 0,
   };
-  const minThreshold = Math.max(ctx.scoringConfig.reviewMin ?? 80, Math.round(Number(ctx.settings?.relevanceThreshold ?? 0.8) * 100));
-  const effScoring = { ...ctx.scoringConfig, reviewMin: minThreshold };
+}
 
-  const [seoSources, blogSources, activeRules, existingSugs] = await Promise.all([
+async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
+  const [seoSources, blogSources, activeRules, existingSugs, allDestinations] = await Promise.all([
     prisma.seoPage.findMany({
       where: { status: "published", noindex: false },
       select: { id: true, slug: true, status: true, noindex: true, h1Title: true, keywords: true, canonicalUrl: true, sections: true, faqs: true },
@@ -1339,24 +1373,37 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       where: { type: "BLOG", published: true },
       select: { id: true, slug: true, title: true, category: true, tags: true, body: true, fullContent: true, faqs: true },
     }),
-    prisma.internalLinkRule.findMany({ where: { active: true } }),
+    prisma.internalLinkRule.findMany({
+      where: { active: true },
+      include: {
+        destination: { select: { id: true, path: true, title: true } },
+        targetPage: { select: { id: true, slug: true, h1Title: true } },
+      },
+    }),
     prisma.internalLinkSuggestion.findMany({
-      select: { id: true, dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, matchedPhrase: true, status: true },
+      select: { id: true, dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, matchedPhrase: true, anchorText: true, status: true },
+    }),
+    prisma.internalDestination.findMany({
+      select: { id: true, path: true, slug: true, title: true, seoPageId: true, canonicalUrl: true, validationStatus: true, isEligible: true, isPublished: true, isIndexable: true },
     }),
   ]);
 
   const staticSources = extractStaticSourceParagraphs();
   const seoByPath = new Map();
+  const seoById = new Map();
   const allSources = [];
+  const metaByPath = new Map((ctx.classifiedPages || []).map((cp) => [cp.path, cp]));
 
   for (const src of seoSources) {
+    seoById.set(src.id, src);
     if (!canonicalTarget(src, SITE_URL)) continue;
     const snap = extractPageScanSnapshot(src, SITE_URL, {
       excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit !== false,
     });
     const cap = resolvePageLinkCapacity(src, capacityPolicy, snap);
     const p = stripTrailingSlashes(`/${src.slug}`);
-    const pageMeta = ctx.classifiedPages.find((cp) => cp.path === p);
+    const pageMeta = metaByPath.get(p);
+    const remainingCapacity = Math.max(0, cap.maxLinks - snap.currentInternalCount);
     const item = {
       sourceKey: `seo:${src.id}`,
       sourceMode: "editable_db_seo",
@@ -1367,12 +1414,14 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       path: p,
       slug: src.slug,
       title: src.h1Title,
-      canonicalUrl: src.canonicalUrl,
+      canonicalUrl: src.canonicalUrl || `${SITE_URL}${p}`,
       primaryCategory: pageMeta?.primaryCategory || null,
       existingInternalPaths: snap.existingInternalPaths,
       currentInternalCount: snap.currentInternalCount,
       maxLinks: cap.maxLinks,
-      wordCount: snap.wordCount,
+      remainingCapacity,
+      capacityMode: cap.effectiveMode,
+      wordCount: cap.wordCount ?? snap.wordCount,
       overLinkLimit: snap.currentInternalCount >= cap.maxLinks,
       blockSnapshots: snap.blockSnapshots,
       blocks: snap.blockSnapshots.map((b) => ({
@@ -1389,7 +1438,7 @@ export async function findCategorySources({ categoryId = null, allCategories = f
 
   for (const blog of blogSources) {
     const p = stripTrailingSlashes(`/blog/${blog.slug}`);
-    const pageMeta = ctx.classifiedPages.find((cp) => cp.path === p);
+    const pageMeta = metaByPath.get(p);
     const blocks = [];
     const existingInternalPaths = new Set();
     let count = 0;
@@ -1419,10 +1468,12 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       }
     });
     if (blocks.length) {
+      const wordCount = blocks.map((x) => x.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
+      const cap = resolvePageLinkCapacity({ path: p, slug: `blog/${blog.slug}` }, capacityPolicy, { wordCount });
       allSources.push({
         sourceKey: `blog:${blog.id}`,
         sourceMode: "db_blog",
-        sourceLabel: "Published Blog (Blog Admin)",
+        sourceLabel: "Published Blog (Read-Only)",
         editable: false,
         postId: blog.id,
         page: { id: blog.id, slug: `blog/${blog.slug}`, h1Title: blog.title, category: "blog", sourceType: "blog" },
@@ -1433,87 +1484,492 @@ export async function findCategorySources({ categoryId = null, allCategories = f
         primaryCategory: pageMeta?.primaryCategory || null,
         existingInternalPaths,
         currentInternalCount: count,
-        maxLinks: resolvePageLinkCapacity({ path: p, slug: `blog/${blog.slug}` }, capacityPolicy, { wordCount: blocks.map((x) => x.paragraphText).join(" ").split(/\s+/).length }).maxLinks,
-        overLinkLimit: false, // Blogs are read-only manual targets in Topic Cluster discovery unless cap explicitly reached
+        maxLinks: cap.maxLinks,
+        remainingCapacity: Math.max(0, cap.maxLinks - count),
+        capacityMode: cap.effectiveMode,
+        wordCount,
+        overLinkLimit: count >= cap.maxLinks,
         blocks,
       });
     }
   }
 
   for (const st of staticSources) {
-    const pageMeta = ctx.classifiedPages.find((cp) => cp.path === st.path);
+    const pageMeta = metaByPath.get(st.path);
+    const wordCount = (st.blocks || []).map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
+    const cap = resolvePageLinkCapacity({ path: st.path, slug: st.slug }, capacityPolicy, { wordCount });
     allSources.push({
       ...st,
+      sourceLabel: st.sourceLabel || "Static Template (Read-Only)",
       page: { slug: st.slug, path: st.path, h1Title: st.title, category: st.category, sourceType: "static_page" },
       primaryCategory: pageMeta?.primaryCategory || null,
-      maxLinks: Number(capacityPolicy.fixedMaxLinks ?? 5),
-      overLinkLimit: st.currentInternalCount >= Number(capacityPolicy.fixedMaxLinks ?? 5),
+      maxLinks: cap.maxLinks,
+      remainingCapacity: Math.max(0, cap.maxLinks - st.currentInternalCount),
+      capacityMode: cap.effectiveMode,
+      wordCount,
+      overLinkLimit: st.currentInternalCount >= cap.maxLinks,
     });
   }
 
+  return {
+    allSources,
+    seoByPath,
+    seoById,
+    activeRules,
+    existingSugs,
+    destByPath: new Map(allDestinations.map((d) => [stripTrailingSlashes(d.path), d])),
+  };
+}
+
+/**
+ * Unified Category Source Discovery (prioritizes same-category editable sources & active keyword rules,
+ * enforces canonical ownership & adaptive capacity, tracks full diagnostics, never auto-approves or mutates content).
+ */
+export async function findCategorySources({ categoryId = null, allCategories = false, offset = 0, batchSize = 2 } = {}) {
+  const ctx = await buildClassifiedDirectory({ withContentSignals: false });
+  const targetCategories = allCategories
+    ? ctx.store.categories.slice(offset, offset + Math.min(4, Math.max(1, Number(batchSize) || 2)))
+    : ctx.store.categories.filter((c) => c.id === categoryId);
+
+  if (!targetCategories.length) {
+    return {
+      processedCategories: 0,
+      totalCategories: ctx.store.categories.length,
+      nextOffset: offset,
+      done: true,
+      results: [],
+      summary: createEmptyExecutionCounters(),
+    };
+  }
+
+  const capacityPolicy = ctx.capacityPolicy || (await getCapacityPolicy());
+  const minThreshold = Math.max(ctx.scoringConfig.reviewMin ?? 80, Math.round(Number(ctx.settings?.relevanceThreshold ?? 0.8) * 100));
+  const effScoring = { ...ctx.scoringConfig, reviewMin: minThreshold };
+
+  const { allSources, activeRules, existingSugs, destByPath } = await loadUnifiedSourceCorpus(ctx, capacityPolicy);
+
+  // Index existing queue & history accurately: rejected history blocks ONLY exact occurrences, NOT entire destinations
+  const rejectedDedupeKeys = new Set();
+  const rejectedSourceDestPhrases = new Set();
+  const pendingOrReviewByDedupe = new Map();
+  const pendingOrReviewByPair = new Map();
+  const appliedPairs = new Set();
+
+  for (const sug of existingSugs) {
+    const destRef = sug.destinationId ? `dest:${sug.destinationId}` : sug.targetPageId ? `seo:${sug.targetPageId}` : "";
+    const phraseNorm = String(sug.matchedPhrase || "").trim().toLowerCase();
+    if (sug.status === "rejected") {
+      if (sug.dedupeKey) rejectedDedupeKeys.add(sug.dedupeKey);
+      if (sug.sourcePageId && destRef && phraseNorm) {
+        rejectedSourceDestPhrases.add(`${sug.sourcePageId}:${destRef}:${phraseNorm}`);
+      }
+      continue;
+    }
+    if (sug.status === "applied") {
+      if (sug.sourcePageId && destRef) appliedPairs.add(`${sug.sourcePageId}:${destRef}`);
+      continue;
+    }
+    if (["pending", "needs_review"].includes(sug.status)) {
+      if (sug.dedupeKey) pendingOrReviewByDedupe.set(sug.dedupeKey, sug);
+      if (sug.sourcePageId && destRef) pendingOrReviewByPair.set(`${sug.sourcePageId}:${destRef}`, sug);
+    }
+  }
+
   const categoryResults = [];
+  const aggregateCounters = createEmptyExecutionCounters();
+  aggregateCounters.totalSourcesScanned = allSources.length;
+  aggregateCounters.editableSourcesWithSpareCapacity = allSources.filter((s) => s.editable && !s.overLinkLimit).length;
+  aggregateCounters.editableSourcesAtLimit = allSources.filter((s) => s.editable && s.overLinkLimit).length;
+  aggregateCounters.readOnlySourcesScanned = allSources.filter((s) => !s.editable).length;
+  aggregateCounters.activeKeywordRulesLoaded = activeRules.length;
+
   const sourceUsageCounts = new Map();
 
   for (const cat of targetCategories) {
     const members = ctx.pagesByCategoryId.get(cat.id) || [];
-    const orphanTargets = members
-      .filter((m) => m.isPublished && m.isEligible && m.inboundLinks === 0)
-      .slice(0, 12);
+    const orphanTargets = members.filter((m) => m.isPublished && m.isEligible && m.inboundLinks === 0);
+    const catCounters = createEmptyExecutionCounters();
+    catCounters.totalSourcesScanned = aggregateCounters.totalSourcesScanned;
+    catCounters.editableSourcesWithSpareCapacity = aggregateCounters.editableSourcesWithSpareCapacity;
+    catCounters.editableSourcesAtLimit = aggregateCounters.editableSourcesAtLimit;
+    catCounters.readOnlySourcesScanned = aggregateCounters.readOnlySourcesScanned;
+    catCounters.activeKeywordRulesLoaded = activeRules.length;
 
-    // Prioritize same-category sources before cross-category sources
     const sortedSources = [...allSources].sort((a, b) => {
       const aSame = a.primaryCategory === cat.id ? 1 : 0;
       const bSame = b.primaryCategory === cat.id ? 1 : 0;
-      return bSame - aSame;
+      if (bSame !== aSame) return bSame - aSame;
+      if (Number(b.editable) !== Number(a.editable)) return Number(b.editable) - Number(a.editable);
+      return Number(a.overLinkLimit) - Number(b.overLinkLimit);
     });
 
+    const catRuleIdsSeen = new Set();
     const destinationReports = [];
-    for (const target of orphanTargets) {
-      const rulesForDest = activeRules.filter(
-        (r) => (target.destinationId && r.destinationId === target.destinationId) || (target.seoPageId && r.targetPageId === target.seoPageId)
-      );
-      const sugsForDest = existingSugs.filter(
-        (s) => (target.destinationId && s.destinationId === target.destinationId) || (target.seoPageId && s.targetPageId === target.seoPageId)
-      );
 
-      const found = searchAlternativeSourcesForTarget({
-        destination: {
-          id: target.destinationId,
-          seoPageId: target.seoPageId,
-          title: target.title,
-          slug: target.slug,
-          path: target.path,
-          canonicalUrl: target.canonicalUrl,
-          keywords: target.keywords,
-          category: target.pageType,
-          sourceType: target.sourceType,
-        },
-        rules: rulesForDest,
-        allSources: sortedSources,
-        existingSuggestionsForDest: sugsForDest,
-        sourceUsageCounts,
-        settings: ctx.settings,
-        scoringConfig: effScoring,
-        maxResults: 4,
-      });
+    for (const target of orphanTargets) {
+      catCounters.orphanDestinationsChecked += 1;
+      const destRow = destByPath.get(target.path) || null;
+      const resolvedDestId = target.destinationId || destRow?.id || null;
+      const destRef = resolvedDestId ? `dest:${resolvedDestId}` : target.seoPageId ? `seo:${target.seoPageId}` : target.path;
+      const aliasOwner = resolveCanonicalAliasOwner(target.path);
+      const isCanonicalValid = !aliasOwner && target.isPublished && target.isIndexable && target.isEligible;
+
+      if (!isCanonicalValid) {
+        catCounters.canonicalConflicts += 1;
+      }
+
+      const rulesForDest = activeRules.filter(
+        (r) =>
+          (resolvedDestId && r.destinationId === resolvedDestId) ||
+          (target.seoPageId && r.targetPageId === target.seoPageId) ||
+          (r.destination?.path && stripTrailingSlashes(r.destination.path) === target.path)
+      );
+      for (const r of rulesForDest) catRuleIdsSeen.add(r.id);
+      const missingKeywordRule = rulesForDest.length === 0;
+      if (missingKeywordRule) catCounters.missingKeywordRules += 1;
+
+      const destObj = {
+        id: resolvedDestId,
+        seoPageId: target.seoPageId ?? destRow?.seoPageId ?? null,
+        title: target.title,
+        slug: target.slug,
+        path: target.path,
+        canonicalUrl: target.canonicalUrl || `${SITE_URL}${target.path}`,
+        keywords: target.keywords || "",
+        category: target.pageType,
+        sourceType: target.sourceType,
+        validationStatus: destRow?.validationStatus || "verified",
+      };
+      const destProfile = buildDestinationTopicProfile(destObj);
+      const phrases = phrasesForDestination(destObj, rulesForDest, { includeSynonyms: true, allActiveRules: activeRules });
+      const cleanSlug = String(target.slug || target.path.slice(1)).replace(/^\/+|\/+$/g, "").toLowerCase();
+
+      const validMatches = [];
+      const diagnosticMatches = [];
+      let destHadAnyExactMatch = false;
+
+      if (phrases.length > 0) {
+        for (const src of sortedSources) {
+          if (src.path === target.path) continue;
+          if (destObj.seoPageId && src.seoPageId === destObj.seoPageId) continue;
+
+          const pageAlreadyHasDest =
+            src.existingInternalPaths.has(target.path) ||
+            (cleanSlug &&
+              (src.existingInternalPaths.has(`/${cleanSlug}`) ||
+                src.existingInternalPaths.has(`/services/${cleanSlug}`)));
+
+          const blocks = src.sourceMode === "editable_db_seo" && src.blockSnapshots
+            ? src.blockSnapshots
+            : src.blocks || [];
+
+          let bestMatchOnSource = null;
+
+          for (const blk of blocks) {
+            const pText = blk.paragraphText || "";
+            const heading = blk.sectionHeading || "";
+            const rawHtml =
+              blk.rawHtml ||
+              (src.sourceMode === "editable_db_seo" ? findBlockRawHtml(src.page, blk.location) : "") ||
+              `<p>${escapePlainHtml(pText)}</p>`;
+
+            for (const entry of phrases) {
+              const foundPhrase =
+                src.sourceMode === "editable_db_seo" && Array.isArray(blk.textNodes)
+                  ? (() => {
+                      const tx = transformHtmlWithLink(rawHtml, entry.phrase, destObj.canonicalUrl);
+                      return tx.matchedText ? { matchedText: tx.matchedText, tx } : null;
+                    })()
+                  : (() => {
+                      const tx = transformHtmlWithLink(rawHtml, entry.phrase, destObj.canonicalUrl);
+                      return tx.matchedText ? { matchedText: tx.matchedText, tx } : null;
+                    })();
+
+              if (!foundPhrase) continue;
+
+              const evalRes = evaluateSuggestionRelevance({
+                source: src.page,
+                destination: destObj,
+                anchorPhrase: entry.phrase,
+                paragraphText: pText,
+                sectionHeading: heading,
+                matchType: entry.matchType || (entry.isRuleMatch ? "explicit_rule" : "title_topic"),
+                isRuleMatch: Boolean(entry.isRuleMatch || entry.ruleId),
+                scoringConfig: effScoring,
+              });
+
+              const tx = foundPhrase.tx;
+              const dedupeKey = src.seoPageId
+                ? hashDedupeKey([src.seoPageId, resolvedDestId || target.seoPageId || destObj.canonicalUrl, JSON.stringify(blk.location), entry.phrase.toLowerCase()])
+                : null;
+
+              let validationStatus = "valid";
+              let blockingReason = null;
+              let existingSuggestionId = null;
+
+              if (!isCanonicalValid) {
+                validationStatus = "canonical_conflict";
+                blockingReason = aliasOwner
+                  ? `Canonical alias — use preferred route ${aliasOwner}.`
+                  : `Destination is ${target.validationStatus || "ineligible/non-canonical"}.`;
+              } else if (!src.editable) {
+                if (!evalRes.valid) {
+                  validationStatus = "rejected_relevance";
+                  blockingReason = evalRes.rejectionReason || `Score ${evalRes.score}/100 below threshold (${effScoring.reviewMin}).`;
+                } else {
+                  validationStatus = "read_only_source";
+                  blockingReason = `${src.sourceLabel} cannot be updated automatically via SeoPage DB.`;
+                }
+              } else {
+                const dupExisting =
+                  (dedupeKey && pendingOrReviewByDedupe.get(dedupeKey)) ||
+                  pendingOrReviewByPair.get(`${src.seoPageId}:${destRef}`);
+
+                if (dupExisting) {
+                  validationStatus = "duplicate_pending";
+                  existingSuggestionId = dupExisting.id;
+                  blockingReason = `Pending/review suggestion #${dupExisting.id} already exists for this source and destination.`;
+                } else if (appliedPairs.has(`${src.seoPageId}:${destRef}`)) {
+                  validationStatus = "already_applied";
+                  blockingReason = "This destination already has an applied internal link from this source page.";
+                } else if (
+                  (dedupeKey && rejectedDedupeKeys.has(dedupeKey)) ||
+                  rejectedSourceDestPhrases.has(`${src.seoPageId}:${destRef}:${entry.phrase.toLowerCase()}`)
+                ) {
+                  validationStatus = "previously_rejected";
+                  blockingReason = "Exact paragraph/phrase occurrence was previously rejected (preserved in archive).";
+                } else if (tx.alreadyAnchoredText || pageAlreadyHasDest) {
+                  validationStatus = "already_linked";
+                  blockingReason = tx.alreadyAnchoredText
+                    ? tx.reason
+                    : "Destination URL is already linked elsewhere on this source page.";
+                } else if (!tx.ok || !evalRes.valid) {
+                  validationStatus = "rejected_relevance";
+                  blockingReason = !evalRes.valid
+                    ? evalRes.rejectionReason || `Relevance ${evalRes.score}/100 failed strict checks.`
+                    : tx.reason;
+                } else if (src.overLinkLimit) {
+                  validationStatus = "blocked_capacity";
+                  blockingReason = `Source reached link limit (${src.currentInternalCount}/${src.maxLinks} · ${src.capacityMode} mode).`;
+                } else if (evalRes.classification === "manual_review") {
+                  validationStatus = "manual_review";
+                } else {
+                  validationStatus = "valid";
+                }
+              }
+
+              const priorityTier =
+                validationStatus === "valid"
+                  ? 5
+                  : validationStatus === "manual_review"
+                  ? 4
+                  : validationStatus === "read_only_source"
+                  ? 3
+                  : validationStatus === "blocked_capacity"
+                  ? 2
+                  : validationStatus === "duplicate_pending"
+                  ? 1
+                  : 0;
+
+              if (
+                !bestMatchOnSource ||
+                priorityTier > bestMatchOnSource.priorityTier ||
+                (priorityTier === bestMatchOnSource.priorityTier && evalRes.score > bestMatchOnSource.evalRes.score)
+              ) {
+                bestMatchOnSource = {
+                  src,
+                  blk,
+                  entry,
+                  tx,
+                  evalRes,
+                  dedupeKey,
+                  validationStatus,
+                  blockingReason,
+                  existingSuggestionId,
+                  priorityTier,
+                  rawHtml,
+                  pText,
+                  heading,
+                };
+              }
+            }
+          }
+
+          if (!bestMatchOnSource) continue;
+          destHadAnyExactMatch = true;
+          catCounters.totalSourceMatchesDiscovered += 1;
+          catCounters.exactParagraphMatches += 1;
+
+          const m = bestMatchOnSource;
+          const isValidActionable = m.validationStatus === "valid" || m.validationStatus === "manual_review";
+
+          if (m.validationStatus === "duplicate_pending") {
+            catCounters.duplicateSuggestions += 1;
+            catCounters.existingPendingOpportunities += 1;
+          } else if (m.validationStatus === "already_applied") {
+            catCounters.duplicateSuggestions += 1;
+          } else if (m.validationStatus === "previously_rejected") {
+            catCounters.previouslyRejectedExactOccurrences += 1;
+          } else if (m.validationStatus === "already_linked") {
+            catCounters.alreadyLinkedOccurrences += 1;
+          } else if (m.validationStatus === "blocked_capacity") {
+            catCounters.candidatesBlockedByLinkCapacity += 1;
+          } else if (m.validationStatus === "canonical_conflict") {
+            catCounters.canonicalBlockedCandidates += 1;
+          } else if (m.validationStatus === "rejected_relevance") {
+            catCounters.candidatesRejectedByRelevance += 1;
+          } else if (m.validationStatus === "read_only_source") {
+            catCounters.readOnlySourceMatches += 1;
+          } else if (isValidActionable) {
+            catCounters.candidatesPassingFinalValidation += 1;
+          }
+
+          const reuseCount = sourceUsageCounts.get(m.src.sourceKey) || 0;
+          const activeRuleObj = m.entry.ruleId ? rulesForDest.find((r) => r.id === m.entry.ruleId) : rulesForDest[0] || null;
+          const matchRecord = {
+            id: `${m.src.sourceKey}->${destObj.path}:${m.entry.phrase}:${JSON.stringify(m.blk.location)}`,
+            categoryId: cat.id,
+            editable: Boolean(m.src.editable),
+            selectable: isValidActionable && Boolean(m.src.editable),
+            selected: isValidActionable && Boolean(m.src.editable),
+            sourceKey: m.src.sourceKey,
+            sourceMode: m.src.sourceMode,
+            sourceLabel: m.src.sourceLabel,
+            seoPageId: m.src.seoPageId ?? null,
+            postId: m.src.postId ?? null,
+            sourceTitle: m.src.title,
+            sourcePath: m.src.path,
+            sourceUrl: m.src.canonicalUrl,
+            sourceCurrentLinks: m.src.currentInternalCount,
+            sourceMaxLinks: m.src.maxLinks,
+            remainingCapacity: m.src.remainingCapacity,
+            capacityMode: m.src.capacityMode || capacityPolicy.mode,
+            sourceWordCount: m.src.wordCount ?? null,
+            destinationId: destObj.id,
+            targetPageId: destObj.seoPageId,
+            destinationTitle: destObj.title,
+            destinationPath: destObj.path,
+            destinationUrl: destObj.canonicalUrl,
+            activeKeywordRule: activeRuleObj
+              ? `Rule #${activeRuleObj.id}: "${activeRuleObj.keyword}"`
+              : missingKeywordRule
+              ? "No active keyword rule"
+              : rulesForDest.map((r) => `"${r.keyword}"`).slice(0, 2).join(", "),
+            ruleId: m.entry.ruleId ?? null,
+            matchedPhrase: m.entry.phrase,
+            anchorText: m.tx.matchedText || m.entry.phrase,
+            location: m.blk.location,
+            sectionHeading: m.heading || "Main Content",
+            paragraphPreview: m.pText.slice(0, 280),
+            beforeHtml: sanitizeHtml(m.rawHtml || ""),
+            afterHtml: m.tx.ok ? sanitizeHtml(m.tx.html) : null,
+            discoveryScore: m.evalRes.score,
+            finalRelevanceScore: m.evalRes.score,
+            score: m.evalRes.score,
+            confidenceTier: m.evalRes.confidenceTier,
+            badgeLabel: m.evalRes.badgeLabel,
+            badgeColor: m.evalRes.badgeColor,
+            matchType: m.evalRes.matchType,
+            validationReason: m.evalRes.explanation,
+            validationStatus: m.validationStatus,
+            blockingReason: m.blockingReason,
+            dedupeKey: m.dedupeKey,
+            existingSuggestionId: m.existingSuggestionId,
+            _rankScore: m.priorityTier * 100 + m.evalRes.score - reuseCount * 10,
+          };
+
+          if (isValidActionable) validMatches.push(matchRecord);
+          else diagnosticMatches.push(matchRecord);
+        }
+      }
+
+      validMatches.sort((a, b) => b._rankScore - a._rankScore || b.score - a.score);
+      diagnosticMatches.sort((a, b) => b._rankScore - a._rankScore || b.score - a.score);
+
+      const topValid = validMatches.slice(0, 5);
+      for (const vm of topValid) {
+        sourceUsageCounts.set(vm.sourceKey, (sourceUsageCounts.get(vm.sourceKey) || 0) + 1);
+      }
+      const alternatives = [...topValid, ...diagnosticMatches.slice(0, Math.max(0, 6 - topValid.length))];
+
+      const hasActionableOrReadOnly =
+        topValid.length > 0 || diagnosticMatches.some((d) => d.validationStatus === "read_only_source");
+      if (hasActionableOrReadOnly) {
+        catCounters.destinationsWithDiscoveredSources += 1;
+      }
+
+      // True content gap ONLY when keyword rule/phrases exist & canonical is valid & NO exact paragraph match was found anywhere
+      const trueContentGap = isCanonicalValid && !missingKeywordRule && !destHadAnyExactMatch;
+      if (trueContentGap) {
+        catCounters.confirmedContentGaps += 1;
+      }
+
+      const statusKind = !isCanonicalValid
+        ? "canonical_conflict"
+        : topValid.length > 0
+        ? "valid_sources_available"
+        : diagnosticMatches.some((d) => d.validationStatus === "read_only_source")
+        ? "read_only_sources_only"
+        : diagnosticMatches.some((d) => ["duplicate_pending", "already_applied"].includes(d.validationStatus))
+        ? "existing_pending_or_applied"
+        : missingKeywordRule && !destHadAnyExactMatch
+        ? "missing_keyword_rule"
+        : destHadAnyExactMatch
+        ? "sources_blocked"
+        : "confirmed_content_gap";
 
       destinationReports.push({
-        destination: found.destination,
-        missingKeywordRule: rulesForDest.length === 0,
-        matchedParagraphsCount: found.alternatives.length,
-        alternatives: found.alternatives,
-        noSuitableSource: found.noSuitableSource,
-        contentOpportunity: found.contentOpportunity,
+        destination: {
+          id: destObj.id,
+          seoPageId: destObj.seoPageId,
+          title: destObj.title,
+          path: destObj.path,
+          canonicalUrl: destObj.canonicalUrl,
+          topicCluster: destProfile.topicCluster,
+          primaryKeyword: destProfile.primaryKeyword,
+        },
+        missingKeywordRule,
+        activeKeywordRulesCount: rulesForDest.length,
+        activeRulesSummary: rulesForDest.map((r) => ({ id: r.id, keyword: r.keyword, anchorVariations: r.anchorVariations })),
+        statusKind,
+        matchedParagraphsCount: alternatives.length,
+        validMatchesCount: topValid.length,
+        alternatives,
+        noSuitableSource: statusKind === "confirmed_content_gap",
+        contentOpportunity:
+          trueContentGap || statusKind === "read_only_sources_only"
+            ? {
+                statusLabel: trueContentGap
+                  ? "Confirmed content gap — no relevant source paragraph found"
+                  : "No editable SEO source available — consider adding an editorial link or supporting article",
+                recommendedBlogTopic: `Complete Patient Guide to ${destProfile.cleanTitle} at Oracle Eye Hospital`,
+              }
+            : null,
       });
     }
+
+    catCounters.categoryActiveRulesLoaded = catRuleIdsSeen.size;
+    for (const key of Object.keys(aggregateCounters)) {
+      if (["totalSourcesScanned", "editableSourcesWithSpareCapacity", "editableSourcesAtLimit", "readOnlySourcesScanned", "activeKeywordRulesLoaded"].includes(key)) {
+        continue;
+      }
+      aggregateCounters[key] += catCounters[key];
+    }
+    aggregateCounters.categoryActiveRulesLoaded += catCounters.categoryActiveRulesLoaded;
 
     categoryResults.push({
       categoryId: cat.id,
       categoryName: cat.name,
-      orphanChecked: orphanTargets.length,
-      missingKeywordRulesCount: destinationReports.filter((d) => d.missingKeywordRule).length,
-      withSourcesCount: destinationReports.filter((d) => !d.noSuitableSource).length,
-      contentGapCount: destinationReports.filter((d) => d.noSuitableSource).length,
+      orphanChecked: catCounters.orphanDestinationsChecked,
+      missingKeywordRulesCount: catCounters.missingKeywordRules,
+      withSourcesCount: catCounters.destinationsWithDiscoveredSources,
+      contentGapCount: catCounters.confirmedContentGaps,
+      counters: catCounters,
+      capacityPolicy: {
+        mode: capacityPolicy.mode,
+        fixedMaxLinks: capacityPolicy.fixedMaxLinks,
+        excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit,
+      },
       destinations: destinationReports,
     });
   }
@@ -1524,7 +1980,498 @@ export async function findCategorySources({ categoryId = null, allCategories = f
     totalCategories: ctx.store.categories.length,
     nextOffset,
     done: !allCategories || nextOffset >= ctx.store.categories.length,
+    summary: aggregateCounters,
+    capacityPolicy: {
+      mode: capacityPolicy.mode,
+      fixedMaxLinks: capacityPolicy.fixedMaxLinks,
+      excludeNonContextualFromLimit: capacityPolicy.excludeNonContextualFromLimit,
+    },
     results: categoryResults,
+  };
+}
+
+/**
+ * Re-validates candidate matches from the Source Discovery modal right before saving
+ * using authoritative evaluateAndTransformSuggestion + live adaptive capacity + DB history.
+ */
+export async function validateCategorySourceMatches({ matches = [] } = {}) {
+  const [settings, scoringConfig, capacityPolicy] = await Promise.all([
+    getInternalLinkSettings(),
+    getScoringConfig(),
+    getCapacityPolicy(),
+  ]);
+  const rawList = Array.isArray(matches) ? matches : [];
+  const counters = createEmptyExecutionCounters();
+
+  if (!rawList.length) {
+    return { matches: [], summary: counters };
+  }
+
+  const sourceIds = [...new Set(rawList.map((m) => Number(m?.seoPageId)).filter((n) => Number.isInteger(n) && n > 0))];
+  const [sourcePages, activeRules, existingSugs, allDests] = await Promise.all([
+    sourceIds.length ? prisma.seoPage.findMany({ where: { id: { in: sourceIds } }, select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true, canonicalUrl: true, sections: true, faqs: true } }) : [],
+    prisma.internalLinkRule.findMany({ where: { active: true }, include: { destination: { select: { id: true, path: true } }, targetPage: { select: { id: true, slug: true } } } }),
+    prisma.internalLinkSuggestion.findMany({ select: { id: true, dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, matchedPhrase: true, status: true } }),
+    prisma.internalDestination.findMany({ select: { id: true, path: true, seoPageId: true, title: true, slug: true, canonicalUrl: true, keywords: true, category: true, sourceType: true, isEligible: true, isPublished: true, isIndexable: true, validationStatus: true, httpStatus: true } }),
+  ]);
+
+  counters.activeKeywordRulesLoaded = activeRules.length;
+  const sourceById = new Map(sourcePages.map((p) => [p.id, p]));
+  const destById = new Map(allDests.map((d) => [d.id, d]));
+  const destByPath = new Map(allDests.map((d) => [stripTrailingSlashes(d.path), d]));
+
+  const rejectedDedupe = new Set(existingSugs.filter((s) => s.status === "rejected" && s.dedupeKey).map((s) => s.dedupeKey));
+  const pendingByDedupe = new Map(existingSugs.filter((s) => ["pending", "needs_review"].includes(s.status) && s.dedupeKey).map((s) => [s.dedupeKey, s]));
+  const appliedPairSet = new Set(existingSugs.filter((s) => s.status === "applied" && s.sourcePageId).map((s) => `${s.sourcePageId}:${s.destinationId || s.targetPageId}`));
+
+  const validated = [];
+  for (const item of rawList) {
+    counters.exactParagraphMatches += 1;
+    if (!item?.editable || !Number.isInteger(Number(item?.seoPageId))) {
+      counters.readOnlySourceMatches += 1;
+      validated.push({
+        ...item,
+        selectable: false,
+        selected: false,
+        validationStatus: "read_only_source",
+        blockingReason: item?.blockingReason || "Read-only source cannot be converted to an automatic DB suggestion.",
+      });
+      continue;
+    }
+
+    const srcPage = sourceById.get(Number(item.seoPageId));
+    const dPath = stripTrailingSlashes(item.destinationPath || "");
+    const resolvedDest = (item.destinationId ? destById.get(Number(item.destinationId)) : null) || destByPath.get(dPath) || null;
+    const draftRow = {
+      id: 0,
+      sourcePageId: Number(item.seoPageId),
+      destinationId: resolvedDest?.id || (item.destinationId ? Number(item.destinationId) : null),
+      targetPageId: resolvedDest?.seoPageId ?? (item.targetPageId ? Number(item.targetPageId) : null),
+      ruleId: item.ruleId ?? null,
+      matchedPhrase: String(item.matchedPhrase || "").trim(),
+      anchorText: String(item.anchorText || item.matchedPhrase || "").trim(),
+      location: item.location,
+      relevance: Number(item.discoveryScore || 0) / 100,
+      status: "pending",
+    };
+
+    const evalRes = await evaluateAndTransformSuggestion(prisma, draftRow, {}, {
+      settings,
+      scoringConfig,
+      capacityPolicy,
+      existingSource: srcPage || null,
+      destinationById: destById,
+    });
+    const auth = evalRes.authoritative;
+    const destRef = resolvedDest?.id || draftRow.destinationId || draftRow.targetPageId || item.destinationUrl;
+    const dedupeKey = hashDedupeKey([draftRow.sourcePageId, destRef, JSON.stringify(draftRow.location), draftRow.matchedPhrase.toLowerCase()]);
+
+    let validationStatus = "valid";
+    let blockingReason = null;
+    let existingSuggestionId = null;
+
+    if (rejectedDedupe.has(dedupeKey)) {
+      validationStatus = "previously_rejected";
+      blockingReason = "Exact paragraph occurrence was previously rejected.";
+      counters.previouslyRejectedExactOccurrences += 1;
+    } else if (pendingByDedupe.has(dedupeKey)) {
+      validationStatus = "duplicate_pending";
+      existingSuggestionId = pendingByDedupe.get(dedupeKey).id;
+      blockingReason = `Pending suggestion #${existingSuggestionId} already exists.`;
+      counters.duplicateSuggestions += 1;
+      counters.existingPendingOpportunities += 1;
+    } else if (appliedPairSet.has(`${draftRow.sourcePageId}:${resolvedDest?.id || draftRow.targetPageId}`)) {
+      validationStatus = "already_applied";
+      blockingReason = "Destination already linked via applied suggestion history.";
+      counters.duplicateSuggestions += 1;
+    } else if (!evalRes.valid || !auth?.canApprove) {
+      if (evalRes.alreadyLinked || /already linked|already exists inside/i.test(String(auth?.blockingReason || ""))) {
+        validationStatus = "already_linked";
+        counters.alreadyLinkedOccurrences += 1;
+      } else if (/maximum internal links/i.test(String(auth?.blockingReason || ""))) {
+        validationStatus = "blocked_capacity";
+        counters.candidatesBlockedByLinkCapacity += 1;
+      } else if (/canonical|unpublished|noindex|missing|self-link/i.test(String(auth?.blockingReason || ""))) {
+        validationStatus = "canonical_conflict";
+        counters.canonicalConflicts += 1;
+        counters.canonicalBlockedCandidates += 1;
+      } else {
+        validationStatus = "rejected_relevance";
+        counters.candidatesRejectedByRelevance += 1;
+      }
+      blockingReason = auth?.blockingReason || evalRes.blockingReason || "Failed live final validation.";
+    } else {
+      validationStatus = auth.classification === "manual_review" ? "manual_review" : "valid";
+      counters.candidatesPassingFinalValidation += 1;
+    }
+
+    const selectable = validationStatus === "valid" || validationStatus === "manual_review";
+    validated.push({
+      ...item,
+      destinationId: resolvedDest?.id ?? item.destinationId ?? null,
+      dedupeKey,
+      existingSuggestionId,
+      finalRelevanceScore: auth?.score ?? 0,
+      score: auth?.score ?? 0,
+      confidenceTier: auth?.confidenceTier || "invalid",
+      badgeLabel: auth?.badgeLabel || "Invalid",
+      badgeColor: auth?.badgeColor || "red",
+      validationReason: evalRes.relevanceAnalysis?.explanation || item.validationReason,
+      beforeHtml: evalRes.beforeHtml || item.beforeHtml,
+      afterHtml: evalRes.afterHtml || item.afterHtml,
+      sourceCurrentLinks: auth?.currentLinks ?? item.sourceCurrentLinks,
+      sourceMaxLinks: auth?.maxLinks ?? item.sourceMaxLinks,
+      remainingCapacity: Math.max(0, (auth?.maxLinks ?? item.sourceMaxLinks) - (auth?.currentLinks ?? item.sourceCurrentLinks)),
+      capacityMode: auth?.capacityMode || capacityPolicy.mode,
+      validationStatus,
+      blockingReason,
+      selectable,
+      selected: selectable ? Boolean(item.selected !== false) : false,
+    });
+  }
+
+  return {
+    matches: validated,
+    summary: counters,
+    capacityPolicy: { mode: capacityPolicy.mode, fixedMaxLinks: capacityPolicy.fixedMaxLinks },
+  };
+}
+
+/**
+ * Converts validated Source Discovery matches into persistent InternalLinkSuggestion rows
+ * via authoritative evaluateAndTransformSuggestion + duplicate/rejected guards + cache invalidation.
+ * Never auto-approves or modifies public content.
+ */
+export async function generateCategorySourceOpportunities({ matches = [], categoryId = null } = {}) {
+  const [settings, scoringConfig, capacityPolicy] = await Promise.all([
+    getInternalLinkSettings(),
+    getScoringConfig(),
+    getCapacityPolicy(),
+  ]);
+  const rawList = Array.isArray(matches) ? matches : [];
+  const counters = createEmptyExecutionCounters();
+
+  if (!rawList.length) {
+    return {
+      ok: true,
+      categoryId,
+      createdSuggestionIds: [],
+      matches: [],
+      summary: counters,
+    };
+  }
+
+  const sourceIds = [...new Set(rawList.map((m) => Number(m?.seoPageId)).filter((n) => Number.isInteger(n) && n > 0))];
+  const [sourcePages, activeRules, existingSugs, allDests, seoTargets] = await Promise.all([
+    sourceIds.length ? prisma.seoPage.findMany({ where: { id: { in: sourceIds } }, select: { id: true, slug: true, h1Title: true, keywords: true, status: true, noindex: true, canonicalUrl: true, sections: true, faqs: true } }) : [],
+    prisma.internalLinkRule.findMany({ where: { active: true }, include: { destination: { select: { id: true, path: true } }, targetPage: { select: { id: true, slug: true } } } }),
+    prisma.internalLinkSuggestion.findMany({ select: { id: true, dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, matchedPhrase: true, status: true } }),
+    prisma.internalDestination.findMany({ select: { id: true, path: true, seoPageId: true, title: true, slug: true, canonicalUrl: true, keywords: true, category: true, sourceType: true, isEligible: true, isPublished: true, isIndexable: true, validationStatus: true, httpStatus: true } }),
+    prisma.seoPage.findMany({ where: { status: "published", noindex: false }, select: { id: true, slug: true, h1Title: true, keywords: true, canonicalUrl: true, status: true, noindex: true } }),
+  ]);
+
+  counters.activeKeywordRulesLoaded = activeRules.length;
+  const sourceById = new Map(sourcePages.map((p) => [p.id, p]));
+  const destById = new Map(allDests.map((d) => [d.id, d]));
+  const destByPath = new Map(allDests.map((d) => [stripTrailingSlashes(d.path), d]));
+  const seoByPath = new Map(seoTargets.map((s) => [stripTrailingSlashes(`/${s.slug}`), s]));
+
+  const rejectedDedupe = new Set(existingSugs.filter((s) => s.status === "rejected" && s.dedupeKey).map((s) => s.dedupeKey));
+  const rejectedSourceDestPhrases = new Set(
+    existingSugs
+      .filter((s) => s.status === "rejected" && s.sourcePageId && s.matchedPhrase)
+      .map((s) => `${s.sourcePageId}:${s.destinationId || s.targetPageId}:${s.matchedPhrase.toLowerCase()}`)
+  );
+  const activeOrPendingDedupe = new Map(
+    existingSugs.filter((s) => ["pending", "needs_review", "applied"].includes(s.status) && s.dedupeKey).map((s) => [s.dedupeKey, s])
+  );
+  const activeOrPendingPairs = new Map(
+    existingSugs.filter((s) => ["pending", "needs_review", "applied"].includes(s.status) && s.sourcePageId).map((s) => [`${s.sourcePageId}:${s.destinationId || s.targetPageId}`, s])
+  );
+
+  // Track source usage within this batch so we never overflow adaptive remaining capacity
+  const plannedCountBySourceId = new Map();
+  const recordsToInsert = [];
+  const processedMatches = [];
+
+  for (const item of rawList) {
+    counters.exactParagraphMatches += 1;
+
+    if (!item?.editable || !Number.isInteger(Number(item?.seoPageId))) {
+      counters.readOnlySourceMatches += 1;
+      processedMatches.push({ ...item, persistedStatus: "read_only_source" });
+      continue;
+    }
+
+    const srcPage = sourceById.get(Number(item.seoPageId));
+    const dPath = stripTrailingSlashes(item.destinationPath || "");
+    if (resolveCanonicalAliasOwner(dPath)) {
+      counters.canonicalConflicts += 1;
+      counters.canonicalBlockedCandidates += 1;
+      processedMatches.push({ ...item, validationStatus: "canonical_conflict", blockingReason: `Non-canonical alias (${dPath}).` });
+      continue;
+    }
+
+    // Ensure InternalDestination exists for verified DB/sitemap target without creating fake SeoPages
+    let resolvedDest = (item.destinationId ? destById.get(Number(item.destinationId)) : null) || destByPath.get(dPath) || null;
+    if (!resolvedDest && dPath) {
+      const seoMatch = seoByPath.get(dPath) || null;
+      if (seoMatch && canonicalTarget(seoMatch, SITE_URL)) {
+        resolvedDest = await prisma.internalDestination.upsert({
+          where: { path: dPath },
+          update: { seoPageId: seoMatch.id, isEligible: true, isPublished: true, isIndexable: true },
+          create: {
+            canonicalUrl: seoMatch.canonicalUrl || `${SITE_URL}${dPath}`,
+            path: dPath,
+            slug: seoMatch.slug,
+            title: String(seoMatch.h1Title || dPath).slice(0, 390),
+            keywords: seoMatch.keywords || null,
+            category: "seo_page",
+            sourceType: "db_seo_page",
+            seoPageId: seoMatch.id,
+            inDatabase: true,
+            editableSource: true,
+            isPublished: true,
+            isIndexable: true,
+            isEligible: true,
+            validationStatus: "verified",
+          },
+        });
+        destById.set(resolvedDest.id, resolvedDest);
+        destByPath.set(dPath, resolvedDest);
+      }
+    }
+
+    const draftRow = {
+      id: 0,
+      sourcePageId: Number(item.seoPageId),
+      destinationId: resolvedDest?.id || (item.destinationId ? Number(item.destinationId) : null),
+      targetPageId: resolvedDest?.seoPageId ?? (item.targetPageId ? Number(item.targetPageId) : null),
+      ruleId: item.ruleId ?? null,
+      matchedPhrase: String(item.matchedPhrase || "").trim().slice(0, 160),
+      anchorText: String(item.anchorText || item.matchedPhrase || "").trim().slice(0, 200),
+      location: item.location,
+      relevance: Number(item.discoveryScore || 0) / 100,
+      status: "pending",
+    };
+
+    const evalRes = await evaluateAndTransformSuggestion(prisma, draftRow, {}, {
+      settings,
+      scoringConfig,
+      capacityPolicy,
+      existingSource: srcPage || null,
+      destinationById: destById,
+    });
+    const auth = evalRes.authoritative;
+    const destKeyRef = resolvedDest?.id || draftRow.targetPageId || draftRow.destinationId || item.destinationUrl;
+    const dedupeKey = hashDedupeKey([
+      draftRow.sourcePageId,
+      destKeyRef,
+      JSON.stringify(draftRow.location),
+      draftRow.matchedPhrase.toLowerCase(),
+    ]);
+
+    if (
+      rejectedDedupe.has(dedupeKey) ||
+      rejectedSourceDestPhrases.has(`${draftRow.sourcePageId}:${resolvedDest?.id || draftRow.targetPageId}:${draftRow.matchedPhrase.toLowerCase()}`)
+    ) {
+      counters.previouslyRejectedExactOccurrences += 1;
+      processedMatches.push({ ...item, validationStatus: "previously_rejected", persistedStatus: "skipped_rejected" });
+      continue;
+    }
+
+    const existingActive = activeOrPendingDedupe.get(dedupeKey) || activeOrPendingPairs.get(`${draftRow.sourcePageId}:${resolvedDest?.id || draftRow.targetPageId}`);
+    if (existingActive) {
+      counters.duplicateSuggestions += 1;
+      if (["pending", "needs_review"].includes(existingActive.status)) {
+        counters.existingPendingOpportunities += 1;
+      }
+      processedMatches.push({
+        ...item,
+        validationStatus: existingActive.status === "applied" ? "already_applied" : "duplicate_pending",
+        existingSuggestionId: existingActive.id,
+        persistedStatus: "duplicate_skipped",
+      });
+      continue;
+    }
+
+    if (!evalRes.valid || !auth?.canApprove) {
+      if (evalRes.alreadyLinked || /already linked|already exists inside/i.test(String(auth?.blockingReason || ""))) {
+        counters.alreadyLinkedOccurrences += 1;
+      } else if (/maximum internal links/i.test(String(auth?.blockingReason || ""))) {
+        counters.candidatesBlockedByLinkCapacity += 1;
+      } else if (/canonical|unpublished|noindex|missing|self-link/i.test(String(auth?.blockingReason || ""))) {
+        counters.canonicalConflicts += 1;
+        counters.canonicalBlockedCandidates += 1;
+      } else {
+        counters.candidatesRejectedByRelevance += 1;
+      }
+      processedMatches.push({
+        ...item,
+        finalRelevanceScore: auth?.score ?? 0,
+        validationStatus: "rejected_relevance",
+        blockingReason: auth?.blockingReason || evalRes.blockingReason,
+        persistedStatus: "blocked",
+      });
+      continue;
+    }
+
+    const alreadyPlanned = plannedCountBySourceId.get(draftRow.sourcePageId) || 0;
+    const spareSlots = Math.max(0, (auth.maxLinks ?? 5) - (auth.currentLinks ?? 0));
+    if (alreadyPlanned >= spareSlots) {
+      counters.candidatesBlockedByLinkCapacity += 1;
+      processedMatches.push({
+        ...item,
+        validationStatus: "blocked_capacity",
+        blockingReason: `Batch would exceed source adaptive limit (${auth.currentLinks}/${auth.maxLinks}).`,
+        persistedStatus: "blocked_capacity",
+      });
+      continue;
+    }
+
+    counters.candidatesPassingFinalValidation += 1;
+    plannedCountBySourceId.set(draftRow.sourcePageId, alreadyPlanned + 1);
+    activeOrPendingDedupe.set(dedupeKey, { id: 0, status: "pending" });
+    activeOrPendingPairs.set(`${draftRow.sourcePageId}:${resolvedDest?.id || draftRow.targetPageId}`, { id: 0, status: "pending" });
+
+    recordsToInsert.push({
+      sourcePageId: draftRow.sourcePageId,
+      destinationId: resolvedDest?.id || draftRow.destinationId,
+      targetPageId: resolvedDest?.seoPageId ?? draftRow.targetPageId,
+      ruleId: draftRow.ruleId,
+      matchedPhrase: draftRow.matchedPhrase,
+      anchorText: evalRes.appliedAnchorText || draftRow.anchorText,
+      location: draftRow.location,
+      relevance: auth.relevance,
+      scanId: null,
+      dedupeKey,
+      status: auth.classification === "manual_review" ? "needs_review" : "pending",
+    });
+    processedMatches.push({
+      ...item,
+      dedupeKey,
+      finalRelevanceScore: auth.score,
+      validationStatus: auth.classification === "manual_review" ? "manual_review" : "valid",
+      persistedStatus: "queued_to_persist",
+    });
+  }
+
+  let createdSuggestionIds = [];
+  if (recordsToInsert.length > 0) {
+    try {
+      const inserted = await prisma.internalLinkSuggestion.createMany({
+        data: recordsToInsert,
+        skipDuplicates: true,
+      });
+      counters.newlyPersistedPendingOpportunities = inserted.count;
+      const insertedKeys = recordsToInsert.map((r) => r.dedupeKey);
+      const savedRows = await prisma.internalLinkSuggestion.findMany({
+        where: { dedupeKey: { in: insertedKeys }, status: { in: ["pending", "needs_review"] } },
+        select: { id: true, dedupeKey: true },
+      });
+      createdSuggestionIds = savedRows.map((r) => r.id);
+      invalidateOrphanDirectoryCache();
+    } catch (err) {
+      counters.databaseWriteFailures = recordsToInsert.length;
+      throw err;
+    }
+  }
+
+  const totalPendingInDb = await prisma.internalLinkSuggestion.count({
+    where: { status: { in: ["pending", "needs_review", "invalid"] } },
+  });
+
+  return {
+    ok: true,
+    categoryId,
+    createdSuggestionIds,
+    totalPendingInDb,
+    matches: processedMatches,
+    summary: counters,
+    capacityPolicy: { mode: capacityPolicy.mode, fixedMaxLinks: capacityPolicy.fixedMaxLinks },
+  };
+}
+
+/**
+ * Exports complete category source discovery diagnostics (.xlsx or .csv).
+ */
+export function exportCategorySourceDiagnostics({ results = [], summary = null, format = "xlsx" } = {}) {
+  const rows = [];
+  for (const catRes of results || []) {
+    for (const destReport of catRes.destinations || []) {
+      const dest = destReport.destination || {};
+      const alts = destReport.alternatives || [];
+      if (!alts.length) {
+        rows.push({
+          Category: catRes.categoryName || catRes.categoryId,
+          DestinationTitle: dest.title || "",
+          CanonicalURL: dest.canonicalUrl || "",
+          DestinationPath: dest.path || "",
+          StatusKind: destReport.statusKind || "",
+          ActiveKeywordRule: destReport.missingKeywordRule
+            ? "Missing keyword rule"
+            : (destReport.activeRulesSummary || []).map((r) => r.keyword).join(", "),
+          SourceTitle: "",
+          SourceURL: "",
+          SourceType: "",
+          AnchorPhrase: "",
+          DiscoveryScore: "",
+          FinalRelevanceScore: "",
+          ExistingContextualLinks: "",
+          AdaptiveLinkLimit: "",
+          RemainingCapacity: "",
+          CapacityMode: "",
+          ValidationStatus: destReport.statusKind || "",
+          BlockingReason: destReport.contentOpportunity?.statusLabel || "",
+          ParagraphPreview: destReport.contentOpportunity?.recommendedBlogTopic || "",
+        });
+        continue;
+      }
+      for (const m of alts) {
+        rows.push({
+          Category: catRes.categoryName || catRes.categoryId,
+          DestinationTitle: m.destinationTitle || dest.title || "",
+          CanonicalURL: m.destinationUrl || dest.canonicalUrl || "",
+          DestinationPath: m.destinationPath || dest.path || "",
+          StatusKind: destReport.statusKind || "",
+          ActiveKeywordRule: m.activeKeywordRule || "",
+          SourceTitle: m.sourceTitle || "",
+          SourceURL: m.sourceUrl || m.sourcePath || "",
+          SourceType: m.sourceLabel || m.sourceMode || "",
+          AnchorPhrase: m.anchorText || m.matchedPhrase || "",
+          DiscoveryScore: m.discoveryScore ?? m.score ?? "",
+          FinalRelevanceScore: m.finalRelevanceScore ?? m.score ?? "",
+          ExistingContextualLinks: m.sourceCurrentLinks ?? "",
+          AdaptiveLinkLimit: m.sourceMaxLinks ?? "",
+          RemainingCapacity: m.remainingCapacity ?? "",
+          CapacityMode: m.capacityMode || "",
+          ValidationStatus: m.validationStatus || "",
+          BlockingReason: m.blockingReason || "",
+          ParagraphPreview: m.paragraphPreview || "",
+        });
+      }
+    }
+  }
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{ Status: "No discovery rows" }]);
+  XLSX.utils.book_append_sheet(wb, ws, "Source Discovery");
+
+  if (summary && typeof summary === "object") {
+    const summaryRows = Object.entries(summary).map(([metric, count]) => ({ Metric: metric, Count: count }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), "Execution Summary");
+  }
+
+  const cleanFormat = format === "csv" ? "csv" : "xlsx";
+  if (cleanFormat === "csv") {
+    const csv = XLSX.utils.sheet_to_csv(ws);
+    return { buffer: Buffer.from(csv, "utf8"), contentType: "text/csv; charset=utf-8", ext: "csv" };
+  }
+  const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  return {
+    buffer,
+    contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ext: "xlsx",
   };
 }
 

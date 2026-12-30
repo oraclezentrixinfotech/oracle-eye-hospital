@@ -852,8 +852,12 @@ export function generateSuggestions(source, targets, rules, options = {}) {
   }));
 }
 
-export function phrasesForDestination(destination, rules = [], { includeSynonyms = true } = {}) {
-  return buildValidatedDestinationPhrases(destination, rules, { includeSynonyms }).map((entry) => ({
+export function phrasesForDestination(
+  destination,
+  rules = [],
+  { includeSynonyms = true, allActiveRules = null } = {}
+) {
+  return buildValidatedDestinationPhrases(destination, rules, { includeSynonyms, allActiveRules }).map((entry) => ({
     ...entry,
     baseRelevance:
       entry.matchType === "explicit_rule"

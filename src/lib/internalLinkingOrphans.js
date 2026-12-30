@@ -2082,12 +2082,10 @@ export async function findIncomingOpportunitiesForDestinations({
       },
     }),
     prisma.internalLinkRule.findMany({
-      where: {
-        active: true,
-        OR: [
-          ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
-          ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
-        ],
+      where: { active: true },
+      include: {
+        destination: { select: { id: true, path: true, title: true } },
+        targetPage: { select: { id: true, slug: true, h1Title: true } },
       },
     }),
     prisma.internalLinkSuggestion.findMany({
@@ -2159,7 +2157,7 @@ export async function findIncomingOpportunitiesForDestinations({
     const matchingRules = activeRules.filter(
       (r) => (target.destinationId && r.destinationId === target.destinationId) || (target.seoPageId && r.targetPageId === target.seoPageId)
     );
-    const phrases = phrasesForDestination(target, matchingRules, { includeSynonyms: true });
+    const phrases = phrasesForDestination(target, matchingRules, { includeSynonyms: true, allActiveRules: activeRules });
     const cleanSlug = String(target.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
     let targetGenerated = 0;
 
