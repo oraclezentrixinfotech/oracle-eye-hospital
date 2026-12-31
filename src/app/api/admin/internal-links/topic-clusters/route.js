@@ -17,6 +17,7 @@ import {
 } from "@/lib/topicClustersService";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request) {
   if (!isAdmin()) return unauthorized();
@@ -135,6 +136,8 @@ export async function POST(request) {
         allCategories: Boolean(body?.allCategories),
         offset: body?.offset ? Number(body.offset) : 0,
         batchSize: body?.batchSize ? Number(body.batchSize) : 2,
+        orphanOffset: body?.orphanOffset ? Number(body.orphanOffset) : 0,
+        orphanBatchSize: body?.orphanBatchSize ? Number(body.orphanBatchSize) : 15,
       });
       return NextResponse.json(result);
     }

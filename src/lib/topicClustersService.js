@@ -262,15 +262,29 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
       }),
       prisma.internalLinkRule.findMany({
         where: { active: true },
-        select: { id: true, destinationId: true, targetPageId: true },
+        select: {
+          id: true,
+          destinationId: true,
+          targetPageId: true,
+          destination: { select: { path: true } },
+          targetPage: { select: { slug: true } },
+        },
       }),
     ])
   );
-  const destRuleCount = new Map();
-  const seoRuleCount = new Map();
+  const ruleIdsByDestId = new Map();
+  const ruleIdsBySeoId = new Map();
+  const ruleIdsByPath = new Map();
+  const addRuleIndex = (map, key, ruleId) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(ruleId);
+  };
   for (const r of activeRuleGroups) {
-    if (r.destinationId) destRuleCount.set(r.destinationId, (destRuleCount.get(r.destinationId) || 0) + 1);
-    if (r.targetPageId) seoRuleCount.set(r.targetPageId, (seoRuleCount.get(r.targetPageId) || 0) + 1);
+    if (r.destinationId) addRuleIndex(ruleIdsByDestId, r.destinationId, r.id);
+    if (r.targetPageId) addRuleIndex(ruleIdsBySeoId, r.targetPageId, r.id);
+    if (r.destination?.path) addRuleIndex(ruleIdsByPath, stripTrailingSlashes(r.destination.path), r.id);
+    if (r.targetPage?.slug) addRuleIndex(ruleIdsByPath, stripTrailingSlashes(`/${r.targetPage.slug}`), r.id);
   }
   const signalsByPath = withContentSignals ? await withDbRetry(() => loadPageContentSignals()) : new Map();
 
@@ -351,9 +365,22 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
     else if (page.inboundLinks === 0) recommendedAction = "Content gap — add internal link paragraph or blog";
     else if (page.inboundLinks <= dir.thresholds.lowIncomingMax) recommendedAction = "Low links — add supporting cluster links";
 
-    const ruleCountForPage =
-      (page.destinationId ? destRuleCount.get(page.destinationId) || 0 : 0) +
-      (page.seoPageId && !page.destinationId ? seoRuleCount.get(page.seoPageId) || 0 : 0);
+    const matchedRuleIds = new Set();
+    if (page.destinationId && ruleIdsByDestId.has(page.destinationId)) {
+      for (const id of ruleIdsByDestId.get(page.destinationId)) matchedRuleIds.add(id);
+    }
+    if (page.seoPageId && ruleIdsBySeoId.has(page.seoPageId)) {
+      for (const id of ruleIdsBySeoId.get(page.seoPageId)) matchedRuleIds.add(id);
+    }
+    if (ruleIdsByPath.has(p)) {
+      for (const id of ruleIdsByPath.get(p)) matchedRuleIds.add(id);
+    }
+    // Preserve canonical alias handling: alias routes defer to their canonical owner if checking rule presence
+    const canonicalOwnerPath = resolveCanonicalAliasOwner(p);
+    if (canonicalOwnerPath && ruleIdsByPath.has(canonicalOwnerPath)) {
+      for (const id of ruleIdsByPath.get(canonicalOwnerPath)) matchedRuleIds.add(id);
+    }
+    const ruleCountForPage = matchedRuleIds.size;
 
     const enriched = {
       ...page,
@@ -1423,12 +1450,16 @@ async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
       capacityMode: cap.effectiveMode,
       wordCount: cap.wordCount ?? snap.wordCount,
       overLinkLimit: snap.currentInternalCount >= cap.maxLinks,
-      blockSnapshots: snap.blockSnapshots,
+      blockSnapshots: snap.blockSnapshots.map((b) => ({
+        ...b,
+        pTextLower: String(b.paragraphText || "").replace(/\s+/g, " ").toLowerCase(),
+      })),
       blocks: snap.blockSnapshots.map((b) => ({
         location: b.location,
         locationKey: b.locationKey,
         sectionHeading: b.sectionHeading,
         paragraphText: b.paragraphText,
+        pTextLower: String(b.paragraphText || "").replace(/\s+/g, " ").toLowerCase(),
         rawHtml: b.rawHtml || null,
       })),
     };
@@ -1464,7 +1495,14 @@ async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
       });
       const txt = stripHtmlToText(b.html);
       if (txt.length >= 35) {
-        blocks.push({ location: { kind: "blog", i }, locationKey: `blog:${blog.id}:${i}`, sectionHeading: b.sec, paragraphText: txt, rawHtml: b.html });
+        blocks.push({
+          location: { kind: "blog", i },
+          locationKey: `blog:${blog.id}:${i}`,
+          sectionHeading: b.sec,
+          paragraphText: txt,
+          pTextLower: txt.replace(/\s+/g, " ").toLowerCase(),
+          rawHtml: b.html,
+        });
       }
     });
     if (blocks.length) {
@@ -1496,10 +1534,15 @@ async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
 
   for (const st of staticSources) {
     const pageMeta = metaByPath.get(st.path);
-    const wordCount = (st.blocks || []).map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
+    const stBlocks = (st.blocks || []).map((b) => ({
+      ...b,
+      pTextLower: String(b.paragraphText || "").replace(/\s+/g, " ").toLowerCase(),
+    }));
+    const wordCount = stBlocks.map((b) => b.paragraphText).join(" ").split(/\s+/).filter(Boolean).length;
     const cap = resolvePageLinkCapacity({ path: st.path, slug: st.slug }, capacityPolicy, { wordCount });
     allSources.push({
       ...st,
+      blocks: stBlocks,
       sourceLabel: st.sourceLabel || "Static Template (Read-Only)",
       page: { slug: st.slug, path: st.path, h1Title: st.title, category: st.category, sourceType: "static_page" },
       primaryCategory: pageMeta?.primaryCategory || null,
@@ -1522,13 +1565,70 @@ async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
 }
 
 /**
- * Unified Category Source Discovery (prioritizes same-category editable sources & active keyword rules,
- * enforces canonical ownership & adaptive capacity, tracks full diagnostics, never auto-approves or mutates content).
+ * Lightweight classified directory loader for Find Sources (avoids evaluating 1,500+ historical
+ * applied/rejected suggestions so Category Source Discovery stays fast under Vercel timeouts).
  */
-export async function findCategorySources({ categoryId = null, allCategories = false, offset = 0, batchSize = 2 } = {}) {
-  const ctx = await buildClassifiedDirectory({ withContentSignals: false });
+async function buildLightweightDirectoryForDiscovery() {
+  const dir = await withDbRetry(() => buildSitewideLinkDirectory());
+  const [store, settings, scoringConfig, capacityPolicy] = await withDbRetry(() =>
+    Promise.all([getTopicClustersStore(), getInternalLinkSettings(), getScoringConfig(), getCapacityPolicy()])
+  );
+
+  const categoryById = new Map(store.categories.map((c) => [c.id, c]));
+  const classifiedPages = [];
+  const pagesByCategoryId = new Map(store.categories.map((c) => [c.id, []]));
+
+  for (const page of dir.entries) {
+    const p = stripTrailingSlashes(page.path);
+    const saved = store.pageAssignments[p];
+    let classification;
+    if (saved) {
+      classification = { ...saved };
+      if (classification.primaryCategory && !categoryById.has(classification.primaryCategory)) {
+        classification.primaryCategory = null;
+      }
+    } else {
+      classification = classifyPageMultiDimensional(page, store.categories);
+    }
+
+    const enriched = {
+      ...page,
+      primaryCategory: classification.primaryCategory || null,
+      secondaryCategories: classification.secondaryCategories || [],
+    };
+    classifiedPages.push(enriched);
+    if (enriched.primaryCategory && pagesByCategoryId.has(enriched.primaryCategory)) {
+      pagesByCategoryId.get(enriched.primaryCategory).push(enriched);
+    }
+  }
+
+  return {
+    dir,
+    store,
+    settings,
+    scoringConfig,
+    capacityPolicy,
+    classifiedPages,
+    pagesByCategoryId,
+  };
+}
+
+/**
+ * Unified Category Source Discovery (prioritizes same-category editable sources & active keyword rules,
+ * enforces canonical ownership & adaptive capacity, tracks full diagnostics, supports safe orphan batching,
+ * never auto-approves or mutates content).
+ */
+export async function findCategorySources({
+  categoryId = null,
+  allCategories = false,
+  offset = 0,
+  batchSize = 2,
+  orphanOffset = 0,
+  orphanBatchSize = 15,
+} = {}) {
+  const ctx = await buildLightweightDirectoryForDiscovery();
   const targetCategories = allCategories
-    ? ctx.store.categories.slice(offset, offset + Math.min(4, Math.max(1, Number(batchSize) || 2)))
+    ? ctx.store.categories.slice(offset, offset + Math.min(4, Math.max(1, Number(batchSize) || 1)))
     : ctx.store.categories.filter((c) => c.id === categoryId);
 
   if (!targetCategories.length) {
@@ -1536,6 +1636,10 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       processedCategories: 0,
       totalCategories: ctx.store.categories.length,
       nextOffset: offset,
+      orphanOffset: 0,
+      nextOrphanOffset: 0,
+      totalOrphansInCategory: 0,
+      orphanDone: true,
       done: true,
       results: [],
       summary: createEmptyExecutionCounters(),
@@ -1585,9 +1689,21 @@ export async function findCategorySources({ categoryId = null, allCategories = f
 
   const sourceUsageCounts = new Map();
 
+  const safeOrphanOffset = Math.max(0, Number(orphanOffset) || 0);
+  const safeOrphanBatchSize = Math.min(50, Math.max(1, Number(orphanBatchSize) || 15));
+  let totalOrphansInCurrentCategory = 0;
+  let nextOrphanOffsetOut = safeOrphanOffset;
+  let orphanDoneOut = true;
+
   for (const cat of targetCategories) {
     const members = ctx.pagesByCategoryId.get(cat.id) || [];
-    const orphanTargets = members.filter((m) => m.isPublished && m.isEligible && m.inboundLinks === 0);
+    const allOrphanTargets = members
+      .filter((m) => m.isPublished && m.isEligible && m.inboundLinks === 0)
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const orphanTargets = allOrphanTargets.slice(safeOrphanOffset, safeOrphanOffset + safeOrphanBatchSize);
+    totalOrphansInCurrentCategory = allOrphanTargets.length;
+    nextOrphanOffsetOut = safeOrphanOffset + orphanTargets.length;
+    orphanDoneOut = nextOrphanOffsetOut >= allOrphanTargets.length;
     const catCounters = createEmptyExecutionCounters();
     catCounters.totalSourcesScanned = aggregateCounters.totalSourcesScanned;
     catCounters.editableSourcesWithSpareCapacity = aggregateCounters.editableSourcesWithSpareCapacity;
@@ -1642,13 +1758,17 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       };
       const destProfile = buildDestinationTopicProfile(destObj);
       const phrases = phrasesForDestination(destObj, rulesForDest, { includeSynonyms: true, allActiveRules: activeRules });
+      const phrasesWithLower = phrases.map((entry) => ({
+        ...entry,
+        phraseLower: String(entry.phrase || "").replace(/\s+/g, " ").toLowerCase(),
+      }));
       const cleanSlug = String(target.slug || target.path.slice(1)).replace(/^\/+|\/+$/g, "").toLowerCase();
 
       const validMatches = [];
       const diagnosticMatches = [];
       let destHadAnyExactMatch = false;
 
-      if (phrases.length > 0) {
+      if (phrasesWithLower.length > 0) {
         for (const src of sortedSources) {
           if (src.path === target.path) continue;
           if (destObj.seoPageId && src.seoPageId === destObj.seoPageId) continue;
@@ -1667,25 +1787,23 @@ export async function findCategorySources({ categoryId = null, allCategories = f
 
           for (const blk of blocks) {
             const pText = blk.paragraphText || "";
+            const pTextLower = blk.pTextLower || pText.replace(/\s+/g, " ").toLowerCase();
             const heading = blk.sectionHeading || "";
-            const rawHtml =
-              blk.rawHtml ||
-              (src.sourceMode === "editable_db_seo" ? findBlockRawHtml(src.page, blk.location) : "") ||
-              `<p>${escapePlainHtml(pText)}</p>`;
+            let rawHtmlCache = null;
 
-            for (const entry of phrases) {
-              const foundPhrase =
-                src.sourceMode === "editable_db_seo" && Array.isArray(blk.textNodes)
-                  ? (() => {
-                      const tx = transformHtmlWithLink(rawHtml, entry.phrase, destObj.canonicalUrl);
-                      return tx.matchedText ? { matchedText: tx.matchedText, tx } : null;
-                    })()
-                  : (() => {
-                      const tx = transformHtmlWithLink(rawHtml, entry.phrase, destObj.canonicalUrl);
-                      return tx.matchedText ? { matchedText: tx.matchedText, tx } : null;
-                    })();
+            for (const entry of phrasesWithLower) {
+              // Fast lowercase plain-text pre-filter skips ~99.5% of blocks before Cheerio HTML parsing
+              if (!entry.phraseLower || !pTextLower.includes(entry.phraseLower)) continue;
 
-              if (!foundPhrase) continue;
+              if (rawHtmlCache === null) {
+                rawHtmlCache =
+                  blk.rawHtml ||
+                  (src.sourceMode === "editable_db_seo" ? findBlockRawHtml(src.page, blk.location) : "") ||
+                  `<p>${escapePlainHtml(pText)}</p>`;
+              }
+              const rawHtml = rawHtmlCache;
+              const tx = transformHtmlWithLink(rawHtml, entry.phrase, destObj.canonicalUrl);
+              if (!tx.matchedText) continue;
 
               const evalRes = evaluateSuggestionRelevance({
                 source: src.page,
@@ -1698,7 +1816,6 @@ export async function findCategorySources({ categoryId = null, allCategories = f
                 scoringConfig: effScoring,
               });
 
-              const tx = foundPhrase.tx;
               const dedupeKey = src.seoPageId
                 ? hashDedupeKey([src.seoPageId, resolvedDestId || target.seoPageId || destObj.canonicalUrl, JSON.stringify(blk.location), entry.phrase.toLowerCase()])
                 : null;
@@ -1961,6 +2078,7 @@ export async function findCategorySources({ categoryId = null, allCategories = f
       categoryId: cat.id,
       categoryName: cat.name,
       orphanChecked: catCounters.orphanDestinationsChecked,
+      totalOrphansInCategory: allOrphanTargets.length,
       missingKeywordRulesCount: catCounters.missingKeywordRules,
       withSourcesCount: catCounters.destinationsWithDiscoveredSources,
       contentGapCount: catCounters.confirmedContentGaps,
@@ -1974,12 +2092,25 @@ export async function findCategorySources({ categoryId = null, allCategories = f
     });
   }
 
-  const nextOffset = allCategories ? offset + targetCategories.length : ctx.store.categories.length;
+  const nextCategoryOffset = allCategories
+    ? orphanDoneOut
+      ? offset + targetCategories.length
+      : offset
+    : ctx.store.categories.length;
+  const overallDone = allCategories
+    ? orphanDoneOut && nextCategoryOffset >= ctx.store.categories.length
+    : orphanDoneOut;
+
   return {
     processedCategories: targetCategories.length,
     totalCategories: ctx.store.categories.length,
-    nextOffset,
-    done: !allCategories || nextOffset >= ctx.store.categories.length,
+    nextOffset: nextCategoryOffset,
+    orphanOffset: safeOrphanOffset,
+    nextOrphanOffset: orphanDoneOut ? 0 : nextOrphanOffsetOut,
+    orphansProcessedInBatch: nextOrphanOffsetOut - safeOrphanOffset,
+    totalOrphansInCategory: totalOrphansInCurrentCategory,
+    orphanDone: orphanDoneOut,
+    done: overallDone,
     summary: aggregateCounters,
     capacityPolicy: {
       mode: capacityPolicy.mode,

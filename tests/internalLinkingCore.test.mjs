@@ -922,3 +922,45 @@ test("adaptive capacity policy allows eligible opportunities above fixed limit (
   assert.equal(adaptiveCap.maxLinks, 8);
   assert.equal(snap.currentInternalCount < adaptiveCap.maxLinks, true, "Adaptive 8-link limit preserves 2 remaining slots");
 });
+
+test("findCategorySources plain-text prefilter preserves English, inline-tag, and Unicode matches while skipping misses", () => {
+  const cases = [
+    {
+      html: `<p>Trusted <strong>Cataract Surgery</strong> options in Moradabad.</p>`,
+      text: `Trusted Cataract Surgery options in Moradabad.`,
+      phrase: "cataract surgery",
+      expectPrehit: true,
+      expectMatch: true,
+    },
+    {
+      html: `<p>यहाँ मोतियाबिंद का ऑपरेशन सुरक्षित तकनीक से किया जाता है।</p>`,
+      text: `यहाँ मोतियाबिंद का ऑपरेशन सुरक्षित तकनीक से किया जाता है।`,
+      phrase: "मोतियाबिंद का ऑपरेशन",
+      expectPrehit: true,
+      expectMatch: true,
+    },
+    {
+      html: `<p>Retinal evaluation and OCT scan services for diabetic patients.</p>`,
+      text: `Retinal evaluation and OCT scan services for diabetic patients.`,
+      phrase: "cataract surgery",
+      expectPrehit: false,
+      expectMatch: false,
+    },
+    {
+      // Split across inline tag boundaries passes prefilter safely without forcing a corrupt cross-tag DOM rewrite
+      html: `<p>Trusted <strong>Cataract</strong> Surgery options in Moradabad.</p>`,
+      text: `Trusted Cataract Surgery options in Moradabad.`,
+      phrase: "cataract surgery",
+      expectPrehit: true,
+      expectMatch: false,
+    },
+  ];
+  for (const c of cases) {
+    const pTextLower = c.text.replace(/\s+/g, " ").toLowerCase();
+    const phraseLower = c.phrase.replace(/\s+/g, " ").toLowerCase();
+    const prehit = pTextLower.includes(phraseLower);
+    assert.equal(prehit, c.expectPrehit);
+    const tx = transformHtmlWithLink(c.html, c.phrase, `${origin}/cataract-surgery-in-moradabad`);
+    assert.equal(Boolean(tx.matchedText), c.expectMatch);
+  }
+});

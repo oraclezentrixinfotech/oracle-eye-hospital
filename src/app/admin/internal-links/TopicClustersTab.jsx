@@ -362,8 +362,11 @@ export default function TopicClustersTab({
     setBusy(true);
     setCatSourcesModal({
       loading: true,
+      error: null,
+      progressText: "Preparing source corpus & active keyword rules…",
       title,
       categoryId,
+      allCategories: Boolean(allCategories),
       results: [],
       summary: null,
       capacityPolicy: null,
@@ -373,12 +376,13 @@ export default function TopicClustersTab({
       generationResult: null,
     });
     let offset = 0;
+    let orphanOffset = 0;
     let done = false;
-    const results = [];
+    const catMap = new Map();
+    const seenDestPathsByCat = new Map();
     let mergedSummary = null;
     let lastCapacityPolicy = null;
     let totalCats = allCategories ? categories.length : 1;
-    let processedCats = 0;
 
     try {
       while (!done) {
@@ -390,10 +394,11 @@ export default function TopicClustersTab({
             allCategories,
             offset,
             batchSize: allCategories ? 1 : 2,
+            orphanOffset,
+            orphanBatchSize: 15,
           }),
         });
         totalCats = Number(batch.totalCategories || totalCats);
-        processedCats += Number(batch.processedCategories || 0);
         if (batch.capacityPolicy) lastCapacityPolicy = batch.capacityPolicy;
         if (batch.summary) {
           if (!mergedSummary) {
@@ -402,28 +407,79 @@ export default function TopicClustersTab({
             for (const [k, v] of Object.entries(batch.summary)) {
               if (["totalSourcesScanned", "editableSourcesWithSpareCapacity", "editableSourcesAtLimit", "readOnlySourcesScanned", "activeKeywordRulesLoaded"].includes(k)) {
                 mergedSummary[k] = v;
+              } else if (k === "categoryActiveRulesLoaded" && !allCategories) {
+                mergedSummary[k] = Math.max(Number(mergedSummary[k] || 0), Number(v || 0));
               } else {
                 mergedSummary[k] = Number(mergedSummary[k] || 0) + Number(v || 0);
               }
             }
           }
         }
-        for (const r of batch.results || []) results.push(r);
-        if (allCategories) {
-          setCatProgress({ processed: Math.min(processedCats, totalCats), total: totalCats });
+        for (const r of batch.results || []) {
+          if (!catMap.has(r.categoryId)) {
+            catMap.set(r.categoryId, {
+              ...r,
+              destinations: [],
+            });
+            seenDestPathsByCat.set(r.categoryId, new Set());
+          } else {
+            const existing = catMap.get(r.categoryId);
+            existing.orphanChecked += r.orphanChecked || 0;
+            existing.missingKeywordRulesCount += r.missingKeywordRulesCount || 0;
+            existing.withSourcesCount += r.withSourcesCount || 0;
+            existing.contentGapCount += r.contentGapCount || 0;
+            if (typeof r.totalOrphansInCategory === "number") {
+              existing.totalOrphansInCategory = r.totalOrphansInCategory;
+            }
+          }
+          const targetCat = catMap.get(r.categoryId);
+          const seenPaths = seenDestPathsByCat.get(r.categoryId);
+          for (const d of r.destinations || []) {
+            const dp = d?.destination?.path;
+            if (dp && !seenPaths.has(dp)) {
+              seenPaths.add(dp);
+              targetCat.destinations.push(d);
+            }
+          }
         }
-        offset = Number(batch.nextOffset || 0);
-        done = !allCategories || Boolean(batch.done) || Number(batch.processedCategories || 0) === 0;
+
+        const mergedResultsSoFar = [...catMap.values()];
+        if (allCategories) {
+          const catsSoFar = mergedResultsSoFar.length;
+          setCatProgress({ processed: Math.min(catsSoFar, totalCats), total: totalCats });
+          setCatSourcesModal((curr) =>
+            curr ? { ...curr, progressText: `Processed ${Math.min(catsSoFar, totalCats)} / ${totalCats} categories…`, results: mergedResultsSoFar, summary: mergedSummary } : curr
+          );
+        } else {
+          const totalOrphs = Number(batch.totalOrphansInCategory ?? mergedResultsSoFar[0]?.orphanChecked ?? 0);
+          const doneOrphs = Number(mergedResultsSoFar[0]?.orphanChecked ?? 0);
+          setCatSourcesModal((curr) =>
+            curr ? { ...curr, progressText: `Scanning ${doneOrphs} / ${totalOrphs} orphan page(s)…`, results: mergedResultsSoFar, summary: mergedSummary } : curr
+          );
+        }
+
+        const nextCatOffset = Number(batch.nextOffset ?? 0);
+        const nextOrphOffset = Number(batch.nextOrphanOffset ?? 0);
+        done = Boolean(batch.done) || (nextCatOffset === offset && nextOrphOffset === orphanOffset && Number(batch.orphansProcessedInBatch ?? 0) === 0);
+        offset = nextCatOffset;
+        orphanOffset = nextOrphOffset;
       }
-      const initialSelected = results
-        .flatMap((cat) => (cat.destinations || []).flatMap((d) => d.alternatives || []))
-        .filter((m) => m.selectable)
-        .map((m) => m.id);
+
+      const finalResults = [...catMap.values()];
+      const initialSelected = [...new Set(
+        finalResults
+          .flatMap((cat) => (cat.destinations || []).flatMap((d) => d.alternatives || []))
+          .filter((m) => m.selectable)
+          .map((m) => m.id)
+      )];
       setCatSourcesModal({
         loading: false,
+        error: null,
+        progressText: null,
         title,
         categoryId,
-        results,
+        allCategories: Boolean(allCategories),
+        results: finalResults,
         summary: mergedSummary,
         capacityPolicy: lastCapacityPolicy,
         selectedIds: initialSelected,
@@ -432,8 +488,14 @@ export default function TopicClustersTab({
         generationResult: null,
       });
     } catch (err) {
-      setCatSourcesModal(null);
-      onNotify?.(err.message || "Failed to scan category sources.", true);
+      const errMsg = err?.message || "Failed to scan category sources.";
+      setCatSourcesModal((curr) => ({
+        ...(curr || { title, categoryId, allCategories: Boolean(allCategories), results: [], selectedIds: [] }),
+        loading: false,
+        error: errMsg,
+        progressText: null,
+      }));
+      onNotify?.(errMsg, true);
     } finally {
       catSourcesLockRef.current = false;
       setCatProgress(null);
@@ -1586,7 +1648,60 @@ export default function TopicClustersTab({
               <button type="button" onClick={() => !busy && !catSourcesModal.validating && !catSourcesModal.generating && setCatSourcesModal(null)} style={{ ...subtleButton, padding: 6 }}><X size={14} /></button>
             </div>
             {catSourcesModal.loading ? (
-              <div style={{ padding: 36, textAlign: "center", color: "#64748b" }}><Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />Scanning source paragraphs, active keyword rules, adaptive limits, and existing history…</div>
+              <div style={{ padding: 36, textAlign: "center", color: "#64748b" }}>
+                <Loader2 size={18} className="adt-spin" style={{ display: "inline", marginRight: 8 }} />
+                {catSourcesModal.progressText || "Scanning source paragraphs, active keyword rules, adaptive limits, and existing history…"}
+              </div>
+            ) : catSourcesModal.error ? (
+              <div style={{ marginTop: 14, padding: 16, borderRadius: 9, border: "1px solid #fecaca", background: "#fef2f2", color: "#991b1b", display: "grid", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 14 }}>
+                  <AlertTriangle size={16} />
+                  <span>Source Discovery failed</span>
+                </div>
+                <div style={{ fontSize: 13, lineHeight: 1.45 }}>
+                  {catSourcesModal.error}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    style={primaryButton}
+                    disabled={busy}
+                    onClick={() =>
+                      runCategorySourceFinder({
+                        categoryId: catSourcesModal.categoryId,
+                        allCategories: Boolean(catSourcesModal.allCategories),
+                        title: catSourcesModal.title,
+                      })
+                    }
+                  >
+                    <RefreshCw size={13} />Retry Source Discovery
+                  </button>
+                  <button type="button" style={subtleButton} onClick={() => setCatSourcesModal(null)}>
+                    Close
+                  </button>
+                </div>
+              </div>
+            ) : !catSourcesModal.results?.length || catSourcesModal.results.every((r) => !(r.destinations?.length)) ? (
+              <div style={{ marginTop: 14, padding: 24, borderRadius: 9, border: "1px solid #e2e8f0", background: "#f8fafc", textAlign: "center", color: "#475569", display: "grid", gap: 8, justifyItems: "center" }}>
+                <strong style={{ fontSize: 14, color: "#0f172a" }}>No eligible unresolved orphan pages found</strong>
+                <div style={{ fontSize: 12.5, maxWidth: 560 }}>
+                  All eligible published pages in this category either already have contextual incoming links or are awaiting canonical/indexability verification.
+                </div>
+                <button
+                  type="button"
+                  style={subtleButton}
+                  disabled={busy}
+                  onClick={() =>
+                    runCategorySourceFinder({
+                      categoryId: catSourcesModal.categoryId,
+                      allCategories: Boolean(catSourcesModal.allCategories),
+                      title: catSourcesModal.title,
+                    })
+                  }
+                >
+                  <RefreshCw size={13} />Re-run Discovery
+                </button>
+              </div>
             ) : (
               <div style={{ display: "grid", gap: 12, marginTop: 12 }}>
                 {(() => {
