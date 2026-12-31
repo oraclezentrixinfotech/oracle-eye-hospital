@@ -35,6 +35,7 @@ import {
   searchAlternativeSourcesForTarget,
 } from "@/lib/internalLinkingAlternatives";
 import {
+  classifyKeywordRuleTargetOutcome,
   classifyPageMultiDimensional,
   DEFAULT_TOPIC_CATEGORIES,
   isEligiblePillarCandidate,
@@ -381,11 +382,18 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
       for (const id of ruleIdsByPath.get(canonicalOwnerPath)) matchedRuleIds.add(id);
     }
     const ruleCountForPage = matchedRuleIds.size;
+    const targetOutcome = classifyKeywordRuleTargetOutcome(page, {
+      pageByPath: dir.pageByPath,
+      hasActiveRule: ruleCountForPage > 0,
+    });
+    const isMissingKeywordRule = ruleCountForPage === 0 && targetOutcome.outcome === "candidate";
 
     const enriched = {
       ...page,
       activeRuleCount: ruleCountForPage,
       hasKeywordRule: ruleCountForPage > 0,
+      missingKeywordRule: isMissingKeywordRule,
+      keywordTargetOutcome: targetOutcome.outcome,
       primaryCategory: classification.primaryCategory || null,
       primaryCategoryName: classification.primaryCategory
         ? categoryById.get(classification.primaryCategory)?.name || classification.primaryCategory
@@ -460,7 +468,7 @@ export async function buildClassifiedDirectory({ withContentSignals = false } = 
         if (m.outboundLinks !== null) totalOutgoing += m.outboundLinks;
         availableOpps += m.validOpportunitiesCount;
         blockedOpps += m.blockedOpportunitiesCount;
-        if (!m.hasKeywordRule) {
+        if (m.missingKeywordRule) {
           missingKeywordRules += 1;
           if (m.inboundLinks === 0) orphansMissingKeywordRules += 1;
         }

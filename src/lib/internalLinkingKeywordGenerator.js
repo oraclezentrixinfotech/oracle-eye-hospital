@@ -13,14 +13,18 @@ import {
   stripTrailingSlashes,
   validateKeywordRuleQueue,
 } from "@/lib/keywordGeneratorCore.mjs";
-import { DEFAULT_TOPIC_CATEGORIES, resolveCanonicalAliasOwner } from "@/lib/topicClustersCore.mjs";
+import {
+  classifyKeywordRuleTargetOutcome,
+  DEFAULT_TOPIC_CATEGORIES,
+} from "@/lib/topicClustersCore.mjs";
 
 const CAT_NAME_BY_ID = new Map(DEFAULT_TOPIC_CATEGORIES.map((c) => [c.id, c.name]));
 
 async function loadAllRulesAndDestinations() {
   await ensureDestinationsBootstrapped();
-  const [dir, existingRules] = await Promise.all([
+  const [dir, classifiedCtx, existingRules] = await Promise.all([
     buildSitewideLinkDirectory(),
+    buildClassifiedDirectory({ withContentSignals: false }),
     prisma.internalLinkRule.findMany({
       include: {
         destination: { select: { id: true, path: true, canonicalUrl: true, title: true } },
@@ -28,7 +32,147 @@ async function loadAllRulesAndDestinations() {
       },
     }),
   ]);
-  return { dir, existingRules };
+  return { dir, classifiedCtx, existingRules };
+}
+
+/**
+ * Evaluates every page in the requested scope into one mutually exclusive documented outcome:
+ * candidate | excludedCanonicalAliases | excludedNeedsReview | excludedAlreadyMapped | excludedUtility | excludedOther
+ * so missingKeywordRules, pagesChecked, candidatesGenerated, and exclusion counters reconcile 100%.
+ */
+function collectScopedKeywordTargets({
+  dir,
+  classifiedCtx,
+  existingRules,
+  scope = "missing_all",
+  categoryIds = [],
+  destinationIds = [],
+  destinationKeys = [],
+  limit = 400,
+}) {
+  const clusterByPath = new Map(classifiedCtx.classifiedPages.map((p) => [p.path, p]));
+  const pageByPath = dir.pageByPath;
+
+  const destIdsWithActiveRule = new Set();
+  const seoIdsWithActiveRule = new Set();
+  const pathsWithActiveRule = new Set();
+  const dbOwnedPhraseMap = new Map();
+
+  for (const rule of existingRules) {
+    const pKey = stripTrailingSlashes(
+      rule.destination?.path || (rule.targetPage?.slug ? `/${rule.targetPage.slug}` : "")
+    );
+    for (const ph of [rule.keyword, ...(Array.isArray(rule.anchorVariations) ? rule.anchorVariations : [])]) {
+      const norm = normalizeKeywordPhrase(ph);
+      if (norm && pKey) {
+        if (!dbOwnedPhraseMap.has(norm)) dbOwnedPhraseMap.set(norm, new Set());
+        dbOwnedPhraseMap.get(norm).add(pKey);
+      }
+    }
+    if (!rule.active) continue;
+    if (rule.destinationId) destIdsWithActiveRule.add(rule.destinationId);
+    if (rule.targetPageId) seoIdsWithActiveRule.add(rule.targetPageId);
+    if (pKey) pathsWithActiveRule.add(pKey);
+  }
+
+  const catSet = new Set((Array.isArray(categoryIds) ? categoryIds : []).map(String).filter(Boolean));
+  const destIdSet = new Set((Array.isArray(destinationIds) ? destinationIds : []).map(Number).filter(Number.isInteger));
+  const keySet = new Set((Array.isArray(destinationKeys) ? destinationKeys : []).map(String).filter(Boolean));
+  const maxLimit = Math.min(800, Math.max(10, Number(limit) || 400));
+
+  const targets = [];
+  const excludedPages = [];
+  let pagesChecked = 0;
+  let pagesReportedMissing = 0;
+  let excludedCanonicalAliases = 0;
+  let excludedNeedsReview = 0;
+  let excludedAlreadyMapped = 0;
+  let excludedUtility = 0;
+  let excludedOther = 0;
+
+  for (const entry of dir.entries) {
+    const clusterMeta = clusterByPath.get(entry.path);
+    const hasActiveRule = Boolean(
+      (entry.destinationId && destIdsWithActiveRule.has(entry.destinationId)) ||
+        (entry.seoPageId && seoIdsWithActiveRule.has(entry.seoPageId)) ||
+        pathsWithActiveRule.has(entry.path)
+    );
+
+    if (scope === "selected") {
+      const matchId = entry.destinationId && destIdSet.has(entry.destinationId);
+      const matchKey = keySet.has(entry.key) || keySet.has(entry.path);
+      if (!matchId && !matchKey) continue;
+    } else if (scope === "category") {
+      if (catSet.size > 0) {
+        const inPrimary = clusterMeta?.primaryCategory && catSet.has(clusterMeta.primaryCategory);
+        if (!inPrimary) continue;
+      }
+    } else if (scope === "orphans") {
+      if (entry.inboundLinks > 0) continue;
+    }
+
+    pagesChecked += 1;
+
+    const outcome = classifyKeywordRuleTargetOutcome(entry, {
+      pageByPath,
+      hasActiveRule,
+      ignoreUtility: scope === "selected",
+      ignoreAlreadyMapped: scope === "selected",
+    });
+
+    if (!outcome.eligible) {
+      if (outcome.outcome === "excludedCanonicalAliases") excludedCanonicalAliases += 1;
+      else if (outcome.outcome === "excludedNeedsReview") excludedNeedsReview += 1;
+      else if (outcome.outcome === "excludedAlreadyMapped") excludedAlreadyMapped += 1;
+      else if (outcome.outcome === "excludedUtility") excludedUtility += 1;
+      else excludedOther += 1;
+
+      excludedPages.push({
+        path: entry.path,
+        title: entry.title,
+        pageType: entry.pageType,
+        primaryCategory: clusterMeta?.primaryCategoryName || "Uncategorized",
+        outcome: outcome.outcome,
+        reason: outcome.reason,
+        canonicalOwnerPath: outcome.canonicalOwnerPath || null,
+      });
+      continue;
+    }
+
+    pagesReportedMissing += 1;
+
+    if (targets.length >= maxLimit) {
+      excludedOther += 1;
+      excludedPages.push({
+        path: entry.path,
+        title: entry.title,
+        pageType: entry.pageType,
+        primaryCategory: clusterMeta?.primaryCategoryName || "Uncategorized",
+        outcome: "excludedOther",
+        reason: `Batch limit reached (${maxLimit}).`,
+        canonicalOwnerPath: null,
+      });
+      continue;
+    }
+
+    targets.push({ entry, clusterMeta });
+  }
+
+  return {
+    scope,
+    categoryIds: [...catSet],
+    pagesReportedMissing,
+    pagesChecked,
+    excludedCanonicalAliases,
+    excludedNeedsReview,
+    excludedAlreadyMapped,
+    excludedUtility,
+    excludedOther,
+    excludedPages,
+    targets,
+    dbOwnedPhraseMap,
+    pageByPath,
+  };
 }
 
 /**
@@ -66,92 +210,18 @@ export async function generateKeywordRuleCandidates({
 
   const seoMetaById = new Map(seoMetaRows.map((s) => [s.id, s]));
   const postMetaByPath = new Map(postMetaRows.map((p) => [stripTrailingSlashes(`/blog/${p.slug}`), p]));
-  const clusterByPath = new Map(classifiedCtx.classifiedPages.map((p) => [p.path, p]));
-  const pageByPath = dir.pageByPath;
 
-  // Track both active & inactive rules when determining existing DB rule coverage/collisions
-  const destIdsWithActiveRule = new Set();
-  const seoIdsWithActiveRule = new Set();
-  const dbOwnedPhraseMap = new Map(); // normPhrase -> Set(pathLower)
-
-  for (const rule of existingRules) {
-    const pKey = stripTrailingSlashes(
-      rule.destination?.path || (rule.targetPage?.slug ? `/${rule.targetPage.slug}` : "")
-    );
-    for (const ph of [rule.keyword, ...(Array.isArray(rule.anchorVariations) ? rule.anchorVariations : [])]) {
-      const norm = normalizeKeywordPhrase(ph);
-      if (norm && pKey) {
-        if (!dbOwnedPhraseMap.has(norm)) dbOwnedPhraseMap.set(norm, new Set());
-        dbOwnedPhraseMap.get(norm).add(pKey);
-      }
-    }
-    if (!rule.active) continue;
-    if (rule.destinationId) destIdsWithActiveRule.add(rule.destinationId);
-    if (rule.targetPageId) seoIdsWithActiveRule.add(rule.targetPageId);
-  }
-
-  const catSet = new Set((Array.isArray(categoryIds) ? categoryIds : []).map(String).filter(Boolean));
-  const destIdSet = new Set((Array.isArray(destinationIds) ? destinationIds : []).map(Number).filter(Number.isInteger));
-  const keySet = new Set((Array.isArray(destinationKeys) ? destinationKeys : []).map(String).filter(Boolean));
-
-  const targets = [];
-  const skipped = [];
-  let canonicalAliasesExcluded = 0;
-
-  for (const entry of dir.entries) {
-    if (!entry.isPublished || !entry.isIndexable || !entry.isEligible) continue;
-    if (entry.needsReview) continue;
-
-    const clusterMeta = clusterByPath.get(entry.path);
-    const hasActiveRule = Boolean(
-      (entry.destinationId && destIdsWithActiveRule.has(entry.destinationId)) ||
-        (entry.seoPageId && seoIdsWithActiveRule.has(entry.seoPageId))
-    );
-
-    if (scope === "selected") {
-      const matchId = entry.destinationId && destIdSet.has(entry.destinationId);
-      const matchKey = keySet.has(entry.key) || keySet.has(entry.path);
-      if (!matchId && !matchKey) continue;
-    } else if (scope === "category") {
-      if (catSet.size > 0) {
-        const inPrimary = clusterMeta?.primaryCategory && catSet.has(clusterMeta.primaryCategory);
-        const inSec = (clusterMeta?.secondaryCategories || []).some((id) => catSet.has(id));
-        if (!inPrimary && !inSec) continue;
-      }
-      if (hasActiveRule) continue;
-    } else if (scope === "orphans") {
-      if (entry.inboundLinks > 0 || hasActiveRule) continue;
-    } else {
-      if (hasActiveRule) continue;
-    }
-
-    if (
-      scope !== "selected" &&
-      ["/contact-us", "/appointment", "/awards", "/publications", "/testimonials", "/photo-gallery", "/video-gallery"].includes(
-        entry.path
-      )
-    ) {
-      continue;
-    }
-
-    // Confirmed canonical alias deduplication (Requirement 6): skip alias route when canonical owner exists cleanly
-    const canonicalOwnerPath = resolveCanonicalAliasOwner(entry.path);
-    if (canonicalOwnerPath) {
-      const ownerEntry = pageByPath.get(canonicalOwnerPath);
-      if (ownerEntry && ownerEntry.isPublished && ownerEntry.isEligible) {
-        canonicalAliasesExcluded += 1;
-        skipped.push({
-          path: entry.path,
-          title: entry.title,
-          reason: `Canonical alias of preferred destination ${canonicalOwnerPath}; excluded to prevent duplicate rules.`,
-        });
-        continue;
-      }
-    }
-
-    targets.push({ entry, clusterMeta });
-    if (targets.length >= Math.min(800, Math.max(10, Number(limit) || 400))) break;
-  }
+  const scoped = collectScopedKeywordTargets({
+    dir,
+    classifiedCtx,
+    existingRules,
+    scope,
+    categoryIds,
+    destinationIds,
+    destinationKeys,
+    limit,
+  });
+  const { targets, excludedPages, dbOwnedPhraseMap, pageByPath } = scoped;
 
   // First pass: extract candidate proposals per target
   const drafts = [];
@@ -248,30 +318,85 @@ export async function generateKeywordRuleCandidates({
     destinationsByPath: pageByPath,
   });
 
+  const mergedCounts = {
+    ...counts,
+    pagesReportedMissing: scoped.pagesReportedMissing,
+    pagesChecked: scoped.pagesChecked,
+    candidatesGenerated: candidates.length,
+    excludedCanonicalAliases: scoped.excludedCanonicalAliases,
+    excludedNeedsReview: scoped.excludedNeedsReview,
+    excludedAlreadyMapped: scoped.excludedAlreadyMapped,
+    excludedUtility: scoped.excludedUtility,
+    excludedOther: scoped.excludedOther,
+    totalExcluded: excludedPages.length,
+    canonicalAliasesExcluded: scoped.excludedCanonicalAliases,
+    skipped: excludedPages.length,
+    reconciled: candidates.length + excludedPages.length === scoped.pagesChecked,
+  };
+
   return {
-    scope,
-    targetsChecked: targets.length,
-    canonicalAliasesExcluded,
+    scope: scoped.scope,
+    categoryIds: scoped.categoryIds,
+    pagesReportedMissing: scoped.pagesReportedMissing,
+    targetsChecked: scoped.pagesChecked,
+    canonicalAliasesExcluded: scoped.excludedCanonicalAliases,
     candidates,
-    skipped: skipped.slice(0, 60),
-    counts: {
-      ...counts,
-      skipped: skipped.length,
-      canonicalAliasesExcluded,
-    },
+    excludedPages: excludedPages.slice(0, 200),
+    skipped: excludedPages.slice(0, 200),
+    counts: mergedCounts,
   };
 }
 
 /**
  * Revalidates an administrator-edited Review Queue against both all current queue rows AND
- * all existing active/inactive DB rules.
+ * all existing active/inactive DB rules, recomputing fresh scope exclusion counters cleanly (no stale counts).
  */
-export async function revalidateKeywordRuleCandidates(rows = []) {
-  const { dir, existingRules } = await loadAllRulesAndDestinations();
-  const { candidates, counts } = validateKeywordRuleQueue(rows, existingRules, {
-    destinationsByPath: dir.pageByPath,
-  });
-  return { candidates, counts };
+export async function revalidateKeywordRuleCandidates(
+  rows = [],
+  { scope = "missing_all", categoryIds = [], destinationIds = [], destinationKeys = [], limit = 400 } = {}
+) {
+  const { dir, classifiedCtx, existingRules } = await loadAllRulesAndDestinations();
+  const [{ candidates, counts }, scoped] = [
+    validateKeywordRuleQueue(rows, existingRules, { destinationsByPath: dir.pageByPath }),
+    collectScopedKeywordTargets({
+      dir,
+      classifiedCtx,
+      existingRules,
+      scope,
+      categoryIds,
+      destinationIds,
+      destinationKeys,
+      limit,
+    }),
+  ];
+
+  const mergedCounts = {
+    ...counts,
+    pagesReportedMissing: scoped.pagesReportedMissing,
+    pagesChecked: scoped.pagesChecked,
+    candidatesGenerated: candidates.length,
+    excludedCanonicalAliases: scoped.excludedCanonicalAliases,
+    excludedNeedsReview: scoped.excludedNeedsReview,
+    excludedAlreadyMapped: scoped.excludedAlreadyMapped,
+    excludedUtility: scoped.excludedUtility,
+    excludedOther: scoped.excludedOther,
+    totalExcluded: scoped.excludedPages.length,
+    canonicalAliasesExcluded: scoped.excludedCanonicalAliases,
+    skipped: scoped.excludedPages.length,
+    reconciled: candidates.length + scoped.excludedPages.length === scoped.pagesChecked,
+  };
+
+  return {
+    scope: scoped.scope,
+    categoryIds: scoped.categoryIds,
+    pagesReportedMissing: scoped.pagesReportedMissing,
+    targetsChecked: scoped.pagesChecked,
+    canonicalAliasesExcluded: scoped.excludedCanonicalAliases,
+    candidates,
+    excludedPages: scoped.excludedPages.slice(0, 200),
+    skipped: scoped.excludedPages.slice(0, 200),
+    counts: mergedCounts,
+  };
 }
 
 /**

@@ -272,9 +272,75 @@ export const ALIAS_CANONICAL_OWNER = {
 
 const KNOWN_ALIAS_NON_CANONICAL_PATHS = new Set(Object.keys(ALIAS_CANONICAL_OWNER));
 
+export const KEYWORD_GENERATOR_UTILITY_PATHS = new Set([
+  "/contact-us",
+  "/appointment",
+  "/awards",
+  "/publications",
+  "/testimonials",
+  "/photo-gallery",
+  "/video-gallery",
+]);
+
 export function resolveCanonicalAliasOwner(pathValue) {
   const clean = String(pathValue || "/").replace(/\/+$/, "").toLowerCase() || "/";
   return ALIAS_CANONICAL_OWNER[clean] || null;
+}
+
+/**
+ * Authoritative shared classifier determining whether a destination page is an actionable
+ * missing-keyword-rule target or which mutually-exclusive exclusion bucket it falls into.
+ */
+export function classifyKeywordRuleTargetOutcome(
+  page,
+  { pageByPath = null, hasActiveRule = false, ignoreUtility = false, ignoreAlreadyMapped = false } = {}
+) {
+  const pathLower = String(page?.path || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  if (!page?.isPublished || !page?.isIndexable || !page?.isEligible) {
+    return {
+      eligible: false,
+      outcome: "excludedOther",
+      canonicalOwnerPath: null,
+      reason: "Unpublished, noindex, or ineligible destination.",
+    };
+  }
+  const canonicalOwnerPath = resolveCanonicalAliasOwner(pathLower);
+  if (canonicalOwnerPath) {
+    const ownerEntry = pageByPath?.get ? pageByPath.get(canonicalOwnerPath) : null;
+    if (!pageByPath || (ownerEntry && ownerEntry.isPublished && ownerEntry.isEligible)) {
+      return {
+        eligible: false,
+        outcome: "excludedCanonicalAliases",
+        canonicalOwnerPath,
+        reason: `Canonical alias of ${canonicalOwnerPath}; excluded from duplicate rule generation.`,
+      };
+    }
+  }
+  if (page?.needsReview) {
+    return {
+      eligible: false,
+      outcome: "excludedNeedsReview",
+      canonicalOwnerPath: null,
+      reason: page?.conflictWarning || "Destination flagged for review during sitemap/eligibility check.",
+    };
+  }
+  if (!ignoreAlreadyMapped && hasActiveRule) {
+    return {
+      eligible: false,
+      outcome: "excludedAlreadyMapped",
+      canonicalOwnerPath: null,
+      reason: "Already has an active keyword rule in Keyword Mappings.",
+    };
+  }
+  if (!ignoreUtility && KEYWORD_GENERATOR_UTILITY_PATHS.has(pathLower)) {
+    return {
+      eligible: false,
+      outcome: "excludedUtility",
+      canonicalOwnerPath: null,
+      reason: "Utility/non-landing page excluded from broad auto-generation.",
+    };
+  }
+  return { eligible: true, outcome: "candidate", canonicalOwnerPath: null, reason: null };
 }
 
 export function slugifyCategoryId(name) {

@@ -881,6 +881,7 @@ export default function InternalLinksManager() {
   const [kwGenSearch, setKwGenSearch] = useState("");
   const [kwGenAllowConflicts, setKwGenAllowConflicts] = useState(false);
   const [kwGenRevalidating, setKwGenRevalidating] = useState(false);
+  const [kwGenShowExcluded, setKwGenShowExcluded] = useState(false);
   const [kwGenCategories, setKwGenCategories] = useState([]);
 
   const orphanOppsScrollRef = useRef(null);
@@ -2844,6 +2845,7 @@ export default function InternalLinksManager() {
     setKwGenFilter("all");
     setKwGenSearch("");
     setKwGenAllowConflicts(false);
+    setKwGenShowExcluded(false);
     setKwGenModalOpen(true);
 
     if (!kwGenCategories.length) {
@@ -2860,10 +2862,16 @@ export default function InternalLinksManager() {
     try {
       const res = await request(`${API}/rules/generate`, {
         method: "POST",
-        body: JSON.stringify({ mode: "revalidate", rows: nextCandidates }),
+        body: JSON.stringify({
+          mode: "revalidate",
+          rows: nextCandidates,
+          scope: kwGenScope,
+          categoryIds: kwGenCategoryIds,
+          limit: 400,
+        }),
       });
       setKwGenPreview((curr) =>
-        curr ? { ...curr, candidates: res.candidates, counts: { ...curr.counts, ...res.counts } } : res
+        curr ? { ...curr, ...res, candidates: res.candidates, counts: res.counts } : res
       );
     } catch (err) {
       notify(err.message, true);
@@ -5284,22 +5292,75 @@ export default function InternalLinksManager() {
 
             {kwGenPreview && (
               <>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
-                  <Pill color="gray">Checked: {kwGenPreview.targetsChecked ?? 0}</Pill>
-                  <Pill color="gray">Candidates: {kwGenPreview.counts?.totalCandidates ?? kwGenPreview.counts?.total ?? 0}</Pill>
-                  <Pill color="green">Ready to activate: {kwGenPreview.counts?.readyToActivate ?? kwGenPreview.counts?.valid ?? 0}</Pill>
-                  <Pill color="red">Exact KW conflicts: {kwGenPreview.counts?.exactKeywordConflicts ?? 0}</Pill>
-                  <Pill color="amber">Variation conflicts: {kwGenPreview.counts?.anchorVariationConflicts ?? 0}</Pill>
-                  <Pill color="amber">Semantic review: {kwGenPreview.counts?.potentialSemanticConflicts ?? 0}</Pill>
-                  <Pill color="red">Canonical conflicts: {kwGenPreview.counts?.canonicalConflicts ?? 0}</Pill>
-                  <Pill color="red">Primary intent: {kwGenPreview.counts?.incorrectPrimaryIntent ?? 0}</Pill>
-                  <Pill color="amber">Category mismatch: {kwGenPreview.counts?.categoryMismatch ?? 0}</Pill>
-                  <Pill color="amber">Manual review: {kwGenPreview.counts?.manualReviewRequired ?? 0}</Pill>
-                  <Pill color="red">Blocked: {kwGenPreview.counts?.blocked ?? 0}</Pill>
-                  {(kwGenPreview.canonicalAliasesExcluded > 0) && (
-                    <Pill color="teal">Canonical aliases skipped: {kwGenPreview.canonicalAliasesExcluded}</Pill>
-                  )}
+                <div style={{ display: "grid", gap: 6, padding: 10, borderRadius: 9, background: "#f8fafc", border: "1px solid #e2e8f0", marginBottom: 10 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <Pill color="gray">Pages reported missing: {kwGenPreview.pagesReportedMissing ?? kwGenPreview.counts?.pagesReportedMissing ?? 0}</Pill>
+                    <Pill color="gray">Pages checked: {kwGenPreview.counts?.pagesChecked ?? kwGenPreview.targetsChecked ?? 0}</Pill>
+                    <Pill color="teal">Candidates generated: {kwGenPreview.counts?.candidatesGenerated ?? kwGenPreview.counts?.totalCandidates ?? 0}</Pill>
+                    <Pill color="blue">Canonical aliases skipped: {kwGenPreview.counts?.excludedCanonicalAliases ?? kwGenPreview.canonicalAliasesExcluded ?? 0}</Pill>
+                    <Pill color="gray">Already mapped excluded: {kwGenPreview.counts?.excludedAlreadyMapped ?? 0}</Pill>
+                    <Pill color="amber">Needs-review excluded: {kwGenPreview.counts?.excludedNeedsReview ?? 0}</Pill>
+                    <Pill color="gray">
+                      Other exclusions: {(kwGenPreview.counts?.excludedUtility ?? 0) + (kwGenPreview.counts?.excludedOther ?? 0)}
+                    </Pill>
+                    {(kwGenPreview.excludedPages?.length > 0 || kwGenPreview.skipped?.length > 0) && (
+                      <button
+                        type="button"
+                        style={{ ...subtleButton, padding: "4px 9px", fontSize: 11.5 }}
+                        onClick={() => setKwGenShowExcluded((v) => !v)}
+                      >
+                        {kwGenShowExcluded ? "Hide Excluded Pages" : `Inspect Excluded Pages (${(kwGenPreview.excludedPages || kwGenPreview.skipped || []).length})`}
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <Pill color="green">Ready to activate: {kwGenPreview.counts?.readyToActivate ?? kwGenPreview.counts?.valid ?? 0}</Pill>
+                    <Pill color="amber">Manual review: {kwGenPreview.counts?.manualReviewRequired ?? 0}</Pill>
+                    <Pill color="red">Blocked: {kwGenPreview.counts?.blocked ?? 0}</Pill>
+                    <Pill color="amber">Semantic review flag: {kwGenPreview.counts?.potentialSemanticConflicts ?? 0}</Pill>
+                    <Pill color="red">Exact KW conflicts: {kwGenPreview.counts?.exactKeywordConflicts ?? 0}</Pill>
+                    <Pill color="amber">Variation conflicts: {kwGenPreview.counts?.anchorVariationConflicts ?? 0}</Pill>
+                    <Pill color="red">Canonical conflicts: {kwGenPreview.counts?.canonicalConflicts ?? 0}</Pill>
+                    <Pill color="red">Primary intent: {kwGenPreview.counts?.incorrectPrimaryIntent ?? 0}</Pill>
+                    <Pill color="amber">Category mismatch: {kwGenPreview.counts?.categoryMismatch ?? 0}</Pill>
+                    <span style={{ fontSize: 11, color: "#64748b" }}>
+                      Candidate partition: {(kwGenPreview.counts?.readyToActivate ?? 0) + (kwGenPreview.counts?.manualReviewRequired ?? 0) + (kwGenPreview.counts?.blocked ?? 0)} / {kwGenPreview.counts?.candidatesGenerated ?? kwGenPreview.counts?.totalCandidates ?? 0} (Semantic review overlaps Manual review/Blocked; not double-counted).
+                    </span>
+                  </div>
                 </div>
+
+                {kwGenShowExcluded && (kwGenPreview.excludedPages || kwGenPreview.skipped || []).length > 0 && (
+                  <div style={{ maxHeight: 220, overflow: "auto", border: "1px solid #cbd5e1", borderRadius: 9, marginBottom: 10, background: "#fff" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+                      <thead>
+                        <tr style={{ background: "#f1f5f9", color: "#334155", textAlign: "left" }}>
+                          <th style={{ padding: 7 }}>Page Path</th>
+                          <th style={{ padding: 7 }}>Title</th>
+                          <th style={{ padding: 7 }}>Exclusion Outcome</th>
+                          <th style={{ padding: 7 }}>Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(kwGenPreview.excludedPages || kwGenPreview.skipped || []).map((ex, i) => (
+                          <tr key={`${ex.path}-${i}`} style={{ borderTop: "1px solid #e2e8f0" }}>
+                            <td style={{ padding: 7 }}>
+                              <a href={ex.path} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", fontWeight: 700 }}>
+                                <code>{ex.path}</code>
+                              </a>
+                            </td>
+                            <td style={{ padding: 7 }}>{ex.title || "—"}</td>
+                            <td style={{ padding: 7 }}>
+                              <Pill color={ex.outcome === "excludedCanonicalAliases" ? "blue" : ex.outcome === "excludedNeedsReview" ? "amber" : "gray"}>
+                                {ex.outcome || "excluded"}
+                              </Pill>
+                            </td>
+                            <td style={{ padding: 7, color: "#475569" }}>{ex.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
 
                 <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>

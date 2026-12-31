@@ -31,7 +31,13 @@ export async function POST(request) {
       if (!Array.isArray(body?.rows)) {
         return NextResponse.json({ error: "Expected rows array for revalidation." }, { status: 400 });
       }
-      const res = await revalidateKeywordRuleCandidates(body.rows);
+      const res = await revalidateKeywordRuleCandidates(body.rows, {
+        scope: body?.scope || "missing_all",
+        categoryIds: Array.isArray(body?.categoryIds) ? body.categoryIds : body?.categoryId ? [body.categoryId] : [],
+        destinationIds: Array.isArray(body?.destinationIds) ? body.destinationIds : [],
+        destinationKeys: Array.isArray(body?.destinationKeys) ? body.destinationKeys : [],
+        limit: body?.limit ? Number(body.limit) : 400,
+      });
       return NextResponse.json({ mode: "revalidate", ...res });
     }
 

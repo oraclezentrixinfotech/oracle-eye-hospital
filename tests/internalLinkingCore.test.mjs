@@ -31,6 +31,7 @@ import {
   rankAndSelectBestCandidates,
 } from "../src/lib/internalLinkingRelevance.mjs";
 import {
+  classifyKeywordRuleTargetOutcome,
   classifyPageMultiDimensional,
   DEFAULT_TOPIC_CATEGORIES,
   isEligiblePillarCandidate,
@@ -963,4 +964,83 @@ test("findCategorySources plain-text prefilter preserves English, inline-tag, an
     const tx = transformHtmlWithLink(c.html, c.phrase, `${origin}/cataract-surgery-in-moradabad`);
     assert.equal(Boolean(tx.matchedText), c.expectMatch);
   }
+});
+
+test("keyword rule target outcome reconciles canonical aliases, needsReview, utility, mapped, ineligible, and candidates without double-counting", () => {
+  const pageByPath = new Map([
+    ["/vitreoretinal-service", { path: "/vitreoretinal-service", isPublished: true, isIndexable: true, isEligible: true }],
+  ]);
+
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/services/vitreoretinal-service", isPublished: true, isIndexable: true, isEligible: true },
+      { pageByPath, hasActiveRule: false }
+    ).outcome,
+    "excludedCanonicalAliases"
+  );
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/retina-redirect", isPublished: true, isIndexable: true, isEligible: true, needsReview: true },
+      { pageByPath, hasActiveRule: false }
+    ).outcome,
+    "excludedNeedsReview"
+  );
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/diabetic-retinopathy-treatment-in-moradabad", isPublished: true, isIndexable: true, isEligible: true },
+      { pageByPath, hasActiveRule: true }
+    ).outcome,
+    "excludedAlreadyMapped"
+  );
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/contact-us", isPublished: true, isIndexable: true, isEligible: true },
+      { pageByPath, hasActiveRule: false }
+    ).outcome,
+    "excludedUtility"
+  );
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/draft-retina", isPublished: false, isIndexable: true, isEligible: false },
+      { pageByPath, hasActiveRule: false }
+    ).outcome,
+    "excludedOther"
+  );
+  assert.equal(
+    classifyKeywordRuleTargetOutcome(
+      { path: "/vitreoretinal-service", isPublished: true, isIndexable: true, isEligible: true },
+      { pageByPath, hasActiveRule: false }
+    ).outcome,
+    "candidate"
+  );
+
+  // Verify semantic review + manual review + blocked partition cleanly without double-counting
+  const sampleQueue = validateKeywordRuleQueue(
+    [
+      { rowNumber: 1, destinationPath: "/vitreoretinal-service", destinationTitle: "Vitreoretinal Service", destinationType: "service", category: "service", keyword: "vitreoretinal service", anchorVariations: [] },
+      { rowNumber: 2, destinationPath: "/retinal-vein-occlusion-treatment-moradabad", destinationTitle: "Retinal Vein Occlusion Treatment", destinationType: "seo_page", category: "service", keyword: "retinal vein occlusion treatment moradabad", anchorVariations: [] },
+      { rowNumber: 3, destinationPath: "/best-retina-specialist-in-moradabad-new", destinationTitle: "Best Retina Specialist in Moradabad", destinationType: "seo_page", category: "service", keyword: "Best Retina Specialist in Moradabad", anchorVariations: [] },
+    ],
+    [
+      { id: 592, active: true, keyword: "retinal vein occlusion treatment", anchorVariations: ["retinal vein occlusion treatment in Moradabad"], destination: { path: "/retinal-vein-occlusion-treatment-in-moradabad", title: "Retinal Vein Occlusion Treatment in Moradabad" } },
+      { id: 586, active: true, keyword: "retina specialist in moradabad", anchorVariations: [], destination: { path: "/retina-specialist-in-moradabad", title: "Retina Specialist in Moradabad" } },
+    ],
+    {
+      destinationsByPath: new Map([
+        ["/vitreoretinal-service", { path: "/vitreoretinal-service", isEligible: true, isPublished: true, isIndexable: true }],
+        ["/retinal-vein-occlusion-treatment-moradabad", { path: "/retinal-vein-occlusion-treatment-moradabad", isEligible: true, isPublished: true, isIndexable: true }],
+        ["/best-retina-specialist-in-moradabad-new", { path: "/best-retina-specialist-in-moradabad-new", isEligible: true, isPublished: true, isIndexable: true }],
+      ]),
+    }
+  );
+  assert.equal(sampleQueue.counts.totalCandidates, 3);
+  assert.equal(sampleQueue.counts.readyToActivate, 1);
+  assert.equal(sampleQueue.counts.potentialSemanticConflicts, 2);
+  assert.equal(sampleQueue.counts.manualReviewRequired, 2);
+  assert.equal(sampleQueue.counts.blocked, 0);
+  // Crucial invariant: readyToActivate + manualReviewRequired + blocked === totalCandidates (semantic flag never double-counts)
+  assert.equal(
+    sampleQueue.counts.readyToActivate + sampleQueue.counts.manualReviewRequired + sampleQueue.counts.blocked,
+    sampleQueue.counts.totalCandidates
+  );
 });
