@@ -513,7 +513,7 @@ export default function ChatbotWidget({ settings = {} }) {
         {
           quickButtons: [
             { label: "📅 Book Cataract Consultation", action: "book_appointment" },
-            { label: "📖 Learn More About Cataract", link: "/services/cataract" },
+            { label: "📖 Learn More About Cataract", link: "/cataract-service" },
           ],
         }
       );
@@ -542,7 +542,7 @@ export default function ChatbotWidget({ settings = {} }) {
         {
           quickButtons: [
             { label: "📅 Book LASIK Consultation", action: "book_appointment" },
-            { label: "📖 Cornea & Refractive Care", link: "/services/cornea-refractive" },
+            { label: "📖 Cornea & Refractive Care", link: "/cornea-refractive-service" },
           ],
         }
       );
@@ -590,7 +590,7 @@ export default function ChatbotWidget({ settings = {} }) {
         {
           quickButtons: [
             { label: "📅 Book Eye Strain Checkup", action: "book_appointment" },
-            { label: "📖 Computer Vision Details", link: "/services/computer-vision-syndrome" },
+            { label: "📖 Computer Vision Details", link: "/computer-vision-syndrome" },
           ],
         }
       );

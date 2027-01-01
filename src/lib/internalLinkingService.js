@@ -8,6 +8,7 @@ import {
   DEFAULT_ADAPTIVE_TIERS,
   DEFAULT_CAPACITY_POLICY,
   describeContentLocation,
+  expandAliasPaths,
   extractPageScanSnapshot,
   generateSuggestions,
   getAnchorLocations,
@@ -15,6 +16,7 @@ import {
   isKnownRedirect,
   isKnownStaticPath,
   normalizeInternalPath,
+  resolveCanonicalAliasOwner,
   resolvePageLinkCapacity,
   setHtmlAtLocation,
   transformHtmlWithLink,
@@ -292,12 +294,10 @@ function createTargetLookup(pages) {
   const byPath = new Map();
   for (const page of pages) {
     const canonical = canonicalTarget(page, SITE_URL);
-    const slug = String(page.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
-    const paths = [
-      canonical?.path?.toLowerCase(),
-      `/${slug}`,
-      `/services/${slug}`,
-    ].filter(Boolean);
+    const paths = new Set([
+      ...(canonical?.path ? expandAliasPaths(canonical.path) : []),
+      ...expandAliasPaths(page.slug),
+    ]);
     for (const path of paths) {
       if (!byPath.has(path)) byPath.set(path, page);
     }
@@ -900,8 +900,10 @@ async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft 
         alreadyLinked: false,
       };
     }
-    const cleanSlug = String(dest.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
-    const paths = new Set([destPathLower, ...(cleanSlug ? [`/${cleanSlug}`, `/services/${cleanSlug}`] : [])]);
+    const paths = expandAliasPaths(destPathLower);
+    if (dest.slug) {
+      for (const p of expandAliasPaths(dest.slug)) paths.add(p);
+    }
     return {
       ok: true,
       href: dest.canonicalUrl,
@@ -932,6 +934,8 @@ async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft 
     };
   }
   const slugPath = `/${String(seoTarget.slug).replace(/^\/+|\/+$/g, "").toLowerCase()}`;
+  const aliasSet = expandAliasPaths(canonical.path);
+  for (const p of expandAliasPaths(slugPath)) aliasSet.add(p);
   return {
     ok: true,
     href: canonical.href,
@@ -945,7 +949,7 @@ async function resolveTargetFromDraftOrSuggestion(db, suggestion, source, draft 
       isEligible: true,
     },
     targetPageId: seoTarget.id,
-    paths: new Set([canonical.path.toLowerCase(), slugPath, `/services${slugPath}`]),
+    paths: aliasSet,
     isSelfLink: false,
     alreadyLinked: false,
   };

@@ -6,6 +6,7 @@ import { SITE_URL } from "@/lib/siteUrl";
 import { SEO_PAGES as CODE_SEO_PAGES } from "@/app/(seo_pages)/_lib/pages";
 import { getSitemapXmlEntries as getStaticPublicSitemapEntries } from "@/lib/sitemapSync";
 import { getCustomSitemapEntries as getDbCustomSitemapEntries, getExcludedSitemapUrls } from "@/lib/sitemapDb";
+import { resolveCanonicalAliasOwner } from "@/lib/internalLinkingCore.mjs";
 
 export const DEFAULT_SITEMAP_URL = `${SITE_URL}/sitemap.xml`;
 
@@ -199,7 +200,8 @@ function discoverFilesystemRoutes() {
         lower === "/login" ||
         lower.startsWith("/admin") ||
         lower.startsWith("/api") ||
-        lower === "/cashlessfacility";
+        lower === "/cashlessfacility" ||
+        Boolean(resolveCanonicalAliasOwner(lower));
       if (!skip) {
         routes.push(routePath);
       }
@@ -480,6 +482,7 @@ export async function buildRegistrySnapshot({ sitemapResult = null } = {}) {
         subtitle: true,
         category: true,
         tags: true,
+        metaTags: true,
         published: true,
       },
       orderBy: { id: "asc" },
@@ -680,7 +683,8 @@ export async function buildRegistrySnapshot({ sitemapResult = null } = {}) {
       // News items are listed on /news
       continue;
     }
-    const norm = normalizeDestinationUrl(`/blog/${post.slug}`);
+    const customCanon = post.metaTags?.alternates?.canonical;
+    const norm = normalizeDestinationUrl(customCanon || `/blog/${post.slug}`);
     if (!norm.ok) continue;
     const tagsStr = Array.isArray(post.tags) ? post.tags.join(", ") : "";
     mergeEntry(norm, {
@@ -757,6 +761,19 @@ export async function buildRegistrySnapshot({ sitemapResult = null } = {}) {
       title: entry.title,
       keywords: entry.keywords || "",
     });
+    const canonicalOwnerPath = resolveCanonicalAliasOwner(entry.path);
+    const ownerEntry = canonicalOwnerPath ? byPath.get(canonicalOwnerPath) : null;
+    if (canonicalOwnerPath && ownerEntry && ownerEntry.isPublished && ownerEntry.isIndexable) {
+      return {
+        ...entry,
+        category: finalCategory,
+        isEligible: false,
+        validationStatus: "canonical_mismatch",
+        resolvedCanonicalUrl: `${SITE_URL}${canonicalOwnerPath}`,
+        needsReview: true,
+        reviewReason: `Canonical alias route — consolidate internal links to ${canonicalOwnerPath}`,
+      };
+    }
     return {
       ...entry,
       category: finalCategory,

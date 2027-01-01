@@ -10,6 +10,57 @@ import {
 
 export { cleanTitleForMatching };
 
+export const ALIAS_CANONICAL_OWNER = {
+  "/services/cataract-service": "/cataract-service",
+  "/services/cataract": "/cataract-service",
+  "/services/cornea-refractive-service": "/cornea-refractive-service",
+  "/services/cornea-refractive": "/cornea-refractive-service",
+  "/services/computer-vision-syndrome": "/computer-vision-syndrome",
+  "/services/dry-eyes-clinic": "/dry-eyes-clinic",
+  "/services/dry-eyes": "/dry-eyes-clinic",
+  "/services/contact-lens-service": "/contact-lens-service",
+  "/services/contact-lens": "/contact-lens-service",
+  "/services/myopia-clinic": "/myopia-clinic",
+  "/services/myopia": "/myopia-clinic",
+  "/services/pediatric-eye-service": "/pediatric-eye-service",
+  "/services/pediatric-eye": "/pediatric-eye-service",
+  "/services/orthoptics-service": "/orthoptics-service",
+  "/services/orthoptics": "/orthoptics-service",
+  "/services/vitreoretinal-service": "/vitreoretinal-service",
+  "/services/vitreoretinal": "/vitreoretinal-service",
+  "/services/glaucoma-service": "/glaucoma-service",
+  "/services/glaucoma": "/glaucoma-service",
+  "/cashlessfacility": "/cashless-facility",
+  "/doctors/girjesh-kain": "/girjesh-kain",
+  "/doctors/rachana": "/rachana",
+  "/doctors/ramesh-kumar": "/ramesh-kumar",
+  "/doctors/sujata-tomar": "/sujata-tomar",
+};
+
+const ALIAS_REVERSE_GROUP = new Map();
+for (const [aliasPath, ownerPath] of Object.entries(ALIAS_CANONICAL_OWNER)) {
+  if (!ALIAS_REVERSE_GROUP.has(ownerPath)) ALIAS_REVERSE_GROUP.set(ownerPath, new Set([ownerPath]));
+  ALIAS_REVERSE_GROUP.get(ownerPath).add(aliasPath);
+}
+
+export function resolveCanonicalAliasOwner(pathValue) {
+  const clean = String(pathValue || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  return ALIAS_CANONICAL_OWNER[clean] || null;
+}
+
+export function expandAliasPaths(pathOrSlug) {
+  const raw = String(pathOrSlug || "").trim().replace(/\/+$/, "").toLowerCase();
+  if (!raw) return new Set();
+  const clean = raw.startsWith("/") ? raw : `/${raw}`;
+  const owner = resolveCanonicalAliasOwner(clean) || clean;
+  const set = new Set([clean, owner]);
+  const group = ALIAS_REVERSE_GROUP.get(owner);
+  if (group) {
+    for (const item of group) set.add(item);
+  }
+  return set;
+}
+
 const RESERVED_SEO_SLUGS = new Set([
   "admin",
   "appointment",
@@ -446,7 +497,9 @@ export function isKnownStaticPath(path) {
 }
 
 export function isKnownRedirect(path) {
-  const segments = String(path || "").split("/").filter(Boolean).map((segment) => segment.toLowerCase());
+  const clean = String(path || "/").replace(/\/+$/, "").toLowerCase() || "/";
+  if (resolveCanonicalAliasOwner(clean)) return true;
+  const segments = clean.split("/").filter(Boolean);
   return segments.length === 1 && REDIRECTED_ROOT_SLUGS.has(segments[0]);
 }
 
@@ -626,14 +679,18 @@ export function extractPageScanSnapshot(source, siteOrigin = "https://www.oracle
       const normPath = normalizeInternalPath(href, siteOrigin);
       if (normPath) {
         allInternalCount += 1;
+        // Always record every existing internal target (and its canonical owner) so
+        // non-contextual/CTA/related links are still recognized as already linked.
+        existingInternalPaths.add(normPath);
+        const canonicalOwner = resolveCanonicalAliasOwner(normPath);
+        if (canonicalOwner) existingInternalPaths.add(canonicalOwner);
+
         if (nonContextual) {
           nonContextualCount += 1;
           if (!excludeNonContextual) {
-            existingInternalPaths.add(normPath);
             currentInternalCount += 1;
           }
         } else {
-          existingInternalPaths.add(normPath);
           currentInternalCount += 1;
         }
       }
@@ -758,6 +815,7 @@ export function generateSuggestions(source, targets, rules, options = {}) {
 
   const sourcePath = `/${String(source.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase()}`;
   const seenTargetPaths = new Set();
+  const seenCanonicalOwners = new Set();
   const normalizedTargets = [];
 
   for (const dest of destinations) {
@@ -766,7 +824,10 @@ export function generateSuggestions(source, targets, rules, options = {}) {
     if (dest.seoPageId && dest.seoPageId === source.id) continue;
     if (destPath === sourcePath) continue;
     if (seenTargetPaths.has(destPath)) continue;
+    const ownerPath = resolveCanonicalAliasOwner(destPath);
+    if (ownerPath && seenCanonicalOwners.has(ownerPath)) continue;
     seenTargetPaths.add(destPath);
+    seenCanonicalOwners.add(ownerPath || destPath);
     const matchedRules = new Map();
     for (const r of rulesByDestId.get(dest.id) || []) matchedRules.set(r.id, r);
     if (dest.seoPageId) {
@@ -792,8 +853,10 @@ export function generateSuggestions(source, targets, rules, options = {}) {
     const canonical = canonicalTarget(target, siteOrigin);
     if (!canonical) continue;
     const targetPath = canonical.path.toLowerCase();
-    if (targetPath === sourcePath || seenTargetPaths.has(targetPath)) continue;
+    const ownerPath = resolveCanonicalAliasOwner(targetPath) || targetPath;
+    if (targetPath === sourcePath || seenTargetPaths.has(targetPath) || seenCanonicalOwners.has(ownerPath)) continue;
     seenTargetPaths.add(targetPath);
+    seenCanonicalOwners.add(ownerPath);
     normalizedTargets.push({
       targetPageId: target.id,
       destinationId: null,
@@ -813,12 +876,15 @@ export function generateSuggestions(source, targets, rules, options = {}) {
   for (const target of normalizedTargets) {
     const cleanSlug = String(target.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
     const targetPathLower = target.path.toLowerCase();
-    const canonicalSlugKey = cleanSlug.replace(/^services\//, "");
-    const alreadyLinked =
-      snapshot.existingInternalPaths.has(targetPathLower) ||
-      (canonicalSlugKey &&
-        (snapshot.existingInternalPaths.has(`/${canonicalSlugKey}`) ||
-          snapshot.existingInternalPaths.has(`/services/${canonicalSlugKey}`)));
+    const canonicalSlugKey = cleanSlug.replace(/^(?:services|doctors)\//, "");
+    const aliasSet = expandAliasPaths(targetPathLower);
+    let alreadyLinked = false;
+    for (const aliasPath of aliasSet) {
+      if (snapshot.existingInternalPaths.has(aliasPath)) {
+        alreadyLinked = true;
+        break;
+      }
+    }
     if (alreadyLinked) continue;
 
     const phrases = buildValidatedDestinationPhrases(target, target.rules, { includeSynonyms: true });

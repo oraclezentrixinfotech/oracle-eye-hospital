@@ -9,6 +9,12 @@ import {
   classifySearchIntent,
   detectTopicProfileFromText,
 } from "./internalLinkingRelevance.mjs";
+import {
+  ALIAS_CANONICAL_OWNER,
+  resolveCanonicalAliasOwner,
+} from "./internalLinkingCore.mjs";
+
+export { ALIAS_CANONICAL_OWNER, resolveCanonicalAliasOwner };
 
 export const DEFAULT_TOPIC_CATEGORIES = [
   {
@@ -243,33 +249,6 @@ const LOCATION_PATTERNS = [
 // Clearly off-domain / non-ophthalmology entities that MUST NOT be forced into medical clusters
 const NON_OPHTHALMOLOGY_RE = /\b(gastric[\s-]+bypass|bariatric|nuclear[\s-]+medicine|pet[\s-]+ct|cholesterol|cardiac|orthopedic|kidney[\s-]+stone)\b/i;
 
-export const ALIAS_CANONICAL_OWNER = {
-  "/services/cataract-service": "/cataract-service",
-  "/services/cataract": "/cataract-service",
-  "/services/cornea-refractive-service": "/cornea-refractive-service",
-  "/services/cornea-refractive": "/cornea-refractive-service",
-  "/services/computer-vision-syndrome": "/computer-vision-syndrome",
-  "/services/dry-eyes-clinic": "/dry-eyes-clinic",
-  "/services/dry-eyes": "/dry-eyes-clinic",
-  "/services/contact-lens-service": "/contact-lens-service",
-  "/services/contact-lens": "/contact-lens-service",
-  "/services/myopia-clinic": "/myopia-clinic",
-  "/services/myopia": "/myopia-clinic",
-  "/services/pediatric-eye-service": "/pediatric-eye-service",
-  "/services/pediatric-eye": "/pediatric-eye-service",
-  "/services/orthoptics-service": "/orthoptics-service",
-  "/services/orthoptics": "/orthoptics-service",
-  "/services/vitreoretinal-service": "/vitreoretinal-service",
-  "/services/vitreoretinal": "/vitreoretinal-service",
-  "/services/glaucoma-service": "/glaucoma-service",
-  "/services/glaucoma": "/glaucoma-service",
-  "/cashlessfacility": "/cashless-facility",
-  "/girjesh-kain": "/doctors/girjesh-kain",
-  "/rachana": "/doctors/rachana",
-  "/ramesh-kumar": "/doctors/ramesh-kumar",
-  "/sujata-tomar": "/doctors/sujata-tomar",
-};
-
 const KNOWN_ALIAS_NON_CANONICAL_PATHS = new Set(Object.keys(ALIAS_CANONICAL_OWNER));
 
 export const KEYWORD_GENERATOR_UTILITY_PATHS = new Set([
@@ -281,11 +260,6 @@ export const KEYWORD_GENERATOR_UTILITY_PATHS = new Set([
   "/photo-gallery",
   "/video-gallery",
 ]);
-
-export function resolveCanonicalAliasOwner(pathValue) {
-  const clean = String(pathValue || "/").replace(/\/+$/, "").toLowerCase() || "/";
-  return ALIAS_CANONICAL_OWNER[clean] || null;
-}
 
 /**
  * Authoritative shared classifier determining whether a destination page is an actionable

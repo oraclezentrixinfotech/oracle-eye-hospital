@@ -371,6 +371,7 @@ export default function TopicClustersTab({
       summary: null,
       capacityPolicy: null,
       selectedIds: [],
+      showDiagnostics: false,
       validating: false,
       generating: false,
       generationResult: null,
@@ -1780,6 +1781,14 @@ export default function TopicClustersTab({
                             {catSourcesModal.validating ? <Loader2 size={13} className="adt-spin" /> : <Check size={13} />}
                             {catSourcesModal.validating ? "Validating…" : "Validate Selected Sources"}
                           </button>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "#475569", padding: "0 6px", cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(catSourcesModal.showDiagnostics)}
+                              onChange={(e) => setCatSourcesModal((curr) => (curr ? { ...curr, showDiagnostics: e.target.checked } : curr))}
+                            />
+                            Show already-linked / blocked diagnostics ({allMatches.filter((m) => !m.selectable && m.validationStatus !== "read_only_source").length})
+                          </label>
                         </div>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button
@@ -1861,9 +1870,17 @@ export default function TopicClustersTab({
                             </div>
                           </div>
 
-                          {d.alternatives?.length > 0 ? (
-                            <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
-                              {d.alternatives.map((m) => {
+                          {(() => {
+                            const visibleAlternatives = (d.alternatives || []).filter(
+                              (m) =>
+                                catSourcesModal.showDiagnostics ||
+                                m.selectable ||
+                                m.validationStatus === "read_only_source"
+                            );
+                            if (visibleAlternatives.length > 0) {
+                              return (
+                                <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+                                  {visibleAlternatives.map((m) => {
                                 const isChecked = (catSourcesModal.selectedIds || []).includes(m.id) && m.selectable;
                                 const statusColor =
                                   m.validationStatus === "valid"
@@ -1940,11 +1957,21 @@ export default function TopicClustersTab({
                                 );
                               })}
                             </div>
-                          ) : d.contentOpportunity ? (
-                            <div style={{ marginTop: 6, color: "#92400e", fontSize: 11.5 }}>
-                              Suggested blog/paragraph: {d.contentOpportunity.recommendedBlogTopic}
-                            </div>
-                          ) : null}
+                              );
+                            }
+                            if ((d.alternatives || []).length > 0) {
+                              return (
+                                <div style={{ marginTop: 6, fontSize: 11.5, color: "#64748b" }}>
+                                  {(d.alternatives || []).length} already-applied / already-linked / blocked diagnostic candidate(s) hidden. Enable “Show already-linked / blocked diagnostics” above to inspect.
+                                </div>
+                              );
+                            }
+                            return d.contentOpportunity ? (
+                              <div style={{ marginTop: 6, color: "#92400e", fontSize: 11.5 }}>
+                                Suggested blog/paragraph: {d.contentOpportunity.recommendedBlogTopic}
+                              </div>
+                            ) : null;
+                          })()}
                         </div>
                       ))}
                       {!catRes.destinations.length && <div style={{ fontSize: 12, color: "#64748b" }}>No unresolved orphan destinations in this category.</div>}

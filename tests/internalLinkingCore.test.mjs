@@ -1065,3 +1065,86 @@ test("Topic cluster source-of-truth classification assigns Vitreoretinal / Conto
   );
   assert.equal(contoura.primaryCategory, "lasik");
 });
+
+test("Already-linked alias routes and non-contextual links prevent duplicate suggestions while preserving capacity budget", async () => {
+  const { expandAliasPaths, extractPageScanSnapshot, generateSuggestions } = await import("../src/lib/internalLinkingCore.mjs");
+  const origin = "https://www.oracleeyehospital.com";
+
+  // 1. expandAliasPaths handles multi-segment service & doctor paths cleanly
+  const doctorAliases = expandAliasPaths("/doctors/girjesh-kain");
+  assert.equal(doctorAliases.has("/girjesh-kain"), true);
+  assert.equal(doctorAliases.has("/doctors/girjesh-kain"), true);
+  assert.equal(doctorAliases.has("/services/doctors/girjesh-kain"), false);
+
+  const vitreoAliases = expandAliasPaths("/services/vitreoretinal-service");
+  assert.equal(vitreoAliases.has("/vitreoretinal-service"), true);
+  assert.equal(vitreoAliases.has("/services/vitreoretinal-service"), true);
+
+  // 2. Non-contextual link (.seo-btn / .related-links) is recorded in existingInternalPaths without consuming link capacity
+  const srcWithCtaAndAlias = seoPage({
+    id: 501,
+    slug: "diabetic-retinopathy-care",
+    h1Title: "Diabetic Retinopathy Care",
+    keywords: "diabetic retinopathy, vitreoretinal service, oct scan",
+    sections: [
+      {
+        id: "s1",
+        content: `<p>Consult <a href="${origin}/girjesh-kain">Dr. Girjesh Kain</a> or visit our <a href="${origin}/vitreoretinal-service">Vitreoretinal Service</a>. Book <a class="seo-btn" href="${origin}/oct-scan-in-moradabad">OCT Scan</a> for retinal imaging.</p><p>Modern vitreoretinal service care, oct scan diagnostics, and expert evaluations by Dr. Girjesh Kain protect vision.</p>`,
+      },
+    ],
+  });
+  const snap = extractPageScanSnapshot(srcWithCtaAndAlias, origin, { excludeNonContextualFromLimit: true });
+  assert.equal(snap.existingInternalPaths.has("/girjesh-kain"), true);
+  assert.equal(snap.existingInternalPaths.has("/vitreoretinal-service"), true);
+  assert.equal(snap.existingInternalPaths.has("/oct-scan-in-moradabad"), true);
+  assert.equal(snap.currentInternalCount, 2); // Only the 2 contextual links count against capacity, NOT .seo-btn
+  assert.equal(isKnownRedirect("/services/vitreoretinal-service"), true);
+  assert.equal(isKnownRedirect("/doctors/girjesh-kain"), true);
+  assert.equal(resolveCanonicalAliasOwner("/doctors/girjesh-kain"), "/girjesh-kain");
+  assert.equal(resolveCanonicalAliasOwner("/girjesh-kain"), null);
+
+  // 3. generateSuggestions skips targets whose canonical alias OR CTA link already exists on the source page
+  const res = generateSuggestions(srcWithCtaAndAlias, [], [], {
+    siteOrigin: origin,
+    destinations: [
+      {
+        id: 21,
+        path: "/doctors/girjesh-kain",
+        slug: "doctors/girjesh-kain",
+        canonicalUrl: `${origin}/doctors/girjesh-kain`,
+        title: "Dr. Girjesh Kain",
+        category: "doctor",
+        sourceType: "static_page",
+        isEligible: true,
+        isPublished: true,
+        isIndexable: true,
+      },
+      {
+        id: 49,
+        path: "/services/vitreoretinal-service",
+        slug: "services/vitreoretinal-service",
+        canonicalUrl: `${origin}/services/vitreoretinal-service`,
+        title: "Vitreoretinal Service",
+        category: "service",
+        sourceType: "static_page",
+        isEligible: true,
+        isPublished: true,
+        isIndexable: true,
+      },
+      {
+        id: 101,
+        path: "/oct-scan-in-moradabad",
+        slug: "oct-scan-in-moradabad",
+        canonicalUrl: `${origin}/oct-scan-in-moradabad`,
+        title: "OCT Scan in Moradabad",
+        category: "seo_page",
+        sourceType: "sitemap_only",
+        isEligible: true,
+        isPublished: true,
+        isIndexable: true,
+      },
+    ],
+    snapshot: snap,
+  });
+  assert.equal(res.length, 0);
+});

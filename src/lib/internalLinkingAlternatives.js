@@ -9,6 +9,7 @@ import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import { getOrphanCacheStore, invalidateOrphanDirectoryCache } from "@/lib/internalLinkingCache";
 import {
   canonicalTarget,
+  expandAliasPaths,
   extractPageScanSnapshot,
   findBestReverseMatchInSnapshot,
   normalizeInternalPath,
@@ -567,12 +568,15 @@ export function searchAlternativeSourcesForTarget({
     // Exclude original blocked source page(s) when finding *alternative* sources
     if (src.seoPageId && blockedSourcePageIds.has(src.seoPageId)) continue;
 
-    // Requirement 7: Exclude pages where destination URL is already linked
-    const alreadyLinkedOnPage =
-      src.existingInternalPaths.has(targetPath) ||
-      (cleanSlug &&
-        (src.existingInternalPaths.has(`/${cleanSlug}`) ||
-          src.existingInternalPaths.has(`/services/${cleanSlug}`)));
+    // Requirement 7: Exclude pages where destination URL (or any canonical alias) is already linked
+    const targetAliases = expandAliasPaths(targetPath);
+    let alreadyLinkedOnPage = false;
+    for (const aliasPath of targetAliases) {
+      if (src.existingInternalPaths.has(aliasPath)) {
+        alreadyLinkedOnPage = true;
+        break;
+      }
+    }
     if (alreadyLinkedOnPage) continue;
 
     // Exclude editable DB SEO sources that already have an active applied/valid suggestion to this dest

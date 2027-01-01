@@ -268,7 +268,7 @@ export default function Header({ settings = {} }) {
                 </li>
 
                 <li>
-                  <Link href="/CashlessFacility" onClick={closeMobileMenu}>
+                  <Link href="/cashless-facility" onClick={closeMobileMenu}>
                     <span>Cashless Facility</span>
                   </Link>
                 </li>

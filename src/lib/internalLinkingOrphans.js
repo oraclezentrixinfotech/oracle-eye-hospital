@@ -14,11 +14,13 @@ import {
   classifyOrphanStatus,
   cleanTitleForMatching,
   describeContentLocation,
+  expandAliasPaths,
   extractPageScanSnapshot,
   extractRenderedHtmlLinks,
   findBestReverseMatchInSnapshot,
   normalizeInternalPath,
   phrasesForDestination,
+  resolveCanonicalAliasOwner,
   resolvePageLinkCapacity,
   transformHtmlWithLink,
 } from "@/lib/internalLinkingCore.mjs";
@@ -30,6 +32,7 @@ import {
 import {
   createInternalLinkScan,
   enrichSuggestionWithAnalysis,
+  evaluateSuggestionRowsAuthoritative,
   getCapacityPolicy,
   getScoringConfig,
 } from "@/lib/internalLinkingService";
@@ -1007,7 +1010,10 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
       }
     }
     const aliasGroup = ALIAS_CANONICAL_LOOKUP.get(page.path);
-    if (aliasGroup) {
+    const canonicalOwner = resolveCanonicalAliasOwner(page.path);
+    if (canonicalOwner && pageByPath.get(canonicalOwner)?.isEligible) {
+      conflicts.push(`Duplicate alias route — canonical URL is ${canonicalOwner}`);
+    } else if (aliasGroup) {
       const activeAliases = aliasGroup.filter((p) => p !== page.path && pageByPath.get(p)?.isEligible);
       if (activeAliases.length) {
         conflicts.push(`Duplicate alias route exists (${activeAliases.join(", ")})`);
@@ -1046,6 +1052,8 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
 
   const resolveKnownPath = (rawTargetPath) => {
     const clean = stripTrailingSlashes(rawTargetPath);
+    const canonicalOwner = resolveCanonicalAliasOwner(clean);
+    if (canonicalOwner && pageByPath.has(canonicalOwner)) return canonicalOwner;
     if (pageByPath.has(clean)) return clean;
     const aliasGroup = ALIAS_CANONICAL_LOOKUP.get(clean);
     if (aliasGroup) {
@@ -1065,7 +1073,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
 
     const dest = sug.destinationId ? pageByDestId.get(sug.destinationId) : sug.targetPageId ? pageBySeoId.get(sug.targetPageId) : null;
     if (!dest) continue;
-    const targetPath = dest.path;
+    const targetPath = resolveKnownPath(dest.path);
     const srcPage = sug.sourcePageId ? pageBySeoId.get(sug.sourcePageId) : null;
     if (!srcPage) continue;
 
@@ -1097,9 +1105,12 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
       : edge.targetPageId
       ? pageBySeoId.get(edge.targetPageId)
       : null;
-    if (!rawTarget || rawTarget.path === src.path) continue;
-    const targetPath = rawTarget.path;
-    const isValidTarget = Boolean(rawTarget.isEligible);
+    if (!rawTarget) continue;
+    const resolvedTargetPath = resolveKnownPath(rawTarget.path);
+    const resolvedTarget = pageByPath.get(resolvedTargetPath) || rawTarget;
+    if (resolvedTarget.path === src.path) continue;
+    const targetPath = resolvedTarget.path;
+    const isValidTarget = Boolean(resolvedTarget.isEligible);
 
     if (isValidTarget) {
       if (!uniqueContextSourcesByTarget.has(targetPath)) uniqueContextSourcesByTarget.set(targetPath, new Set());
@@ -2070,10 +2081,11 @@ function attachOrphanAnalysisAndCounts(suggestions, dir, seoSourcesById = null, 
 function findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConfig = DEFAULT_SCORING_CONFIG }) {
   const matches = [];
   if (!phrases.length || !publishedBlogs.length) return matches;
+  const targetAliases = expandAliasPaths(target.path);
 
   for (const blog of publishedBlogs) {
     const blogPath = stripTrailingSlashes(`/blog/${blog.slug}`);
-    if (blogPath === target.path) continue;
+    if (blogPath === target.path || targetAliases.has(blogPath)) continue;
     const blogSource = {
       title: blog.title,
       h1Title: blog.title,
@@ -2090,7 +2102,8 @@ function findBlogMatchesForTarget({ target, phrases, publishedBlogs, scoringConf
       const $ = load(String(loc.html || ""), null, false);
       $("a").each((_, el) => {
         const norm = normalizeInternalPath(String($(el).attr("href") || ""), SITE_URL);
-        if (norm && stripTrailingSlashes(norm) === target.path) {
+        const cleanNorm = norm ? stripTrailingSlashes(norm) : null;
+        if (cleanNorm && (cleanNorm === target.path || targetAliases.has(cleanNorm))) {
           alreadyLinkedInBlog = true;
         }
       });
@@ -2201,15 +2214,28 @@ export async function getExistingIncomingOpportunitiesForDestinations({
       : [],
   ]);
 
-  const savedSourceIds = [...new Set(savedSuggestionsRaw.map((s) => s.sourcePageId))];
-  const fullSources = savedSourceIds.length
-    ? await prisma.seoPage.findMany({
-        where: { id: { in: savedSourceIds } },
-        select: { id: true, slug: true, h1Title: true, keywords: true, canonicalUrl: true, sections: true, faqs: true },
-      })
-    : [];
-  const seoSourcesById = new Map(fullSources.map((s) => [s.id, s]));
-  const savedSuggestions = attachOrphanAnalysisAndCounts(savedSuggestionsRaw, dir, seoSourcesById, scoringConfig);
+  const savedSuggestions = await (async () => {
+    if (!savedSuggestionsRaw.length) return [];
+    const { evaluatedRows } = await evaluateSuggestionRowsAuthoritative(savedSuggestionsRaw, {
+      scoringConfig,
+    });
+    return evaluatedRows
+      .filter((entry) => entry.authoritative?.canApprove)
+      .map((entry) => {
+        const sug = entry.row;
+        const destEntry = sug.destinationId
+          ? dir.pageByDestId?.get(sug.destinationId)
+          : sug.targetPageId
+          ? dir.pageBySeoId?.get(sug.targetPageId)
+          : null;
+        return {
+          ...sug,
+          analysis: entry.analysis,
+          authoritative: entry.authoritative,
+          destinationInboundLinks: destEntry?.inboundLinks ?? 0,
+        };
+      });
+  })();
 
   const destinationSummaries = orderedTargets.slice(0, 60).map((target) => ({
     key: target.key,
@@ -2307,7 +2333,7 @@ export async function findIncomingOpportunitiesForDestinations({
   const destIds = batchTargets.map((t) => t.destinationId).filter(Boolean);
   const seoTargetIds = batchTargets.map((t) => t.seoPageId).filter(Boolean);
 
-  const [settingsRow, scoringConfig, capacityPolicy, publishedSeoSources, activeRules, existingSuggestions, publishedBlogs] = await Promise.all([
+  const [settingsRow, scoringConfig, capacityPolicy, publishedSeoSources, activeRules, existingSuggestions, existingEdges, publishedBlogs] = await Promise.all([
     prisma.internalLinkSettings.findUnique({ where: { id: 1 } }),
     getScoringConfig(),
     getCapacityPolicy(),
@@ -2321,6 +2347,7 @@ export async function findIncomingOpportunitiesForDestinations({
         h1Title: true,
         keywords: true,
         canonicalUrl: true,
+        relatedIds: true,
         sections: true,
         faqs: true,
       },
@@ -2337,9 +2364,21 @@ export async function findIncomingOpportunitiesForDestinations({
         OR: [
           ...(destIds.length ? [{ destinationId: { in: destIds } }] : []),
           ...(seoTargetIds.length ? [{ targetPageId: { in: seoTargetIds } }] : []),
+          { status: { in: ["pending", "needs_review", "applied"] } },
         ],
       },
-      select: { dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, status: true },
+      select: {
+        dedupeKey: true,
+        sourcePageId: true,
+        destinationId: true,
+        targetPageId: true,
+        status: true,
+        destination: { select: { path: true } },
+        targetPage: { select: { slug: true } },
+      },
+    }),
+    prisma.internalLinkEdge.findMany({
+      select: { sourcePageId: true, href: true, targetPage: { select: { slug: true } }, destination: { select: { path: true } } },
     }),
     includeBlogs
       ? prisma.post.findMany({
@@ -2356,6 +2395,7 @@ export async function findIncomingOpportunitiesForDestinations({
     reviewMin: minThreshold,
   };
 
+  const seoSlugById = new Map(publishedSeoSources.map((s) => [s.id, stripTrailingSlashes(`/${s.slug}`)]));
   const seoSourcesById = new Map();
   const seoSourceSnapshots = [];
   for (const src of publishedSeoSources) {
@@ -2375,17 +2415,46 @@ export async function findIncomingOpportunitiesForDestinations({
   }
 
   const existingKeys = new Set(existingSuggestions.map((s) => s.dedupeKey));
-  const pendingPairs = new Set(
-    existingSuggestions
-      .filter((s) => ["pending", "needs_review", "applied"].includes(s.status))
-      .map((s) => `${s.sourcePageId}:${s.destinationId || s.targetPageId}`)
-  );
+  const pendingPairs = new Set();
+  const linkedOrQueuedCanonicalBySource = new Map();
+  const addSourceTargetPath = (srcId, rawPath) => {
+    if (!srcId || !rawPath) return;
+    const cleanP = stripTrailingSlashes(rawPath);
+    const ownerP = resolveCanonicalAliasOwner(cleanP) || cleanP;
+    if (!linkedOrQueuedCanonicalBySource.has(srcId)) linkedOrQueuedCanonicalBySource.set(srcId, new Set());
+    linkedOrQueuedCanonicalBySource.get(srcId).add(cleanP);
+    linkedOrQueuedCanonicalBySource.get(srcId).add(ownerP);
+  };
+
+  for (const s of existingSuggestions) {
+    if (!["pending", "needs_review", "applied"].includes(s.status)) continue;
+    if (s.destinationId) pendingPairs.add(`${s.sourcePageId}:dest:${s.destinationId}`);
+    if (s.targetPageId) pendingPairs.add(`${s.sourcePageId}:seo:${s.targetPageId}`);
+    const p = s.destination?.path || (s.targetPage?.slug ? `/${s.targetPage.slug}` : null);
+    if (p) addSourceTargetPath(s.sourcePageId, p);
+  }
+  for (const e of existingEdges) {
+    const p = e.destination?.path || (e.targetPage?.slug ? `/${e.targetPage.slug}` : normalizeInternalPath(e.href, SITE_URL));
+    if (p) addSourceTargetPath(e.sourcePageId, p);
+  }
 
   const newSuggestionRecords = [];
   const destinationSummaries = [];
   const blogMatches = [];
 
   for (const target of batchTargets) {
+    const canonicalOwnerPath = resolveCanonicalAliasOwner(target.path);
+    if (canonicalOwnerPath && dir.pageByPath.get(canonicalOwnerPath)?.isEligible) {
+      destinationSummaries.push({
+        key: target.key,
+        title: target.title,
+        path: target.path,
+        generatedCount: 0,
+        skippedReason: `Duplicate alias route — use canonical URL ${canonicalOwnerPath} instead.`,
+        conflictWarning: target.conflictWarning || null,
+      });
+      continue;
+    }
     if (!target.isPublished || !target.isIndexable || !target.isEligible) {
       destinationSummaries.push({
         key: target.key,
@@ -2398,25 +2467,41 @@ export async function findIncomingOpportunitiesForDestinations({
       continue;
     }
 
+    const targetAliases = expandAliasPaths(target.path);
     const matchingRules = activeRules.filter(
-      (r) => (target.destinationId && r.destinationId === target.destinationId) || (target.seoPageId && r.targetPageId === target.seoPageId)
+      (r) =>
+        (target.destinationId && r.destinationId === target.destinationId) ||
+        (target.seoPageId && r.targetPageId === target.seoPageId) ||
+        (r.destination?.path && targetAliases.has(stripTrailingSlashes(r.destination.path)))
     );
     const phrases = phrasesForDestination(target, matchingRules, { includeSynonyms: true, allActiveRules: activeRules });
-    const cleanSlug = String(target.slug || "").replace(/^\/+|\/+$/g, "").toLowerCase();
     let targetGenerated = 0;
 
     if (phrases.length > 0 && target.destinationId) {
       for (const srcEntry of seoSourceSnapshots) {
         const { page: src, path: srcPath, snap } = srcEntry;
         if (target.seoPageId && src.id === target.seoPageId) continue;
-        if (srcPath === target.path) continue;
-        if (pendingPairs.has(`${src.id}:${target.destinationId}`)) continue;
+        if (srcPath === target.path || targetAliases.has(srcPath)) continue;
+        if (pendingPairs.has(`${src.id}:dest:${target.destinationId}`)) continue;
+        if (target.seoPageId && pendingPairs.has(`${src.id}:seo:${target.seoPageId}`)) continue;
 
-        const alreadyLinked =
-          snap.existingInternalPaths.has(target.path) ||
-          (cleanSlug &&
-            (snap.existingInternalPaths.has(`/${cleanSlug}`) ||
-              snap.existingInternalPaths.has(`/services/${cleanSlug}`)));
+        const recordedPaths = linkedOrQueuedCanonicalBySource.get(src.id);
+        let alreadyLinked = false;
+        for (const aliasPath of targetAliases) {
+          if (snap.existingInternalPaths.has(aliasPath) || recordedPaths?.has(aliasPath)) {
+            alreadyLinked = true;
+            break;
+          }
+        }
+        if (!alreadyLinked && Array.isArray(src.relatedIds)) {
+          for (const relId of src.relatedIds) {
+            const relPath = seoSlugById.get(relId);
+            if (relPath && targetAliases.has(relPath)) {
+              alreadyLinked = true;
+              break;
+            }
+          }
+        }
         if (alreadyLinked) continue;
 
         const best = findBestReverseMatchInSnapshot(snap.blockSnapshots, phrases, {
@@ -2435,7 +2520,9 @@ export async function findIncomingOpportunitiesForDestinations({
 
         if (existingKeys.has(dedupeKey)) continue;
         existingKeys.add(dedupeKey);
-        pendingPairs.add(`${src.id}:${target.destinationId}`);
+        pendingPairs.add(`${src.id}:dest:${target.destinationId}`);
+        if (target.seoPageId) pendingPairs.add(`${src.id}:seo:${target.seoPageId}`);
+        addSourceTargetPath(src.id, target.path);
 
         const record = {
           targetPageId: target.seoPageId ?? null,

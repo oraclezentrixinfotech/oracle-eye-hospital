@@ -7,6 +7,7 @@ import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import { getOrphanCacheStore, invalidateOrphanDirectoryCache } from "@/lib/internalLinkingCache";
 import {
   canonicalTarget,
+  expandAliasPaths,
   extractPageScanSnapshot,
   findBestReverseMatchInSnapshot,
   findPhraseInHtml,
@@ -1416,7 +1417,18 @@ async function loadUnifiedSourceCorpus(ctx, capacityPolicy) {
       },
     }),
     prisma.internalLinkSuggestion.findMany({
-      select: { id: true, dedupeKey: true, sourcePageId: true, destinationId: true, targetPageId: true, matchedPhrase: true, anchorText: true, status: true },
+      select: {
+        id: true,
+        dedupeKey: true,
+        sourcePageId: true,
+        destinationId: true,
+        targetPageId: true,
+        matchedPhrase: true,
+        anchorText: true,
+        status: true,
+        destination: { select: { path: true } },
+        targetPage: { select: { slug: true } },
+      },
     }),
     prisma.internalDestination.findMany({
       select: { id: true, path: true, slug: true, title: true, seoPageId: true, canonicalUrl: true, validationStatus: true, isEligible: true, isPublished: true, isIndexable: true },
@@ -1666,10 +1678,16 @@ export async function findCategorySources({
   const pendingOrReviewByDedupe = new Map();
   const pendingOrReviewByPair = new Map();
   const appliedPairs = new Set();
+  const appliedCanonicalBySource = new Map();
+  const pendingCanonicalBySource = new Map();
 
   for (const sug of existingSugs) {
     const destRef = sug.destinationId ? `dest:${sug.destinationId}` : sug.targetPageId ? `seo:${sug.targetPageId}` : "";
     const phraseNorm = String(sug.matchedPhrase || "").trim().toLowerCase();
+    const sugPathRaw = sug.destination?.path || (sug.targetPage?.slug ? `/${sug.targetPage.slug}` : null);
+    const sugPathClean = sugPathRaw ? stripTrailingSlashes(sugPathRaw) : null;
+    const sugOwnerPath = sugPathClean ? resolveCanonicalAliasOwner(sugPathClean) || sugPathClean : null;
+
     if (sug.status === "rejected") {
       if (sug.dedupeKey) rejectedDedupeKeys.add(sug.dedupeKey);
       if (sug.sourcePageId && destRef && phraseNorm) {
@@ -1679,11 +1697,20 @@ export async function findCategorySources({
     }
     if (sug.status === "applied") {
       if (sug.sourcePageId && destRef) appliedPairs.add(`${sug.sourcePageId}:${destRef}`);
+      if (sug.sourcePageId && sugOwnerPath) {
+        if (!appliedCanonicalBySource.has(sug.sourcePageId)) appliedCanonicalBySource.set(sug.sourcePageId, new Set());
+        appliedCanonicalBySource.get(sug.sourcePageId).add(sugOwnerPath);
+        if (sugPathClean) appliedCanonicalBySource.get(sug.sourcePageId).add(sugPathClean);
+      }
       continue;
     }
     if (["pending", "needs_review"].includes(sug.status)) {
       if (sug.dedupeKey) pendingOrReviewByDedupe.set(sug.dedupeKey, sug);
       if (sug.sourcePageId && destRef) pendingOrReviewByPair.set(`${sug.sourcePageId}:${destRef}`, sug);
+      if (sug.sourcePageId && sugOwnerPath) {
+        if (!pendingCanonicalBySource.has(sug.sourcePageId)) pendingCanonicalBySource.set(sug.sourcePageId, new Map());
+        pendingCanonicalBySource.get(sug.sourcePageId).set(sugOwnerPath, sug);
+      }
     }
   }
 
@@ -1770,7 +1797,8 @@ export async function findCategorySources({
         ...entry,
         phraseLower: String(entry.phrase || "").replace(/\s+/g, " ").toLowerCase(),
       }));
-      const cleanSlug = String(target.slug || target.path.slice(1)).replace(/^\/+|\/+$/g, "").toLowerCase();
+      const targetAliases = expandAliasPaths(target.path);
+      const targetCanonicalOwner = resolveCanonicalAliasOwner(target.path) || target.path;
 
       const validMatches = [];
       const diagnosticMatches = [];
@@ -1778,14 +1806,16 @@ export async function findCategorySources({
 
       if (phrasesWithLower.length > 0) {
         for (const src of sortedSources) {
-          if (src.path === target.path) continue;
+          if (src.path === target.path || targetAliases.has(src.path)) continue;
           if (destObj.seoPageId && src.seoPageId === destObj.seoPageId) continue;
 
-          const pageAlreadyHasDest =
-            src.existingInternalPaths.has(target.path) ||
-            (cleanSlug &&
-              (src.existingInternalPaths.has(`/${cleanSlug}`) ||
-                src.existingInternalPaths.has(`/services/${cleanSlug}`)));
+          let pageAlreadyHasDest = false;
+          for (const aliasPath of targetAliases) {
+            if (src.existingInternalPaths.has(aliasPath)) {
+              pageAlreadyHasDest = true;
+              break;
+            }
+          }
 
           const blocks = src.sourceMode === "editable_db_seo" && src.blockSnapshots
             ? src.blockSnapshots
@@ -1848,13 +1878,17 @@ export async function findCategorySources({
               } else {
                 const dupExisting =
                   (dedupeKey && pendingOrReviewByDedupe.get(dedupeKey)) ||
-                  pendingOrReviewByPair.get(`${src.seoPageId}:${destRef}`);
+                  pendingOrReviewByPair.get(`${src.seoPageId}:${destRef}`) ||
+                  pendingCanonicalBySource.get(src.seoPageId)?.get(targetCanonicalOwner);
 
                 if (dupExisting) {
                   validationStatus = "duplicate_pending";
                   existingSuggestionId = dupExisting.id;
                   blockingReason = `Pending/review suggestion #${dupExisting.id} already exists for this source and destination.`;
-                } else if (appliedPairs.has(`${src.seoPageId}:${destRef}`)) {
+                } else if (
+                  appliedPairs.has(`${src.seoPageId}:${destRef}`) ||
+                  appliedCanonicalBySource.get(src.seoPageId)?.has(targetCanonicalOwner)
+                ) {
                   validationStatus = "already_applied";
                   blockingReason = "This destination already has an applied internal link from this source page.";
                 } else if (
