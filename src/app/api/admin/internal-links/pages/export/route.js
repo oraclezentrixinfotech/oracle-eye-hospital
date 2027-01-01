@@ -18,10 +18,11 @@ export async function GET(request) {
     const status = ALLOWED_STATUS.has(params.get("status")) ? params.get("status") : "published";
     const linkHealth = ALLOWED_HEALTH.has(params.get("linkHealth")) ? params.get("linkHealth") : "orphan";
     const pageType = (params.get("pageType") || "all").trim().slice(0, 32);
+    const categoryId = (params.get("categoryId") || "all").trim().slice(0, 64);
     const sort = ALLOWED_SORT.has(params.get("sort")) ? params.get("sort") : "priority";
 
     const file = await buildOrphanPagesWorkbookBuffer(
-      { search, status, linkHealth, pageType, sort },
+      { search, status, linkHealth, pageType, categoryId, sort },
       format
     );
 

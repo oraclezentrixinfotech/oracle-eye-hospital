@@ -17,6 +17,7 @@ export async function GET(request) {
     const status = ALLOWED_STATUS.has(params.get("status")) ? params.get("status") : "published";
     const linkHealth = ALLOWED_HEALTH.has(params.get("linkHealth")) ? params.get("linkHealth") : "all";
     const pageType = (params.get("pageType") || "all").trim().slice(0, 32);
+    const categoryId = (params.get("categoryId") || "all").trim().slice(0, 64);
     const sort = ALLOWED_SORT.has(params.get("sort")) ? params.get("sort") : "priority";
     const page = Math.max(1, Number.parseInt(params.get("page") || "1", 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(params.get("pageSize") || "20", 10) || 20));
@@ -27,6 +28,7 @@ export async function GET(request) {
       status,
       linkHealth,
       pageType,
+      categoryId,
       sort,
       page,
       pageSize,

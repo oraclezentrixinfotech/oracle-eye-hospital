@@ -612,7 +612,29 @@ async function syncPageGraph(tx, source, pages, scanId, destinations = []) {
   return { edges, issues };
 }
 
-async function refreshPageMetrics(tx) {
+async function refreshPageMetrics(tx, onlyPageIds = null) {
+  const cleanIds = Array.isArray(onlyPageIds)
+    ? [...new Set(onlyPageIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))]
+    : [];
+  if (onlyPageIds !== null && cleanIds.length === 0) return;
+
+  if (cleanIds.length > 0) {
+    await tx.$executeRaw`
+      INSERT INTO internal_link_page_metrics (page_id, inbound_links, outbound_links, last_scanned_at)
+      SELECT p.id,
+        (SELECT COUNT(DISTINCT e.source_page_id)::INTEGER FROM internal_link_edges e WHERE e.target_page_id = p.id AND e.source_page_id <> p.id),
+        (SELECT COUNT(DISTINCT COALESCE(e.destination_id::text, e.target_page_id::text, e.href))::INTEGER FROM internal_link_edges e WHERE e.source_page_id = p.id AND (e.target_page_id IS NULL OR e.target_page_id <> p.id)),
+        CURRENT_TIMESTAMP
+      FROM seo_pages p
+      WHERE p.status = 'published' AND p.noindex = false AND p.id = ANY(${cleanIds}::int[])
+      ON CONFLICT (page_id) DO UPDATE SET
+        inbound_links = EXCLUDED.inbound_links,
+        outbound_links = EXCLUDED.outbound_links,
+        last_scanned_at = EXCLUDED.last_scanned_at
+    `;
+    return;
+  }
+
   await tx.$executeRaw`
     INSERT INTO internal_link_page_metrics (page_id, inbound_links, outbound_links, last_scanned_at)
     SELECT p.id,
@@ -779,6 +801,7 @@ export async function processInternalLinkScanBatch(scanId) {
     const txResult = await prisma.$transaction(async (tx) => {
       const batch = await persistAnalyzedBatchInTransaction(tx, pageAnalyses, scan.id);
       if (isComplete && scan.isFull) await refreshPageMetrics(tx);
+      else if (isComplete && selectedIds.length) await refreshPageMetrics(tx, selectedIds);
       const updated = await tx.internalLinkScan.update({
         where: { id: scan.id },
         data: {

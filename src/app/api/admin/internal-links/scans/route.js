@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { isAdmin, unauthorized } from "@/lib/auth";
+import { createCategoryInternalLinkScan } from "@/lib/internalLinkingOrphans";
 import { createInternalLinkScan } from "@/lib/internalLinkingService";
 import { handleInternalLinkApiError } from "@/lib/internalLinkingApiError";
 
@@ -26,6 +27,12 @@ export async function POST(request) {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return NextResponse.json({ error: "Invalid scan request." }, { status: 400 });
     }
+    const categoryId = typeof body.categoryId === "string" ? body.categoryId.trim() : "";
+    if (categoryId && categoryId !== "all") {
+      const result = await createCategoryInternalLinkScan(categoryId);
+      const statusCode = result.mode === "category_directory_refresh" ? 200 : 201;
+      return NextResponse.json(result, { status: statusCode });
+    }
     const scan = await createInternalLinkScan({
       pageIds: body.pageIds === undefined ? null : body.pageIds,
       automatic: false,
@@ -33,7 +40,12 @@ export async function POST(request) {
     return NextResponse.json(scan, { status: 201 });
   } catch (error) {
     if (error instanceof SyntaxError) return NextResponse.json({ error: "Invalid JSON request." }, { status: 400 });
-    if (error?.message?.includes("Select between") || error?.message?.includes("Page selection")) {
+    if (
+      error?.message?.includes("Select between") ||
+      error?.message?.includes("Page selection") ||
+      error?.message?.includes("Unknown medical category") ||
+      error?.message?.includes("Select a specific medical category")
+    ) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
     if (error?.message?.includes("already running")) {

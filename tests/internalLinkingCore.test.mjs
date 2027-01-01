@@ -1044,3 +1044,24 @@ test("keyword rule target outcome reconciles canonical aliases, needsReview, uti
     sampleQueue.counts.totalCandidates
   );
 });
+
+test("Topic cluster source-of-truth classification assigns Vitreoretinal / Contoura / Phaco routes beyond raw URL substring matching", async () => {
+  const { classifyPageMultiDimensional, DEFAULT_TOPIC_CATEGORIES } = await import("../src/lib/topicClustersCore.mjs");
+  const vitreo = classifyPageMultiDimensional(
+    { path: "/vitreoretinal-service", title: "Vitreoretinal Service", pageType: "service" },
+    DEFAULT_TOPIC_CATEGORIES
+  );
+  assert.equal(vitreo.primaryCategory, "retina");
+
+  const phaco = classifyPageMultiDimensional(
+    { path: "/phaco-service", title: "Phaco & Stitchless Lens Replacement", pageType: "service" },
+    DEFAULT_TOPIC_CATEGORIES
+  );
+  assert.equal(phaco.primaryCategory, "cataract");
+
+  const contoura = classifyPageMultiDimensional(
+    { path: "/contoura-vision-service", title: "Contoura Vision Specs Removal", pageType: "service" },
+    DEFAULT_TOPIC_CATEGORIES
+  );
+  assert.equal(contoura.primaryCategory, "lasik");
+});

@@ -85,6 +85,7 @@ const DEFAULT_PAGE_FILTERS = {
   status: "published",
   linkHealth: "all",
   pageType: "all",
+  categoryId: "all",
   sort: "priority",
   pageNumber: 1,
 };
@@ -180,6 +181,7 @@ function parseUrlUiState(searchString) {
     "pStatus",
     "pHealth",
     "pType",
+    "pCat",
     "pSort",
     "pPage",
     "oq",
@@ -208,6 +210,7 @@ function parseUrlUiState(searchString) {
   if (params.has("pStatus")) pages.status = params.get("pStatus") || DEFAULT_PAGE_FILTERS.status;
   if (params.has("pHealth")) pages.linkHealth = params.get("pHealth") || DEFAULT_PAGE_FILTERS.linkHealth;
   if (params.has("pType")) pages.pageType = params.get("pType") || DEFAULT_PAGE_FILTERS.pageType;
+  if (params.has("pCat")) pages.categoryId = params.get("pCat") || DEFAULT_PAGE_FILTERS.categoryId;
   if (params.has("pSort")) pages.sort = params.get("pSort") || DEFAULT_PAGE_FILTERS.sort;
   if (params.has("pPage")) {
     const num = Number.parseInt(params.get("pPage") || "1", 10);
@@ -252,6 +255,7 @@ function buildUrlSearchFromUiState({
   pageStatus,
   pageLinkHealth,
   pageTypeFilter,
+  pageCategoryFilter,
   pageSort,
   pageNumber,
   suggestionSearch,
@@ -268,6 +272,7 @@ function buildUrlSearchFromUiState({
     if (pageStatus !== DEFAULT_PAGE_FILTERS.status) params.set("pStatus", pageStatus);
     if (pageLinkHealth !== DEFAULT_PAGE_FILTERS.linkHealth) params.set("pHealth", pageLinkHealth);
     if (pageTypeFilter !== DEFAULT_PAGE_FILTERS.pageType) params.set("pType", pageTypeFilter);
+    if (pageCategoryFilter && pageCategoryFilter !== DEFAULT_PAGE_FILTERS.categoryId) params.set("pCat", pageCategoryFilter);
     if (pageSort !== DEFAULT_PAGE_FILTERS.sort) params.set("pSort", pageSort);
     if (pageNumber > 1) params.set("pPage", String(pageNumber));
   } else if (tab === "opportunities") {
@@ -788,6 +793,10 @@ export default function InternalLinksManager() {
   const [pageStatus, setPageStatus] = useState("published");
   const [pageLinkHealth, setPageLinkHealth] = useState("all");
   const [pageTypeFilter, setPageTypeFilter] = useState("all");
+  const [pageCategoryFilter, setPageCategoryFilter] = useState("all");
+  const pageCategoryFilterRef = useRef(pageCategoryFilter);
+  pageCategoryFilterRef.current = pageCategoryFilter;
+  const [pageCategories, setPageCategories] = useState([]);
   const [pageSort, setPageSort] = useState("priority");
   const [pageNumber, setPageNumber] = useState(1);
   const [selectedPages, setSelectedPages] = useState([]);
@@ -972,9 +981,11 @@ export default function InternalLinksManager() {
           : DEFAULT_ADAPTIVE_TIERS_UI,
         perPageOverridesText: serializeOverridesToText(data.capacityPolicy?.perPageOverrides || {}),
       });
-      if (data.orphanStats) setPageOrphanStats(data.orphanStats);
+      if (pageCategoryFilterRef.current === "all") {
+        if (data.orphanStats) setPageOrphanStats(data.orphanStats);
+        if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
+      }
       if (data.orphanThresholds) setPageThresholds(data.orphanThresholds);
-      if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
       setActiveScan((current) => current ||
         data.scans?.find((scan) => scan.status === "running") ||
         data.scans?.find((scan) => scan.status === "queued") ||
@@ -993,6 +1004,7 @@ export default function InternalLinksManager() {
       status: pageStatus,
       linkHealth: pageLinkHealth,
       pageType: pageTypeFilter,
+      categoryId: pageCategoryFilter,
       sort: pageSort,
       page: String(pageNumber),
       pageSize: "20",
@@ -1003,9 +1015,10 @@ export default function InternalLinksManager() {
     if (data.stats) setPageOrphanStats(data.stats);
     if (data.thresholds) setPageThresholds(data.thresholds);
     if (data.scanCoverage) setPageScanCoverage(data.scanCoverage);
+    if (Array.isArray(data.categories)) setPageCategories(data.categories);
     loadedTabsRef.current.add("pages");
     if (tabRef.current === "pages") scheduleTabScrollRestore();
-  }, [committedPageSearch, pageStatus, pageLinkHealth, pageTypeFilter, pageSort, pageNumber, scheduleTabScrollRestore]);
+  }, [committedPageSearch, pageStatus, pageLinkHealth, pageTypeFilter, pageCategoryFilter, pageSort, pageNumber, scheduleTabScrollRestore]);
 
   const loadSuggestions = useCallback(async () => {
     const params = new URLSearchParams({
@@ -1273,6 +1286,7 @@ export default function InternalLinksManager() {
       setPageStatus(pf.status);
       setPageLinkHealth(pf.linkHealth);
       setPageTypeFilter(pf.pageType);
+      setPageCategoryFilter(pf.categoryId || DEFAULT_PAGE_FILTERS.categoryId);
       setPageSort(pf.sort);
       setPageNumber(pf.pageNumber);
       if (Array.isArray(saved?.selectedPages)) setSelectedPages(saved.selectedPages);
@@ -1454,6 +1468,7 @@ export default function InternalLinksManager() {
         status: pageStatus,
         linkHealth: pageLinkHealth,
         pageType: pageTypeFilter,
+        categoryId: pageCategoryFilter,
         sort: pageSort,
         pageNumber,
       },
@@ -1517,6 +1532,7 @@ export default function InternalLinksManager() {
     pageStatus,
     pageLinkHealth,
     pageTypeFilter,
+    pageCategoryFilter,
     pageSort,
     pageNumber,
     selectedPages,
@@ -1563,6 +1579,7 @@ export default function InternalLinksManager() {
       pageStatus,
       pageLinkHealth,
       pageTypeFilter,
+      pageCategoryFilter,
       pageSort,
       pageNumber,
       suggestionSearch: committedSuggestionSearch,
@@ -1600,6 +1617,7 @@ export default function InternalLinksManager() {
     pageStatus,
     pageLinkHealth,
     pageTypeFilter,
+    pageCategoryFilter,
     pageSort,
     pageNumber,
     committedSuggestionSearch,
@@ -1656,6 +1674,7 @@ export default function InternalLinksManager() {
         setPageStatus(pf.status);
         setPageLinkHealth(pf.linkHealth);
         setPageTypeFilter(pf.pageType);
+        setPageCategoryFilter(pf.categoryId || DEFAULT_PAGE_FILTERS.categoryId);
         setPageSort(pf.sort);
         setPageNumber(pf.pageNumber);
       } else if (targetTab === "opportunities") {
@@ -1822,6 +1841,43 @@ export default function InternalLinksManager() {
     }
   }
 
+  async function startCategoryScan() {
+    if (busy) return;
+    if (!pageCategoryFilter || pageCategoryFilter === "all") {
+      notify("Select a specific medical category first before running a category scan.", true);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const catLabel =
+      pageCategories.find((c) => c.id === pageCategoryFilter)?.name ||
+      (pageCategoryFilter === "uncategorized" ? "Uncategorized" : pageCategoryFilter);
+    try {
+      const scan = await request(`${API}/scans`, {
+        method: "POST",
+        body: JSON.stringify({ categoryId: pageCategoryFilter }),
+      });
+      setSelectedPages([]);
+      setSelectedPageMeta({});
+      if (scan?.mode === "category_directory_refresh") {
+        if (scan.stats) setPageOrphanStats(scan.stats);
+        if (scan.scanCoverage) setPageScanCoverage(scan.scanCoverage);
+        await Promise.all([loadPages(), loadDashboard()]);
+        setBusy(false);
+        notify(
+          `Category scan complete for ${scan.categoryName || catLabel}: ${scan.totalCategoryPages ?? 0} page(s) refreshed (0 editable DB SEO pages in this environment).`
+        );
+        return;
+      }
+      setActiveScan(scan);
+      setMessage(`Scanning ${scan.categoryName || catLabel} pages (${scan.totalPages || 0} editable SEO)…`);
+      await runScan(scan);
+    } catch (reason) {
+      setBusy(false);
+      notify(reason.message || "Failed to start category scan.", true);
+    }
+  }
+
   async function runOrphanOpportunityDiscovery({ destinationKeys = [], allOrphans = false, title = "Incoming Link Opportunities" } = {}) {
     if (busy) return;
     setBusy(true);
@@ -1957,6 +2013,7 @@ export default function InternalLinksManager() {
         status: pageStatus,
         linkHealth: pageLinkHealth === "all" ? "orphan" : pageLinkHealth,
         pageType: pageTypeFilter,
+        categoryId: pageCategoryFilter,
         sort: pageSort,
         format: "xlsx",
       });
@@ -3738,6 +3795,25 @@ export default function InternalLinksManager() {
                     <Sparkles size={14} />Find Opportunities ({selectedPages.length})
                   </button>
                 )}
+                <button
+                  type="button"
+                  style={{
+                    ...(pageCategoryFilter !== "all" ? primaryButton : subtleButton),
+                    background: pageCategoryFilter !== "all" ? "#0369a1" : "#f8fafc",
+                  }}
+                  onClick={startCategoryScan}
+                  disabled={busy || pageCategoryFilter === "all"}
+                  title={
+                    pageCategoryFilter === "all"
+                      ? "Select a medical category below to scan only pages in that category"
+                      : "Scan only pages belonging to the selected medical category"
+                  }
+                >
+                  <Play size={14} />
+                  {pageCategoryFilter === "all"
+                    ? "Scan Selected Category"
+                    : `Scan Selected Category (${pageCategories.find((c) => c.id === pageCategoryFilter)?.name || pageCategoryFilter})`}
+                </button>
                 <button type="button" style={primaryButton} onClick={startScan} disabled={busy}>
                   <Play size={14} />
                   {selectedPages.length
@@ -3861,6 +3937,32 @@ export default function InternalLinksManager() {
               <option value="well">Well-linked ({pageThresholds.moderateIncomingMax + 1}+)</option>
               <option value="zero_outbound">Zero outgoing links</option>
             </select>
+            <select
+              aria-label="Filter by medical category"
+              value={pageCategoryFilter}
+              onChange={(event) => {
+                setPageCategoryFilter(event.target.value);
+                setPageNumber(1);
+                setSelectedPages([]);
+                setSelectedPageMeta({});
+              }}
+              style={{ ...inputStyle, width: "auto", minWidth: 175 }}
+            >
+              <option value="all">All Categories</option>
+              {(pageCategories.length
+                ? pageCategories
+                : [
+                    { id: "cataract", name: "Cataract" },
+                    { id: "retina", name: "Retina" },
+                    { id: "lasik", name: "LASIK" },
+                  ]
+              ).map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}{typeof cat.publishedCount === "number" ? ` (${cat.publishedCount})` : ""}
+                </option>
+              ))}
+              <option value="uncategorized">Uncategorized</option>
+            </select>
             <select value={pageTypeFilter} onChange={(event) => { setPageTypeFilter(event.target.value); setPageNumber(1); }} style={{ ...inputStyle, width: "auto", minWidth: 145 }}>
               <option value="all">All page types</option>
               <option value="seo_page">SEO pages</option>
@@ -3950,6 +4052,7 @@ export default function InternalLinksManager() {
                           {row.title}
                         </a>
                         <Pill color="gray">{row.pageType.replace("_", " ")}</Pill>
+                        {row.primaryCategoryName && <Pill color="blue">{row.primaryCategoryName}</Pill>}
                         {row.editableSource && <Pill color="teal">editable</Pill>}
                       </div>
                       <code style={{ display: "block", marginTop: 2, color: "#64748b", fontSize: 11 }}>{row.path}</code>

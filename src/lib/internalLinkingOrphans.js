@@ -28,10 +28,15 @@ import {
   stripHtmlToText,
 } from "@/lib/internalLinkingRelevance.mjs";
 import {
+  createInternalLinkScan,
   enrichSuggestionWithAnalysis,
   getCapacityPolicy,
   getScoringConfig,
 } from "@/lib/internalLinkingService";
+import {
+  classifyPageMultiDimensional,
+  DEFAULT_TOPIC_CATEGORIES,
+} from "@/lib/topicClustersCore.mjs";
 import {
   classifyDestination,
   ensureDestinationsBootstrapped,
@@ -43,6 +48,7 @@ export { invalidateOrphanDirectoryCache };
 
 export const ORPHAN_THRESHOLDS_SETTING_KEY = "internal_linking_orphan_thresholds";
 export const PUBLIC_CRAWL_CACHE_SETTING_KEY = "internal_linking_public_crawl_cache";
+export const TOPIC_CLUSTERS_SETTING_KEY = "internal_linking_topic_clusters_v1";
 export const BLOG_LINKS_CACHE_SETTING_KEY = "internal_linking_blog_links_cache";
 export const ORPHAN_SNAPSHOT_SETTING_KEY = "internal_linking_orphan_snapshot";
 export const DEFAULT_ORPHAN_THRESHOLDS = {
@@ -817,6 +823,7 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
             ORPHAN_THRESHOLDS_SETTING_KEY,
             PUBLIC_CRAWL_CACHE_SETTING_KEY,
             BLOG_LINKS_CACHE_SETTING_KEY,
+            TOPIC_CLUSTERS_SETTING_KEY,
           ],
         },
       },
@@ -860,6 +867,24 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
   }
 
   const blogData = await getPublishedBlogLinkData(settingsByKey.get(BLOG_LINKS_CACHE_SETTING_KEY) || null);
+
+  let topicCategories = DEFAULT_TOPIC_CATEGORIES.map((c) => ({ ...c, subcategories: [...c.subcategories] }));
+  let savedPageAssignments = {};
+  try {
+    const tcRow = settingsByKey.get(TOPIC_CLUSTERS_SETTING_KEY);
+    if (tcRow?.value) {
+      const parsed = JSON.parse(tcRow.value);
+      if (Array.isArray(parsed?.categories) && parsed.categories.length) {
+        topicCategories = parsed.categories;
+      }
+      if (parsed?.pageAssignments && typeof parsed.pageAssignments === "object") {
+        savedPageAssignments = parsed.pageAssignments;
+      }
+    }
+  } catch {
+    // fallback safely to default medical topic clusters
+  }
+  const topicCategoryById = new Map(topicCategories.map((c) => [c.id, c]));
 
   const staticData = getStaticAndNavLinks();
   const crawledPagesMap = crawlCache?.crawledPages || {};
@@ -1310,6 +1335,31 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     page.crawlReason = crawlRec?.reason || null;
     page.sourceWasScanned = sourceWasScanned;
 
+    const cleanPath = stripTrailingSlashes(page.path);
+    const savedAssign = savedPageAssignments[cleanPath];
+    let clusterInfo;
+    if (savedAssign && typeof savedAssign === "object" && "primaryCategory" in savedAssign) {
+      clusterInfo = {
+        ...savedAssign,
+        primaryCategory:
+          savedAssign.primaryCategory && topicCategoryById.has(savedAssign.primaryCategory)
+            ? savedAssign.primaryCategory
+            : null,
+      };
+    } else {
+      clusterInfo = classifyPageMultiDimensional(page, topicCategories);
+    }
+    const primaryCatId = clusterInfo?.primaryCategory && topicCategoryById.has(clusterInfo.primaryCategory)
+      ? clusterInfo.primaryCategory
+      : null;
+    const primaryCatObj = primaryCatId ? topicCategoryById.get(primaryCatId) : null;
+    page.primaryCategory = primaryCatId;
+    page.primaryCategoryName = primaryCatObj?.name || null;
+    page.primaryCategoryColor = primaryCatObj?.color || null;
+    page.secondaryCategories = Array.isArray(clusterInfo?.secondaryCategories)
+      ? clusterInfo.secondaryCategories.filter((id) => id !== primaryCatId && topicCategoryById.has(id))
+      : [];
+
     if (page.isPublished) {
       totalPublishedPages += 1;
       if (page.isEligible) {
@@ -1454,27 +1504,27 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     });
   }
 
-  const orphanPercentage = totalEligiblePublished
-    ? Number(((totalOrphanPages / totalEligiblePublished) * 100).toFixed(1))
-    : 0;
-
-  const stats = {
-    totalPublishedPages,
-    totalEligiblePublished,
-    totalOrphanPages,
-    lowIncomingPages,
-    moderatelyLinkedPages,
-    wellLinkedPages,
-    zeroOutgoingPages,
-    unscannedOutgoingPages,
-    totalIncomingLinks,
-    totalOutgoingLinks,
-    orphanPercentage,
-    resolvedOrphanPages,
-  };
+  const stats = computeOrphanDirectoryStats(allEntries, thresholds);
 
   const publishedSeoPages = seoPages.filter((p) => p.status === "published").length;
   const indexableSeoPages = seoPages.filter((p) => p.status === "published" && !p.noindex && canonicalTarget(p, SITE_URL)).length;
+
+  const categoryCounts = new Map();
+  const categoryPublishedCounts = new Map();
+  for (const entry of allEntries) {
+    const catKey = entry.primaryCategory || "uncategorized";
+    categoryCounts.set(catKey, (categoryCounts.get(catKey) || 0) + 1);
+    if (entry.isPublished) {
+      categoryPublishedCounts.set(catKey, (categoryPublishedCounts.get(catKey) || 0) + 1);
+    }
+  }
+  const enrichedCategories = topicCategories.map((c) => ({
+    id: c.id,
+    name: c.name,
+    color: c.color || "#0f766e",
+    pageCount: categoryCounts.get(c.id) || 0,
+    publishedCount: categoryPublishedCounts.get(c.id) || 0,
+  }));
 
   const dashboardSummary = {
     publishedSeoPages,
@@ -1502,6 +1552,11 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
     dashboardSummary,
     thresholds,
     scanCoverage,
+    topicCategories: enrichedCategories,
+    uncategorizedCounts: {
+      pageCount: categoryCounts.get("uncategorized") || 0,
+      publishedCount: categoryPublishedCounts.get("uncategorized") || 0,
+    },
   };
 
   // Persist compact summary snapshot (<1 KB) for lightweight dashboard reads
@@ -1521,11 +1576,115 @@ export async function buildSitewideLinkDirectory({ forceRefresh = false } = {}) 
   return result;
 }
 
+/**
+ * Computes consistent orphan & incoming/outgoing summary metrics over any page subset
+ * (full directory or single Topic Cluster medical category).
+ */
+export function computeOrphanDirectoryStats(entries = [], thresholds = DEFAULT_ORPHAN_THRESHOLDS) {
+  let totalPublishedPages = 0;
+  let totalEligiblePublished = 0;
+  let totalOrphanPages = 0;
+  let lowIncomingPages = 0;
+  let moderatelyLinkedPages = 0;
+  let wellLinkedPages = 0;
+  let zeroOutgoingPages = 0;
+  let unscannedOutgoingPages = 0;
+  let totalIncomingLinks = 0;
+  let totalOutgoingLinks = 0;
+  let resolvedOrphanPages = 0;
+
+  for (const page of entries) {
+    if (!page?.isPublished) continue;
+    totalPublishedPages += 1;
+    const inboundLinks = Number(page.inboundLinks) || 0;
+    const outboundLinks = Number(page.outboundLinks) || 0;
+
+    if (page.isEligible) {
+      totalEligiblePublished += 1;
+      totalIncomingLinks += inboundLinks;
+      if (inboundLinks === 0) totalOrphanPages += 1;
+      else if (inboundLinks <= thresholds.lowIncomingMax) lowIncomingPages += 1;
+      else if (inboundLinks <= thresholds.moderateIncomingMax) moderatelyLinkedPages += 1;
+      else wellLinkedPages += 1;
+
+      if (page.isResolvedOrphan) resolvedOrphanPages += 1;
+    }
+    if (page.sourceWasScanned) {
+      totalOutgoingLinks += outboundLinks;
+      if (outboundLinks === 0) zeroOutgoingPages += 1;
+    } else {
+      unscannedOutgoingPages += 1;
+    }
+  }
+
+  const orphanPercentage = totalEligiblePublished
+    ? Number(((totalOrphanPages / totalEligiblePublished) * 100).toFixed(1))
+    : 0;
+
+  return {
+    totalPublishedPages,
+    totalEligiblePublished,
+    totalOrphanPages,
+    lowIncomingPages,
+    moderatelyLinkedPages,
+    wellLinkedPages,
+    zeroOutgoingPages,
+    unscannedOutgoingPages,
+    totalIncomingLinks,
+    totalOutgoingLinks,
+    orphanPercentage,
+    resolvedOrphanPages,
+  };
+}
+
+function computeScopedScanCoverage(entries = [], baseCoverage = {}) {
+  const published = entries.filter((e) => e.isPublished);
+  const eligible = published.filter((e) => e.isEligible);
+  const scanned = eligible.filter((e) => e.sourceWasScanned);
+  const seoEligible = eligible.filter((e) => Number.isInteger(e.seoPageId) && e.seoPageId > 0);
+  const seoScanned = seoEligible.filter((e) => e.sourceWasScanned);
+  const blogsScanned = published.filter((e) => e.sourceType === "blog").length;
+  const staticPagesScanned = published.filter((e) => e.sourceType === "static_page" && e.sourceWasScanned).length;
+  const crawledPublicPages = published.filter((e) => e.crawlStatus === "ok").length;
+  const crawlFailedPages = published.filter((e) => e.crawlStatus === "failed").length;
+  const crawlSkippedPages = published.filter((e) => e.crawlStatus === "skipped").length;
+  const sitemapOnlyUnscannedCount = eligible.filter((e) => !e.sourceWasScanned).length;
+  const coveragePercent = eligible.length
+    ? Number(((scanned.length / eligible.length) * 100).toFixed(1))
+    : 0;
+
+  const limitations = [];
+  if (seoScanned.length < seoEligible.length) {
+    limitations.push(`Only ${seoScanned.length} of ${seoEligible.length} published DB SEO pages in this category have completed a content scan.`);
+  }
+  if (sitemapOnlyUnscannedCount > 0) {
+    limitations.push(`${sitemapOnlyUnscannedCount} URL(s) in this category have not been HTML-crawled yet.`);
+  }
+
+  return {
+    ...baseCoverage,
+    fullCoverage: seoScanned.length === seoEligible.length && sitemapOnlyUnscannedCount === 0 && coveragePercent >= 95,
+    coveragePercent,
+    totalEligiblePublished: eligible.length,
+    totalScannedPublished: scanned.length,
+    seoPagesScanned: seoScanned.length,
+    seoPagesTotal: seoEligible.length,
+    blogsScanned,
+    staticPagesScanned,
+    crawledPublicPages,
+    crawlFailedPages,
+    crawlSkippedPages,
+    sitemapOnlyUnscannedCount,
+    limitations,
+  };
+}
+
 export async function queryOrphanDirectory({
   search = "",
   status = "published",
   linkHealth = "all",
   pageType = "all",
+  categoryId = "all",
   sort = "priority",
   page = 1,
   pageSize = 20,
@@ -1535,8 +1694,26 @@ export async function queryOrphanDirectory({
   const dir = await buildSitewideLinkDirectory({ forceRefresh });
   const { thresholds } = dir;
   const q = String(search || "").trim().toLowerCase();
+  const normCategoryId = String(categoryId || "all").trim() || "all";
 
-  let filtered = dir.entries.filter((item) => {
+  const categoryEntries =
+    normCategoryId && normCategoryId !== "all"
+      ? dir.entries.filter((item) =>
+          normCategoryId === "uncategorized" ? !item.primaryCategory : item.primaryCategory === normCategoryId
+        )
+      : dir.entries;
+
+  const activeStats =
+    normCategoryId && normCategoryId !== "all"
+      ? computeOrphanDirectoryStats(categoryEntries, thresholds)
+      : dir.stats;
+
+  const activeScanCoverage =
+    normCategoryId && normCategoryId !== "all"
+      ? computeScopedScanCoverage(categoryEntries, dir.scanCoverage)
+      : dir.scanCoverage;
+
+  let filtered = categoryEntries.filter((item) => {
     if (status === "published" && !item.isPublished) return false;
     if (status === "draft" && item.isPublished) return false;
     if (pageType && pageType !== "all" && item.pageType !== pageType) return false;
@@ -1563,7 +1740,7 @@ export async function queryOrphanDirectory({
     }
 
     if (q) {
-      const hay = `${item.title} ${item.path} ${item.canonicalUrl} ${item.keywords || ""} ${item.pageType}`.toLowerCase();
+      const hay = `${item.title} ${item.path} ${item.canonicalUrl} ${item.keywords || ""} ${item.pageType} ${item.primaryCategoryName || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1606,9 +1783,76 @@ export async function queryOrphanDirectory({
       total,
       totalPages: exportAll ? 1 : Math.max(1, Math.ceil(total / safePageSize)),
     },
-    stats: dir.stats,
+    stats: activeStats,
     thresholds: dir.thresholds,
-    scanCoverage: dir.scanCoverage,
+    scanCoverage: activeScanCoverage,
+    categories: dir.topicCategories || [],
+    uncategorizedCounts: dir.uncategorizedCounts || { pageCount: 0, publishedCount: 0 },
+    categoryId: normCategoryId,
+  };
+}
+
+/**
+ * Starts a scan scoped exclusively to pages classified under the given Topic Cluster categoryId.
+ * Never selects or alters pages from unrelated categories, applied/rejected history, or active rules.
+ */
+export async function createCategoryInternalLinkScan(categoryId) {
+  const catId = String(categoryId || "").trim().slice(0, 64);
+  if (!catId || catId === "all") {
+    throw new Error("Select a specific medical category to scan.");
+  }
+
+  const dir = await buildSitewideLinkDirectory({ forceRefresh: true });
+  const catObj = catId === "uncategorized"
+    ? { id: "uncategorized", name: "Uncategorized" }
+    : (dir.topicCategories || []).find((c) => c.id === catId);
+  if (!catObj) {
+    throw new Error(`Unknown medical category: ${catId}`);
+  }
+
+  const categoryEntries = dir.entries.filter((entry) =>
+    catId === "uncategorized" ? !entry.primaryCategory : entry.primaryCategory === catId
+  );
+
+  const seoPageIds = [
+    ...new Set(
+      categoryEntries
+        .filter((entry) => Number.isInteger(entry.seoPageId) && entry.seoPageId > 0)
+        .map((entry) => entry.seoPageId)
+    ),
+  ];
+
+  if (seoPageIds.length > 0) {
+    const scan = await createInternalLinkScan({ pageIds: seoPageIds, automatic: false });
+    const scoped = await queryOrphanDirectory({ categoryId: catId, status: "published" });
+    return {
+      ...scan,
+      mode: "category_seo_scan",
+      categoryId: catId,
+      categoryName: catObj.name,
+      totalCategoryPages: categoryEntries.length,
+      seoPagesInCategory: seoPageIds.length,
+      stats: scoped.stats,
+      scanCoverage: scoped.scanCoverage,
+    };
+  }
+
+  const refreshed = await queryOrphanDirectory({
+    categoryId: catId,
+    status: "published",
+    forceRefresh: true,
+  });
+  return {
+    mode: "category_directory_refresh",
+    status: "completed",
+    categoryId: catId,
+    categoryName: catObj.name,
+    processedPages: 0,
+    totalPages: 0,
+    totalCategoryPages: categoryEntries.length,
+    seoPagesInCategory: 0,
+    stats: refreshed.stats,
+    scanCoverage: refreshed.scanCoverage,
   };
 }
 
