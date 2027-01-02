@@ -16,6 +16,7 @@ import {
   isKnownRedirect,
   isKnownStaticPath,
   normalizeInternalPath,
+  removeAnchorFromHtml,
   resolveCanonicalAliasOwner,
   resolvePageLinkCapacity,
   setHtmlAtLocation,
@@ -1329,21 +1330,85 @@ export async function rollbackInternalLinkAudit(auditId) {
     });
     if (!page) throw new Error("The source page no longer exists.");
     const current = { sections: page.sections, faqs: page.faqs };
+    const suggestionIds = Array.isArray(audit.suggestionIds) ? audit.suggestionIds.map(Number).filter((id) => Number.isInteger(id) && id > 0) : [];
+    let nextSections = audit.beforeContent?.sections ?? page.sections;
+    let nextFaqs = audit.beforeContent?.faqs ?? page.faqs;
+
     if (!isDeepStrictEqual(current, audit.afterContent)) {
-      throw new Error("The page content has changed since this operation; rollback was stopped to protect newer edits.");
+      if (!suggestionIds.length) {
+        throw new Error("The page content has changed since this operation; rollback was stopped to protect newer edits.");
+      }
+      const auditSuggestions = await tx.internalLinkSuggestion.findMany({
+        where: { id: { in: suggestionIds } },
+        include: {
+          destination: { select: { path: true, slug: true } },
+          targetPage: { select: { slug: true } },
+        },
+      });
+      if (!auditSuggestions.length) {
+        throw new Error("The page content has changed since this operation; rollback was stopped to protect newer edits.");
+      }
+
+      let workingPage = {
+        ...page,
+        sections: Array.isArray(page.sections) ? page.sections.map((s) => ({ ...s })) : [],
+        faqs: Array.isArray(page.faqs) ? page.faqs.map((f) => ({ ...f })) : [],
+      };
+
+      for (const sug of auditSuggestions) {
+        const currentLocHtml = getHtmlAtLocation(workingPage, sug.location);
+        const auditAfterLocHtml = getHtmlAtLocation(audit.afterContent, sug.location);
+        const auditBeforeLocHtml = getHtmlAtLocation(audit.beforeContent, sug.location);
+
+        if (typeof currentLocHtml !== "string") {
+          throw new Error("The page content has changed since this operation (target block was removed); rollback was stopped to protect newer edits.");
+        }
+
+        if (typeof auditAfterLocHtml === "string" && typeof auditBeforeLocHtml === "string" && currentLocHtml === auditAfterLocHtml) {
+          const restored = setHtmlAtLocation(workingPage, sug.location, auditBeforeLocHtml);
+          if (!restored) {
+            throw new Error("The page content has changed since this operation; rollback was stopped to protect newer edits.");
+          }
+          workingPage = restored;
+          continue;
+        }
+
+        if (typeof auditBeforeLocHtml === "string" && currentLocHtml === auditBeforeLocHtml) {
+          // Link was already cleanly reverted in this paragraph; leave content intact
+          continue;
+        }
+
+        const destPathRaw = sug.destination?.path || (sug.targetPage?.slug ? `/${sug.targetPage.slug}` : "");
+        const targetPaths = new Set([
+          ...(destPathRaw ? expandAliasPaths(destPathRaw) : []),
+          ...(sug.destination?.slug ? expandAliasPaths(sug.destination.slug) : []),
+        ]);
+        const stripped = removeAnchorFromHtml(currentLocHtml, targetPaths, sug.anchorText, SITE_URL);
+        if (!stripped.ok) {
+          throw new Error("The page content has changed since this operation (matching hyperlink could not be isolated); rollback was stopped to protect newer edits.");
+        }
+        const updated = setHtmlAtLocation(workingPage, sug.location, stripped.html);
+        if (!updated) {
+          throw new Error("The page content has changed since this operation; rollback was stopped to protect newer edits.");
+        }
+        workingPage = updated;
+      }
+
+      nextSections = workingPage.sections;
+      nextFaqs = workingPage.faqs;
     }
+
     const pageWrite = await tx.seoPage.updateMany({
       where: { id: page.id, updatedAt: page.updatedAt },
       data: {
-        sections: audit.beforeContent.sections,
-        faqs: audit.beforeContent.faqs,
+        sections: nextSections,
+        faqs: nextFaqs,
         updatedAt: new Date(),
       },
     });
     if (pageWrite.count !== 1) {
       throw new Error("The page changed while rollback was in progress; no content was overwritten.");
     }
-    const suggestionIds = Array.isArray(audit.suggestionIds) ? audit.suggestionIds : [];
     if (suggestionIds.length) {
       await tx.internalLinkSuggestion.updateMany({
         where: { id: { in: suggestionIds }, status: "applied" },
@@ -1358,7 +1423,7 @@ export async function rollbackInternalLinkAudit(auditId) {
       tx.seoPage.findMany({ select: TARGET_SELECT }),
       tx.internalDestination.findMany({ select: DESTINATION_SELECT }),
     ]);
-    await syncPageGraph(tx, { ...page, ...audit.beforeContent }, allPages, null, allDestinations);
+    await syncPageGraph(tx, { ...page, sections: nextSections, faqs: nextFaqs }, allPages, null, allDestinations);
     await refreshMetricsIfFullScanExists(tx);
     return { id: audit.id, pageId: page.id, slug: page.slug };
   }, TX_OPTIONS);
@@ -1665,7 +1730,7 @@ export async function revalidatePendingSuggestions({ afterId = 0, batchSize = 40
  * broken/ineligible destination URLs, excessive linking, and irrelevant cross-topic links.
  */
 export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
-  const [settings, scoringConfig, capacityPolicy, applied, openAudits] = await Promise.all([
+  const [settings, scoringConfig, capacityPolicy, applied] = await Promise.all([
     getInternalLinkSettings(),
     getScoringConfig(),
     getCapacityPolicy(),
@@ -1679,13 +1744,15 @@ export async function auditAppliedInternalLinks({ limit = 200 } = {}) {
       orderBy: { id: "desc" },
       take: Math.min(300, Math.max(10, Number(limit) || 200)),
     }),
-    prisma.internalLinkAudit.findMany({
-      where: { rolledBackAt: null },
-      select: { id: true, sourcePageId: true, suggestionIds: true, createdAt: true },
-      orderBy: { id: "desc" },
-      take: 150,
-    }),
   ]);
+  const appliedSourceIds = [...new Set(applied.map((a) => a.sourcePageId).filter(Boolean))];
+  const openAudits = appliedSourceIds.length
+    ? await prisma.internalLinkAudit.findMany({
+        where: { rolledBackAt: null, sourcePageId: { in: appliedSourceIds } },
+        select: { id: true, sourcePageId: true, suggestionIds: true, createdAt: true },
+        orderBy: { id: "desc" },
+      })
+    : [];
 
   // Build map suggestionId -> latest active audit record for manual rollback reference
   const auditBySuggestionId = new Map();

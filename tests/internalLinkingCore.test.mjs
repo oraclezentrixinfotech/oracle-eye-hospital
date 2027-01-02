@@ -1148,3 +1148,23 @@ test("Already-linked alias routes and non-contextual links prevent duplicate sug
   });
   assert.equal(res.length, 0);
 });
+
+test("removeAnchorFromHtml surgically removes only the target hyperlink when newer links exist in the same paragraph", async () => {
+  const { expandAliasPaths, removeAnchorFromHtml } = await import("../src/lib/internalLinkingCore.mjs");
+  const origin = "https://www.oracleeyehospital.com";
+  const htmlWithTwoLinks = `<p>Patients seeking <a href="${origin}/cataract-surgery-in-moradabad">cataract</a> care can also review <a href="${origin}/glaucoma-service">glaucoma care</a> options.</p>`;
+
+  const targetPaths = expandAliasPaths("/cataract-surgery-in-moradabad");
+  const stripped = removeAnchorFromHtml(htmlWithTwoLinks, targetPaths, "cataract", origin);
+  assert.equal(stripped.ok, true);
+  assert.equal(
+    stripped.html,
+    `<p>Patients seeking cataract care can also review <a href="${origin}/glaucoma-service">glaucoma care</a> options.</p>`
+  );
+
+  // Removing a doctor alias /doctors/girjesh-kain when link points to /girjesh-kain
+  const doctorHtml = `<p>Consult <a href="${origin}/girjesh-kain">Dr. Girjesh Kain</a> for evaluation.</p>`;
+  const docStripped = removeAnchorFromHtml(doctorHtml, expandAliasPaths("/doctors/girjesh-kain"), "Dr. Girjesh Kain", origin);
+  assert.equal(docStripped.ok, true);
+  assert.equal(docStripped.html, `<p>Consult Dr. Girjesh Kain for evaluation.</p>`);
+});

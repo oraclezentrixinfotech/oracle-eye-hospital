@@ -365,6 +365,51 @@ export function insertAnchor(html, phrase, href, anchorText) {
   return result.ok ? result.html : null;
 }
 
+export function removeAnchorFromHtml(
+  html,
+  targetPaths,
+  anchorText = "",
+  siteOrigin = "https://www.oracleeyehospital.com"
+) {
+  const sourceHtml = String(html || "");
+  if (!sourceHtml) return { ok: false, html: null };
+  const $ = load(sourceHtml, null, false);
+  const pathSet =
+    targetPaths instanceof Set
+      ? targetPaths
+      : new Set(Array.isArray(targetPaths) ? targetPaths : [targetPaths].filter(Boolean));
+  const cleanExpectedText = String(anchorText || "").replace(/\s+/g, " ").trim().toLowerCase();
+
+  const candidates = [];
+  $("a[href]").each((_, el) => {
+    const href = String($(el).attr("href") || "").trim();
+    const norm = normalizeInternalPath(href, siteOrigin);
+    const owner = norm ? resolveCanonicalAliasOwner(norm) || norm : null;
+    if (norm && (pathSet.has(norm) || (owner && pathSet.has(owner)))) {
+      candidates.push(el);
+    }
+  });
+
+  if (!candidates.length) return { ok: false, html: null };
+
+  let targetEl = null;
+  if (cleanExpectedText) {
+    targetEl =
+      candidates.find(
+        (el) => $(el).text().replace(/\s+/g, " ").trim().toLowerCase() === cleanExpectedText
+      ) || null;
+  }
+  if (!targetEl && candidates.length === 1) {
+    targetEl = candidates[0];
+  }
+  if (!targetEl) return { ok: false, html: null };
+
+  $(targetEl).replaceWith($(targetEl).html() || $(targetEl).text() || "");
+  const updatedHtml = $.root().html();
+  if (!updatedHtml || updatedHtml === sourceHtml) return { ok: false, html: null };
+  return { ok: true, html: updatedHtml };
+}
+
 export function describeContentLocation(page, location) {
   if (!location) return { sectionName: "Unknown section", paragraphLabel: "Content block" };
   if (location.kind === "faq") {

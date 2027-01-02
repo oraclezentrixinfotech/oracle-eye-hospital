@@ -3011,11 +3011,21 @@ export default function InternalLinksManager() {
   }
 
   async function rollback(auditId) {
-    if (!window.confirm("Undo this linking change? This only works if the page content has not changed since it was applied.")) return;
+    if (!window.confirm("Undo this linking change? This safely removes the links added by this operation without overwriting newer edits elsewhere on the page.")) return;
     setBusy(true);
     try {
       await request(`${API}/audit/${auditId}/rollback`, { method: "POST" });
       notify("Linking change rolled back.");
+      setAppliedAuditReport((prev) => {
+        if (!prev?.rows) return prev;
+        const nextRows = prev.rows.filter((r) => r.auditId !== auditId);
+        return {
+          ...prev,
+          totalAudited: Math.max(0, (prev.totalAudited ?? nextRows.length) - (prev.rows.length - nextRows.length)),
+          flaggedCount: nextRows.filter((r) => r.flagged).length,
+          rows: nextRows,
+        };
+      });
       await Promise.all([
         loadAudit(),
         reloadAffectedData(),
